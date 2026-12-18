@@ -7,6 +7,7 @@ import {
   jsonResponse,
   normalizeIpForRateLimit,
   readLimitedBodyBytes,
+  redactLogText,
   type RateLimitState,
   type SessionStore,
 } from "@travelkit/mock-core";
@@ -30,10 +31,16 @@ const SESSION_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 const ipBuckets = new Map<string, { count: number; sessions: Set<string>; resetAt: number }>();
 
 const textEncoder = new TextEncoder();
-let cachedFallbackKey: Promise<CryptoKey> | null = null;
 let warnedMissingSecret = false;
 let cachedEnvSecret: string | null = null;
 let cachedEnvKey: Promise<CryptoKey> | null = null;
+
+class MissingSessionHashSecretError extends Error {
+  constructor() {
+    super("SESSION_HASH_SECRET is not configured on the Mock Worker.");
+    this.name = "MissingSessionHashSecretError";
+  }
+}
 
 function getSessionHmacKey(secret?: string): Promise<CryptoKey> {
   const trimmed = secret?.trim();
@@ -55,24 +62,14 @@ function getSessionHmacKey(secret?: string): Promise<CryptoKey> {
     warnedMissingSecret = true;
     console.error(
       JSON.stringify({
-        level: "warn",
+        level: "error",
         event: "mock_missing_session_hash_secret",
         message:
-          "SESSION_HASH_SECRET is not configured; anonymous IP sessions will not persist across isolates. Set it via wrangler secret put SESSION_HASH_SECRET.",
+          "SESSION_HASH_SECRET is not configured; refusing anonymous IP session requests with HTTP 503. Set it via wrangler secret put SESSION_HASH_SECRET.",
       }),
     );
   }
-  if (!cachedFallbackKey) {
-    const fallbackSecret = crypto.getRandomValues(new Uint8Array(32));
-    cachedFallbackKey = crypto.subtle.importKey(
-      "raw",
-      fallbackSecret,
-      { name: "HMAC", hash: "SHA-256" },
-      false,
-      ["sign"],
-    );
-  }
-  return cachedFallbackKey;
+  throw new MissingSessionHashSecretError();
 }
 
 async function hashIp(ip: string, secret?: string): Promise<string> {
@@ -293,6 +290,15 @@ export async function handleWorkerRequest(
     });
     return await handler(scopedRequest);
   } catch (err) {
+    if (err instanceof MissingSessionHashSecretError) {
+      return jsonResponse(
+        {
+          type: "service_unavailable",
+          message: "Mock Worker session secret is not configured. Retry shortly or pass an explicit X-TravelKit-Session header.",
+        },
+        { status: 503 },
+      );
+    }
     if (err instanceof StorageValueTooLargeError) {
       return jsonResponse(
         {
@@ -309,15 +315,15 @@ export async function handleWorkerRequest(
       pathname = "<invalid-url>";
     }
     const errorName = err instanceof Error ? err.name : typeof err;
-    const errorMessage = err instanceof Error ? err.message.slice(0, 500) : String(err).slice(0, 500);
+    const rawMessage = err instanceof Error ? err.message : String(err);
     console.error(
       JSON.stringify({
         event: "mock_unhandled_error",
         source: "worker",
         method: request.method,
-        pathname,
+        pathname: redactLogText(pathname, 200),
         errorName,
-        errorMessage,
+        errorMessage: redactLogText(rawMessage, 250),
       }),
     );
     return jsonResponse(

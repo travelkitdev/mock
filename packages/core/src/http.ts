@@ -99,6 +99,22 @@ export function jsonResponse(body: unknown, options: JsonResponseOptions = {}): 
 
 export const MAX_REQUEST_BODY_BYTES = 64 * 1024;
 
+const LOG_REDACT_PATTERNS: ReadonlyArray<[RegExp, string]> = [
+  [/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]"],
+  [/\b(APIKey|apikey|Signature|signature|secret|token|password|api_key|api-key)=[^,\s&;]+/gi, "$1=[REDACTED]"],
+  [/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "[REDACTED_EMAIL]"],
+  [/\b(?:\d[ -]?){13,19}\b/g, "[REDACTED_NUM]"],
+];
+
+/** Redacts tokens, auth parameters, emails, and card/ID-like digit runs before emitting structured logs. */
+export function redactLogText(input: string, maxLength = 250): string {
+  let out = input.replace(/[\r\n\t]+/g, " ");
+  for (const [pattern, replacement] of LOG_REDACT_PATTERNS) {
+    out = out.replace(pattern, replacement);
+  }
+  return out.length > maxLength ? `${out.slice(0, maxLength - 1)}…` : out;
+}
+
 export function safeDecodePathSegment(segment: string): string | null {
   try {
     return decodeURIComponent(segment);

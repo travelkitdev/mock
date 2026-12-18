@@ -3,6 +3,7 @@ import {
   StorageValueTooLargeError,
   buildPreflightResponse,
   jsonResponse,
+  redactLogText,
   type SessionStore,
 } from "@travelkit/mock-core";
 import {
@@ -617,16 +618,15 @@ export function createUnifiedMockHandler(options?: {
         pathname = "<invalid-url>";
       }
       const errorName = err instanceof Error ? err.name : typeof err;
-      const errorMessage =
-        err instanceof Error ? err.message.slice(0, 500) : String(err).slice(0, 500);
+      const rawMessage = err instanceof Error ? err.message : String(err);
       console.error(
         JSON.stringify({
           event: "mock_unhandled_error",
           source: "adapter",
           method: request.method,
-          pathname,
+          pathname: redactLogText(pathname, 200),
           errorName,
-          errorMessage,
+          errorMessage: redactLogText(rawMessage, 250),
         }),
       );
       return jsonResponse(

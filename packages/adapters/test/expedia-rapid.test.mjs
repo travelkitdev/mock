@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import Ajv from "ajv";
 import addFormats from "ajv-formats";
-import { InMemorySessionStore } from "@travelkit/mock-core";
+import { HOTEL_AMENITIES, InMemorySessionStore } from "@travelkit/mock-core";
 import {
   DEMO_API_KEY,
   DEMO_SHARED_SECRET,
@@ -477,4 +477,37 @@ test("Magic fixtures and X-TravelKit-Scenario headers deterministically trigger 
     }),
   );
   assert.equal(err500.status, 500);
+});
+
+test("Expedia Rapid content emits Rapid amenity IDs (not OTA HAC codes) and mock-core preserves otaTable namespace", async () => {
+  const handler = createExpediaRapidHandler({
+    sessionStore: new InMemorySessionStore(),
+    now: () => FIXED_NOW_MS,
+  });
+  const res = await handler(
+    new Request(`${BASE}/v3/properties/content?language=en-US&supply_source=expedia&property_id=10001`, {
+      headers: await signedHeaders(),
+    }),
+  );
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  const amenities = body["10001"].amenities;
+  assert.equal(amenities["8"]?.name, "Elevator");
+  assert.equal(amenities["9"]?.name, "Fitness facilities");
+  assert.equal(amenities["115"]?.name, "Pool");
+  // Must NOT emit OpenTravel OTA HAC codes (35=gym, 33=elevator) as Rapid IDs
+  assert.equal(amenities["35"], undefined);
+  assert.equal(amenities["33"], undefined);
+
+  // Verify mock-core preserves otaTable ("HAC" vs "RMA") so numeric OTA codes never collide
+  const hac2 = HOTEL_AMENITIES.find((a) => a.otaTable === "HAC" && a.otaCode === "2");
+  const rma2 = HOTEL_AMENITIES.find((a) => a.otaTable === "RMA" && a.otaCode === "2");
+  assert.ok(hac2 && rma2 && hac2.code !== rma2.code);
+  const hac55 = HOTEL_AMENITIES.find((a) => a.otaTable === "HAC" && a.otaCode === "55");
+  const rma55 = HOTEL_AMENITIES.find((a) => a.otaTable === "RMA" && a.otaCode === "55");
+  assert.ok(hac55 && rma55 && hac55.code !== rma55.code);
+  const compositeKeys = HOTEL_AMENITIES.filter((a) => a.otaCode !== null).map(
+    (a) => `${a.otaTable}:${a.otaCode}`,
+  );
+  assert.equal(new Set(compositeKeys).size, compositeKeys.length);
 });

@@ -80,7 +80,8 @@
     "./webhooks": {
       "types": "./dist/webhooks/index.d.ts",
       "default": "./dist/webhooks/index.js"
-    }
+    },
+    "./package.json": "./package.json"
   },
   "files": ["dist", "!dist/**/*.map", "README.md", "LICENSE"],
   "dependencies": {

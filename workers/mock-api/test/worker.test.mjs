@@ -574,7 +574,7 @@ test("Worker supports HEAD on / and /health and logs safe structured error metad
   });
 });
 
-test("Worker falls back to lazy per-isolate HMAC key and logs one-time warning when SESSION_HASH_SECRET is absent", async () => {
+test("Worker fails closed with HTTP 503 and logs one-time error when SESSION_HASH_SECRET is absent for anonymous IP sessions", async () => {
   const store = new InMemorySessionStore();
   const auth = await createEanAuthHeader("tk_demo_key", "tk_demo_secret", FIXED_TS_SEC);
   const clientIp = "203.0.113.199";
@@ -591,7 +591,7 @@ test("Worker falls back to lazy per-isolate HMAC key and logs one-time warning w
     logged.push(args.join(" "));
   };
   try {
-    // 1. First anonymous request without SESSION_HASH_SECRET warns once and hashes IP cleanly
+    // 1. Missing SESSION_HASH_SECRET fails closed with 503 and logs once
     const availRes = await handleWorkerRequest(
       new Request(
         "https://mock.travelkit.dev/expedia-rapid/v3/properties/availability?checkin=2027-06-10&checkout=2027-06-12&currency=USD&country_code=US&language=en-US&occupancy=2&property_id=10001&sales_channel=website&sales_environment=hotel_only",
@@ -600,43 +600,90 @@ test("Worker falls back to lazy per-isolate HMAC key and logs one-time warning w
       {},
       { sessionStore: store, now: () => FIXED_NOW_MS },
     );
-    assert.equal(availRes.status, 200);
-    const firstSession = availRes.headers.get("X-TravelKit-Session") ?? "";
-    assert.match(firstSession, /^ip-[a-f0-9]{24}$/);
-    const avail = await availRes.json();
-    const priceCheckHref = Object.values(avail[0].rooms[0].rates[0].bed_groups)[0].links.price_check.href;
+    assert.equal(availRes.status, 503);
+    assert.equal((await availRes.json()).type, "service_unavailable");
 
-    // 2. Second request without SESSION_HASH_SECRET reuses the same per-isolate key and does NOT log again
-    const pcRes = await handleWorkerRequest(
-      new Request(`https://mock.travelkit.dev/expedia-rapid${priceCheckHref}`, { headers }),
-      {},
-      { sessionStore: store, now: () => FIXED_NOW_MS },
-    );
-    assert.equal(pcRes.status, 200);
-    assert.equal(pcRes.headers.get("X-TravelKit-Session"), firstSession);
-    assert.equal((await pcRes.json()).status, "matched");
-
-    // 3. Whitespace-only SESSION_HASH_SECRET also uses fallback without logging a second time
+    // 2. Whitespace-only SESSION_HASH_SECRET also fails closed with 503 without logging a second time
     const wsRes = await handleWorkerRequest(
-      new Request(`https://mock.travelkit.dev/expedia-rapid${priceCheckHref}`, { headers }),
+      new Request("https://mock.travelkit.dev/health", {
+        headers: { "CF-Connecting-IP": clientIp },
+      }),
       { SESSION_HASH_SECRET: "   " },
       { sessionStore: store, now: () => FIXED_NOW_MS },
     );
-    assert.equal(wsRes.status, 200);
-    assert.equal(wsRes.headers.get("X-TravelKit-Session"), firstSession);
+    assert.equal(wsRes.status, 503);
+    assert.equal((await wsRes.json()).type, "service_unavailable");
+
+    // 3. Explicit X-TravelKit-Session does not require anonymous IP hashing and still works
+    const explicitRes = await handleWorkerRequest(
+      new Request("https://mock.travelkit.dev/health", {
+        headers: { "CF-Connecting-IP": clientIp, "X-TravelKit-Session": "explicit-sess-1" },
+      }),
+      {},
+      { sessionStore: store, now: () => FIXED_NOW_MS },
+    );
+    assert.equal(explicitRes.status, 200);
   } finally {
     console.error = originalError;
   }
 
-  assert.equal(logged.length, 1, "missing SESSION_HASH_SECRET warning must be emitted exactly once per isolate");
+  assert.equal(logged.length, 1, "missing SESSION_HASH_SECRET error must be emitted exactly once per isolate");
   assert.doesNotMatch(logged[0], /203\.0\.113\.199/);
   const parsed = JSON.parse(logged[0]);
   assert.deepEqual(parsed, {
-    level: "warn",
+    level: "error",
     event: "mock_missing_session_hash_secret",
     message:
-      "SESSION_HASH_SECRET is not configured; anonymous IP sessions will not persist across isolates. Set it via wrangler secret put SESSION_HASH_SECRET.",
+      "SESSION_HASH_SECRET is not configured; refusing anonymous IP session requests with HTTP 503. Set it via wrangler secret put SESSION_HASH_SECRET.",
   });
+});
+
+test("Worker redacts sensitive tokens/emails/card numbers from 500 error logs", async () => {
+  const throwingStore = {
+    async get() {
+      throw new Error(
+        "upstream boom Bearer secret_tok_999 APIKey=live_k123 ada@example.com 4111111111111111",
+      );
+    },
+    async set() {},
+    async delete() {},
+    async checkRateLimit() {
+      throw new Error(
+        "rate limit boom Bearer secret_tok_999 APIKey=live_k123 ada@example.com 4111111111111111",
+      );
+    },
+  };
+  const logged = [];
+  const originalError = console.error;
+  console.error = (...args) => logged.push(args.join(" "));
+  try {
+    const res = await handleWorkerRequest(
+      new Request("https://mock.travelkit.dev/booking-com/3.1/accommodations/search", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer tk_bk_demo_token",
+          "X-Affiliate-Id": "123456",
+          "Content-Type": "application/json",
+          "X-TravelKit-Session": "redact-test",
+        },
+        body: JSON.stringify({
+          booker: { country: "nl", platform: "desktop" },
+          checkin: "2027-06-10",
+          checkout: "2027-06-12",
+        }),
+      }),
+      {},
+      { sessionStore: throwingStore, now: () => FIXED_NOW_MS },
+    );
+    assert.equal(res.status, 500);
+  } finally {
+    console.error = originalError;
+  }
+  assert.ok(logged.length >= 1);
+  assert.doesNotMatch(logged[0], /secret_tok_999/);
+  assert.doesNotMatch(logged[0], /live_k123/);
+  assert.doesNotMatch(logged[0], /ada@example\.com/);
+  assert.doesNotMatch(logged[0], /4111111111111111/);
 });
 
 test("BookingSessionDO and DurableObjectSessionStore reject >1024-byte UTF-8 and control-char keys before touching DO storage", async () => {

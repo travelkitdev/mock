@@ -133,8 +133,7 @@ function renderPropertyHeroSvg(prop: SyntheticPropertyFixture, width: number): s
 function formatPropertyContent(prop: SyntheticPropertyFixture, language: string, baseOrigin: string) {
   const amenitiesMap: Record<string, { id: string; name: string }> = {};
   for (const amenity of PROPERTY_AMENITIES_DEFAULT) {
-    const id = amenity.otaCode ?? amenity.code;
-    amenitiesMap[id] = { id, name: amenity.name };
+    amenitiesMap[amenity.id] = { id: amenity.id, name: amenity.name };
   }
 
   const roomsMap: Record<string, unknown> = {};

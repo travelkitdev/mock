@@ -31,7 +31,8 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
-    }
+    },
+    "./package.json": "./package.json"
   },
   "files": ["dist", "!dist/**/*.map", "README.md", "LICENSE", "LICENSE-DATA.md"],
   "engines": {

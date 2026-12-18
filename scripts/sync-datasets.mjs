@@ -65,6 +65,7 @@ const hotelAmenities = readDataset("hotel-amenities.json").map((a) => ({
   code: a.code,
   name: a.name,
   scope: a.scope,
+  otaTable: a.otaTable ?? null,
   otaCode: a.otaCode,
   category: a.category,
 }));
@@ -145,6 +146,7 @@ export interface HotelAmenityRef {
   readonly code: string;
   readonly name: string;
   readonly scope: string;
+  readonly otaTable: "HAC" | "RMA" | null;
   readonly otaCode: string | null;
   readonly category: string;
 }

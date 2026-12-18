@@ -109,6 +109,8 @@ async function main() {
       String(inspectorPort),
       "--persist-to",
       persistDir,
+      "--var",
+      "SESSION_HASH_SECRET:workerd-smoke-test-secret",
       "--show-interactive-dev-session=false",
       "--log-level",
       "error",

@@ -1,4 +1,4 @@
-import { BOARD_TYPES, HOTEL_AMENITIES, ROOM_TYPES } from "@travelkit/mock-core";
+import { BOARD_TYPES, ROOM_TYPES } from "@travelkit/mock-core";
 
 export type MagicBehavior =
   | "none"
@@ -493,9 +493,25 @@ export const PROPERTY_BY_ID: ReadonlyMap<string, SyntheticPropertyFixture> = new
   SYNTHETIC_PROPERTIES.map((p) => [p.propertyId, p]),
 );
 
-export const PROPERTY_AMENITIES_DEFAULT = HOTEL_AMENITIES.filter(
-  (a) => a.scope === "property" && a.otaCode !== null,
-).slice(0, 8);
+/**
+ * Expedia Rapid Lodging property amenities use Expedia's proprietary numeric IDs (fetched
+ * dynamically via the Rapid Content References API — distinct from OpenTravel OTA HAC/RMA tables).
+ * Verified Rapid IDs below ("8" Elevator, "9" Fitness facilities, "115" Pool) are paired with
+ * explicitly prefixed TravelKit synthetic demo IDs so OTA codes are never emitted as Rapid IDs.
+ */
+export interface RapidAmenityFixture {
+  readonly id: string;
+  readonly name: string;
+}
+
+export const PROPERTY_AMENITIES_DEFAULT: readonly RapidAmenityFixture[] = [
+  { id: "8", name: "Elevator" },
+  { id: "9", name: "Fitness facilities" },
+  { id: "115", name: "Pool" },
+  { id: "tk_synthetic_free_wifi", name: "Free Wi-Fi (synthetic demo amenity)" },
+  { id: "tk_synthetic_spa", name: "Full-Service Spa (synthetic demo amenity)" },
+  { id: "tk_synthetic_business_center", name: "Business Center (synthetic demo amenity)" },
+];
 
 export const BOARD_RO = BOARD_TYPES.find((b) => b.code === "RO") ?? {
   code: "RO",

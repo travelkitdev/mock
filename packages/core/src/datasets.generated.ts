@@ -34,6 +34,7 @@ export interface HotelAmenityRef {
   readonly code: string;
   readonly name: string;
   readonly scope: string;
+  readonly otaTable: "HAC" | "RMA" | null;
   readonly otaCode: string | null;
   readonly category: string;
 }
@@ -2519,7 +2520,7 @@ export const COUNTRIES: readonly CountryRef[] = [
   {
     "iso2": "TR",
     "iso3": "TUR",
-    "name": "Turkey",
+    "name": "Türkiye",
     "region": "Europe/Asia",
     "currency": "TRY",
     "callingCode": "+90"
@@ -2929,6 +2930,7 @@ export const HOTEL_AMENITIES: readonly HotelAmenityRef[] = [
     "code": "free_wifi",
     "name": "Free Wi-Fi",
     "scope": "property",
+    "otaTable": "HAC",
     "otaCode": "179",
     "category": "connectivity"
   },
@@ -2936,6 +2938,7 @@ export const HOTEL_AMENITIES: readonly HotelAmenityRef[] = [
     "code": "high_speed_internet",
     "name": "High-Speed Wired/Wireless Internet",
     "scope": "room",
+    "otaTable": "RMA",
     "otaCode": "51",
     "category": "connectivity"
   },
@@ -2943,6 +2946,7 @@ export const HOTEL_AMENITIES: readonly HotelAmenityRef[] = [
     "code": "workspace_desk",
     "name": "Work Desk",
     "scope": "room",
+    "otaTable": "RMA",
     "otaCode": "28",
     "category": "business"
   },
@@ -2950,6 +2954,7 @@ export const HOTEL_AMENITIES: readonly HotelAmenityRef[] = [
     "code": "business_center",
     "name": "Business Center",
     "scope": "property",
+    "otaTable": "HAC",
     "otaCode": "228",
     "category": "business"
   },
@@ -2957,6 +2962,7 @@ export const HOTEL_AMENITIES: readonly HotelAmenityRef[] = [
     "code": "meeting_rooms",
     "name": "Meeting & Conference Rooms",
     "scope": "property",
+    "otaTable": "HAC",
     "otaCode": "269",
     "category": "business"
   },
@@ -2964,6 +2970,7 @@ export const HOTEL_AMENITIES: readonly HotelAmenityRef[] = [
     "code": "swimming_pool_outdoor",
     "name": "Outdoor Swimming Pool",
     "scope": "property",
+    "otaTable": "HAC",
     "otaCode": "66",
     "category": "wellness"
   },
@@ -2971,6 +2978,7 @@ export const HOTEL_AMENITIES: readonly HotelAmenityRef[] = [
     "code": "swimming_pool_indoor",
     "name": "Indoor Swimming Pool",
     "scope": "property",
+    "otaTable": "HAC",
     "otaCode": "54",
     "category": "wellness"
   },
@@ -2978,6 +2986,7 @@ export const HOTEL_AMENITIES: readonly HotelAmenityRef[] = [
     "code": "fitness_center",
     "name": "Fitness Center / Gym",
     "scope": "property",
+    "otaTable": "HAC",
     "otaCode": "35",
     "category": "wellness"
   },
@@ -2985,6 +2994,7 @@ export const HOTEL_AMENITIES: readonly HotelAmenityRef[] = [
     "code": "spa",
     "name": "Full-Service Spa",
     "scope": "property",
+    "otaTable": "HAC",
     "otaCode": "84",
     "category": "wellness"
   },
@@ -2992,6 +3002,7 @@ export const HOTEL_AMENITIES: readonly HotelAmenityRef[] = [
     "code": "sauna",
     "name": "Sauna",
     "scope": "property",
+    "otaTable": "HAC",
     "otaCode": "79",
     "category": "wellness"
   },
@@ -2999,6 +3010,7 @@ export const HOTEL_AMENITIES: readonly HotelAmenityRef[] = [
     "code": "hot_tub",
     "name": "Hot Tub / Jacuzzi",
     "scope": "property",
+    "otaTable": "HAC",
     "otaCode": "55",
     "category": "wellness"
   },
@@ -3006,6 +3018,7 @@ export const HOTEL_AMENITIES: readonly HotelAmenityRef[] = [
     "code": "private_beach",
     "name": "Private Beach Access",
     "scope": "property",
+    "otaTable": null,
     "otaCode": null,
     "category": "wellness"
   },
@@ -3013,6 +3026,7 @@ export const HOTEL_AMENITIES: readonly HotelAmenityRef[] = [
     "code": "restaurant",
     "name": "On-Site Restaurant",
     "scope": "property",
+    "otaTable": "HAC",
     "otaCode": "76",
     "category": "dining"
   },
@@ -3020,6 +3034,7 @@ export const HOTEL_AMENITIES: readonly HotelAmenityRef[] = [
     "code": "bar_lounge",
     "name": "Bar / Lounge",
     "scope": "property",
+    "otaTable": "HAC",
     "otaCode": "165",
     "category": "dining"
   },
@@ -3027,6 +3042,7 @@ export const HOTEL_AMENITIES: readonly HotelAmenityRef[] = [
     "code": "room_service_24h",
     "name": "24-Hour Room Service",
     "scope": "property",
+    "otaTable": "HAC",
     "otaCode": "2",
     "category": "dining"
   },
@@ -3034,6 +3050,7 @@ export const HOTEL_AMENITIES: readonly HotelAmenityRef[] = [
     "code": "breakfast_buffet",
     "name": "Breakfast Buffet",
     "scope": "property",
+    "otaTable": null,
     "otaCode": null,
     "category": "dining"
   },
@@ -3041,6 +3058,7 @@ export const HOTEL_AMENITIES: readonly HotelAmenityRef[] = [
     "code": "coffee_tea_maker",
     "name": "Coffee / Tea Maker",
     "scope": "room",
+    "otaTable": "RMA",
     "otaCode": "19",
     "category": "dining"
   },
@@ -3048,6 +3066,7 @@ export const HOTEL_AMENITIES: readonly HotelAmenityRef[] = [
     "code": "minibar",
     "name": "Minibar",
     "scope": "room",
+    "otaTable": "RMA",
     "otaCode": "69",
     "category": "dining"
   },
@@ -3055,6 +3074,7 @@ export const HOTEL_AMENITIES: readonly HotelAmenityRef[] = [
     "code": "kitchenette",
     "name": "Kitchenette",
     "scope": "room",
+    "otaTable": "RMA",
     "otaCode": "61",
     "category": "dining"
   },
@@ -3062,6 +3082,7 @@ export const HOTEL_AMENITIES: readonly HotelAmenityRef[] = [
     "code": "kids_club",
     "name": "Kids Club / Children's Activities",
     "scope": "property",
+    "otaTable": null,
     "otaCode": null,
     "category": "family"
   },
@@ -3069,6 +3090,7 @@ export const HOTEL_AMENITIES: readonly HotelAmenityRef[] = [
     "code": "babysitting",
     "name": "Babysitting / Childcare",
     "scope": "property",
+    "otaTable": "HAC",
     "otaCode": "8",
     "category": "family"
   },
@@ -3076,6 +3098,7 @@ export const HOTEL_AMENITIES: readonly HotelAmenityRef[] = [
     "code": "crib_available",
     "name": "Crib / Infant Cot Available",
     "scope": "room",
+    "otaTable": "RMA",
     "otaCode": "26",
     "category": "family"
   },
@@ -3083,6 +3106,7 @@ export const HOTEL_AMENITIES: readonly HotelAmenityRef[] = [
     "code": "connecting_rooms",
     "name": "Connecting Rooms Available",
     "scope": "room",
+    "otaTable": "RMA",
     "otaCode": "22",
     "category": "family"
   },
@@ -3090,6 +3114,7 @@ export const HOTEL_AMENITIES: readonly HotelAmenityRef[] = [
     "code": "pet_friendly",
     "name": "Pets Allowed",
     "scope": "property",
+    "otaTable": "HAC",
     "otaCode": "224",
     "category": "family"
   },
@@ -3097,6 +3122,7 @@ export const HOTEL_AMENITIES: readonly HotelAmenityRef[] = [
     "code": "wheelchair_accessible",
     "name": "Wheelchair Accessible Property",
     "scope": "property",
+    "otaTable": "HAC",
     "otaCode": "101",
     "category": "accessibility"
   },
@@ -3104,6 +3130,7 @@ export const HOTEL_AMENITIES: readonly HotelAmenityRef[] = [
     "code": "accessible_room",
     "name": "Mobility Accessible Room",
     "scope": "room",
+    "otaTable": null,
     "otaCode": null,
     "category": "accessibility"
   },
@@ -3111,6 +3138,7 @@ export const HOTEL_AMENITIES: readonly HotelAmenityRef[] = [
     "code": "roll_in_shower",
     "name": "Roll-In Shower",
     "scope": "room",
+    "otaTable": null,
     "otaCode": null,
     "category": "accessibility"
   },
@@ -3118,6 +3146,7 @@ export const HOTEL_AMENITIES: readonly HotelAmenityRef[] = [
     "code": "elevator",
     "name": "Elevator / Lift",
     "scope": "property",
+    "otaTable": "HAC",
     "otaCode": "33",
     "category": "accessibility"
   },
@@ -3125,6 +3154,7 @@ export const HOTEL_AMENITIES: readonly HotelAmenityRef[] = [
     "code": "hearing_accessible",
     "name": "Visual Alarms & Hearing Accessibility",
     "scope": "room",
+    "otaTable": null,
     "otaCode": null,
     "category": "accessibility"
   },
@@ -3132,6 +3162,7 @@ export const HOTEL_AMENITIES: readonly HotelAmenityRef[] = [
     "code": "free_parking",
     "name": "Free On-Site Parking",
     "scope": "property",
+    "otaTable": "HAC",
     "otaCode": "42",
     "category": "parking-transport"
   },
@@ -3139,6 +3170,7 @@ export const HOTEL_AMENITIES: readonly HotelAmenityRef[] = [
     "code": "valet_parking",
     "name": "Valet Parking",
     "scope": "property",
+    "otaTable": "HAC",
     "otaCode": "97",
     "category": "parking-transport"
   },
@@ -3146,6 +3178,7 @@ export const HOTEL_AMENITIES: readonly HotelAmenityRef[] = [
     "code": "airport_shuttle",
     "name": "Airport Shuttle",
     "scope": "property",
+    "otaTable": null,
     "otaCode": null,
     "category": "parking-transport"
   },
@@ -3153,6 +3186,7 @@ export const HOTEL_AMENITIES: readonly HotelAmenityRef[] = [
     "code": "ev_charging",
     "name": "Electric Vehicle Charging Station",
     "scope": "property",
+    "otaTable": "HAC",
     "otaCode": "316",
     "category": "parking-transport"
   },
@@ -3160,6 +3194,7 @@ export const HOTEL_AMENITIES: readonly HotelAmenityRef[] = [
     "code": "air_conditioning",
     "name": "Air Conditioning",
     "scope": "room",
+    "otaTable": "RMA",
     "otaCode": "2",
     "category": "room-features"
   },
@@ -3167,6 +3202,7 @@ export const HOTEL_AMENITIES: readonly HotelAmenityRef[] = [
     "code": "balcony_terrace",
     "name": "Balcony or Terrace",
     "scope": "room",
+    "otaTable": "RMA",
     "otaCode": "7",
     "category": "room-features"
   },
@@ -3174,6 +3210,7 @@ export const HOTEL_AMENITIES: readonly HotelAmenityRef[] = [
     "code": "in_room_safe",
     "name": "In-Room Safe",
     "scope": "room",
+    "otaTable": "RMA",
     "otaCode": "92",
     "category": "room-features"
   },
@@ -3181,6 +3218,7 @@ export const HOTEL_AMENITIES: readonly HotelAmenityRef[] = [
     "code": "bathtub",
     "name": "Bathtub",
     "scope": "room",
+    "otaTable": "RMA",
     "otaCode": "13",
     "category": "room-features"
   },
@@ -3188,6 +3226,7 @@ export const HOTEL_AMENITIES: readonly HotelAmenityRef[] = [
     "code": "hairdryer",
     "name": "Hairdryer",
     "scope": "room",
+    "otaTable": "RMA",
     "otaCode": "50",
     "category": "room-features"
   },
@@ -3195,6 +3234,7 @@ export const HOTEL_AMENITIES: readonly HotelAmenityRef[] = [
     "code": "iron_ironing_board",
     "name": "Iron and Ironing Board",
     "scope": "room",
+    "otaTable": "RMA",
     "otaCode": "55",
     "category": "room-features"
   },
@@ -3202,6 +3242,7 @@ export const HOTEL_AMENITIES: readonly HotelAmenityRef[] = [
     "code": "soundproofing",
     "name": "Soundproofed Rooms",
     "scope": "room",
+    "otaTable": "RMA",
     "otaCode": "144",
     "category": "room-features"
   },
@@ -3209,6 +3250,7 @@ export const HOTEL_AMENITIES: readonly HotelAmenityRef[] = [
     "code": "blackout_curtains",
     "name": "Blackout Curtains",
     "scope": "room",
+    "otaTable": null,
     "otaCode": null,
     "category": "room-features"
   },
@@ -3216,6 +3258,7 @@ export const HOTEL_AMENITIES: readonly HotelAmenityRef[] = [
     "code": "non_smoking",
     "name": "Non-Smoking Room",
     "scope": "room",
+    "otaTable": "RMA",
     "otaCode": "74",
     "category": "room-features"
   },
@@ -3223,6 +3266,7 @@ export const HOTEL_AMENITIES: readonly HotelAmenityRef[] = [
     "code": "laundry_service",
     "name": "Laundry / Dry Cleaning Service",
     "scope": "property",
+    "otaTable": "HAC",
     "otaCode": "168",
     "category": "room-features"
   },
@@ -3230,6 +3274,7 @@ export const HOTEL_AMENITIES: readonly HotelAmenityRef[] = [
     "code": "front_desk_24h",
     "name": "24-Hour Front Desk",
     "scope": "property",
+    "otaTable": "HAC",
     "otaCode": "1",
     "category": "room-features"
   },
@@ -3237,6 +3282,7 @@ export const HOTEL_AMENITIES: readonly HotelAmenityRef[] = [
     "code": "eco_certified",
     "name": "Sustainability / Eco-Certified Property",
     "scope": "property",
+    "otaTable": null,
     "otaCode": null,
     "category": "sustainability"
   },
@@ -3244,6 +3290,7 @@ export const HOTEL_AMENITIES: readonly HotelAmenityRef[] = [
     "code": "renewable_energy",
     "name": "Renewable Energy Powered",
     "scope": "property",
+    "otaTable": null,
     "otaCode": null,
     "category": "sustainability"
   },
@@ -3251,6 +3298,7 @@ export const HOTEL_AMENITIES: readonly HotelAmenityRef[] = [
     "code": "plastic_free_toiletries",
     "name": "Refillable / Single-Use Plastic-Free Toiletries",
     "scope": "room",
+    "otaTable": null,
     "otaCode": null,
     "category": "sustainability"
   }
