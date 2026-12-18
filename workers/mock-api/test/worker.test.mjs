@@ -1,0 +1,959 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { DUFFEL_DEMO_TOKEN } from "@travelkit/mock-adapters/duffel";
+import { createEanAuthHeader } from "@travelkit/mock-adapters/expedia-rapid";
+import {
+  HOTELBEDS_DEMO_API_KEY,
+  HOTELBEDS_DEMO_SECRET,
+  createHotelbedsSignature,
+} from "@travelkit/mock-adapters/hotelbeds";
+import { InMemorySessionStore } from "@travelkit/mock-core";
+import { BookingSessionDO, handleWorkerRequest } from "../dist/worker.js";
+import { DurableObjectSessionStore, MAX_STORAGE_VALUE_BYTES } from "../dist/session-do.js";
+
+const FIXED_NOW_MS = Date.parse("2027-01-15T12:00:00Z");
+const FIXED_TS_SEC = Math.floor(FIXED_NOW_MS / 1000);
+
+test("Worker root index, health check, CORS preflight, and 404", async () => {
+  const rIndex = await handleWorkerRequest(new Request("https://mock.travelkit.dev/"));
+  assert.equal(rIndex.status, 200);
+  const indexBody = await rIndex.json();
+  assert.equal(indexBody.domain, "mock.travelkit.dev");
+  assert.equal(indexBody.providers[0].id, "expedia-rapid");
+
+  const rHealth = await handleWorkerRequest(new Request("https://mock.travelkit.dev/health"));
+  assert.equal(rHealth.status, 200);
+  assert.equal((await rHealth.json()).status, "ok");
+
+  const rCors = await handleWorkerRequest(
+    new Request("https://mock.travelkit.dev/expedia-rapid/v3/properties/availability", {
+      method: "OPTIONS",
+    }),
+  );
+  assert.equal(rCors.status, 204);
+  assert.equal(rCors.headers.get("Access-Control-Allow-Origin"), "*");
+  assert.match(rCors.headers.get("Access-Control-Expose-Headers") ?? "", /Rate-Limit-Remaining/);
+
+  const r404 = await handleWorkerRequest(new Request("https://mock.travelkit.dev/unknown-provider"));
+  assert.equal(r404.status, 404);
+});
+
+test("Worker supports BOTH /expedia-rapid/v3/... AND root HATEOAS new URL(href, BASE_URL) resolution", async () => {
+  const store = new InMemorySessionStore();
+  const auth = await createEanAuthHeader("tk_demo_key", "tk_demo_secret", FIXED_TS_SEC);
+  const headers = {
+    Authorization: auth,
+    Accept: "application/json",
+    "Customer-Ip": "198.51.100.7",
+  };
+
+  // Call via /expedia-rapid prefix
+  const availRes = await handleWorkerRequest(
+    new Request(
+      "https://mock.travelkit.dev/expedia-rapid/v3/properties/availability?checkin=2027-06-10&checkout=2027-06-12&currency=USD&country_code=US&language=en-US&occupancy=2&property_id=10007&sales_channel=website&sales_environment=hotel_only",
+      { headers },
+    ),
+    {},
+    { sessionStore: store, now: () => FIXED_NOW_MS },
+  );
+  assert.equal(availRes.status, 200);
+  const avail = await availRes.json();
+  const priceCheckHref = Object.values(avail[0].rooms[0].rates[0].bed_groups)[0].links.price_check.href;
+
+  // Simulate client using `new URL(href, "https://mock.travelkit.dev/expedia-rapid")`
+  // which resolves leading-slash href to `https://mock.travelkit.dev/v3/...`!
+  const resolvedViaUrlApi = new URL(priceCheckHref, "https://mock.travelkit.dev/expedia-rapid");
+  assert.equal(resolvedViaUrlApi.pathname.startsWith("/v3/properties/"), true);
+
+  const pcRes = await handleWorkerRequest(
+    new Request(resolvedViaUrlApi.toString(), { headers }),
+    {},
+    { sessionStore: store, now: () => FIXED_NOW_MS },
+  );
+  assert.equal(pcRes.status, 200);
+  assert.equal((await pcRes.json()).status, "matched");
+});
+
+test("Worker mounts Duffel v2 (/duffel/air/...) and Hotelbeds 1.0 (/hotelbeds/hotel-api/1.0/...)", async () => {
+  const store = new InMemorySessionStore();
+
+  // Duffel v2
+  const dfRes = await handleWorkerRequest(
+    new Request("https://mock.travelkit.dev/duffel/air/offer_requests", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${DUFFEL_DEMO_TOKEN}`,
+        "Duffel-Version": "v2",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        data: {
+          slices: [{ origin: "IST", destination: "LHR", departure_date: "2027-06-15" }],
+          passengers: [{ type: "adult" }],
+        },
+      }),
+    }),
+    {},
+    { sessionStore: store, now: () => FIXED_NOW_MS },
+  );
+  assert.equal(dfRes.status, 201);
+  assert.equal(dfRes.headers.get("X-TravelKit-Provider"), "duffel");
+
+  // Hotelbeds 1.0
+  const hbSig = await createHotelbedsSignature(
+    HOTELBEDS_DEMO_API_KEY,
+    HOTELBEDS_DEMO_SECRET,
+    FIXED_TS_SEC,
+  );
+  const hbRes = await handleWorkerRequest(
+    new Request("https://mock.travelkit.dev/hotelbeds/hotel-api/1.0/hotels", {
+      method: "POST",
+      headers: {
+        "Api-key": HOTELBEDS_DEMO_API_KEY,
+        "X-Signature": hbSig,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        stay: { checkIn: "2027-06-10", checkOut: "2027-06-12" },
+        occupancies: [{ rooms: 1, adults: 2, children: 0 }],
+        hotels: { hotel: [10001] },
+      }),
+    }),
+    {},
+    { sessionStore: store, now: () => FIXED_NOW_MS },
+  );
+  assert.equal(hbRes.status, 200);
+  assert.equal(hbRes.headers.get("X-TravelKit-Provider"), "hotelbeds");
+});
+
+test("Worker validates X-TravelKit-Session format and bounds distinct sessions per IP", async () => {
+  const invalidRes = await handleWorkerRequest(
+    new Request("https://mock.travelkit.dev/health", {
+      headers: {
+        "CF-Connecting-IP": "198.51.100.42",
+        "X-TravelKit-Session": "bad session/with spaces!",
+      },
+    }),
+    {},
+    { now: () => FIXED_NOW_MS },
+  );
+  assert.equal(invalidRes.status, 400);
+  assert.equal((await invalidRes.json()).type, "invalid_session_id");
+
+  const ip = "198.51.100.99";
+  for (let i = 1; i <= 20; i++) {
+    const ok = await handleWorkerRequest(
+      new Request("https://mock.travelkit.dev/health", {
+        headers: {
+          "CF-Connecting-IP": ip,
+          "X-TravelKit-Session": `sess-${i}`,
+        },
+      }),
+      {},
+      { now: () => FIXED_NOW_MS },
+    );
+    assert.equal(ok.status, 200);
+  }
+
+  // Reusing an existing session remains allowed
+  const reuse = await handleWorkerRequest(
+    new Request("https://mock.travelkit.dev/health", {
+      headers: {
+        "CF-Connecting-IP": ip,
+        "X-TravelKit-Session": "sess-1",
+      },
+    }),
+    {},
+    { now: () => FIXED_NOW_MS },
+  );
+  assert.equal(reuse.status, 200);
+
+  // 21st distinct session in same 60s window is rejected with 429
+  const overflow = await handleWorkerRequest(
+    new Request("https://mock.travelkit.dev/health", {
+      headers: {
+        "CF-Connecting-IP": ip,
+        "X-TravelKit-Session": "sess-21",
+      },
+    }),
+    {},
+    { now: () => FIXED_NOW_MS },
+  );
+  assert.equal(overflow.status, 429);
+  assert.equal((await overflow.json()).type, "session_limit_exceeded");
+});
+
+test("Worker enforces Cloudflare MOCK_IP_LIMITER binding and includes non-affiliation disclaimer in /llms.txt and /index.json", async () => {
+  const denied = await handleWorkerRequest(
+    new Request("https://mock.travelkit.dev/health", {
+      headers: { "CF-Connecting-IP": "198.51.100.77" },
+    }),
+    {
+      MOCK_IP_LIMITER: {
+        async limit() {
+          return { success: false };
+        },
+      },
+    },
+    { now: () => FIXED_NOW_MS },
+  );
+  assert.equal(denied.status, 429);
+  assert.equal((await denied.json()).type, "rate_limit_exceeded");
+
+  const llmsRes = await handleWorkerRequest(new Request("https://mock.travelkit.dev/llms.txt"));
+  assert.equal(llmsRes.status, 200);
+  const llmsText = await llmsRes.text();
+  assert.match(llmsText, /not affiliated with/i);
+
+  const idxRes = await handleWorkerRequest(new Request("https://mock.travelkit.dev/index.json"));
+  assert.equal(idxRes.status, 200);
+  const idxBody = await idxRes.json();
+  assert.match(idxBody.disclaimer, /not affiliated with/i);
+  assert.equal(idxBody.providers.every((p) => p.tier === "contract-shaped"), true);
+});
+
+test("Worker HMAC-hashes anonymous IP sessions and isolates them from client-supplied X-TravelKit-Session", async () => {
+  const store = new InMemorySessionStore();
+  const auth = await createEanAuthHeader("tk_demo_key", "tk_demo_secret", FIXED_TS_SEC);
+  const baseHeaders = {
+    Authorization: auth,
+    Accept: "application/json",
+    "Customer-Ip": "203.0.113.5",
+  };
+  const env = { SESSION_HASH_SECRET: "unit-test-hmac-secret-1" };
+
+  // 1. Client sending reserved 'ip-' prefix is rejected with 400
+  const reservedRes = await handleWorkerRequest(
+    new Request("https://mock.travelkit.dev/health", {
+      headers: {
+        "CF-Connecting-IP": "203.0.113.99",
+        "X-TravelKit-Session": "ip-deadbeef0123456789abcd",
+      },
+    }),
+    env,
+    { sessionStore: store, now: () => FIXED_NOW_MS },
+  );
+  assert.equal(reservedRes.status, 400);
+  assert.equal((await reservedRes.json()).type, "invalid_session_id");
+
+  // 2. Anonymous visitor from IP A creates a quote
+  const availRes = await handleWorkerRequest(
+    new Request(
+      "https://mock.travelkit.dev/expedia-rapid/v3/properties/availability?checkin=2027-06-10&checkout=2027-06-12&currency=USD&country_code=US&language=en-US&occupancy=2&property_id=10001&sales_channel=website&sales_environment=hotel_only",
+      { headers: { ...baseHeaders, "CF-Connecting-IP": "203.0.113.5" } },
+    ),
+    env,
+    { sessionStore: store, now: () => FIXED_NOW_MS },
+  );
+  assert.equal(availRes.status, 200);
+  const anonHeader = availRes.headers.get("X-TravelKit-Session") ?? "";
+  assert.match(anonHeader, /^ip-[a-f0-9]{24}$/);
+  const avail = await availRes.json();
+  const priceCheckHref = Object.values(avail[0].rooms[0].rates[0].bed_groups)[0].links.price_check.href;
+
+  // 3. Attacker sending the exact echoed 'ip-<hash>' gets 400
+  const hijackWithPrefix = await handleWorkerRequest(
+    new Request(`https://mock.travelkit.dev/expedia-rapid${priceCheckHref}`, {
+      headers: {
+        ...baseHeaders,
+        "CF-Connecting-IP": "198.51.100.88",
+        "X-TravelKit-Session": anonHeader,
+      },
+    }),
+    env,
+    { sessionStore: store, now: () => FIXED_NOW_MS },
+  );
+  assert.equal(hijackWithPrefix.status, 400);
+
+  // 4. Attacker stripping 'ip-' and sending the raw hash lands in 'u:<hash>' and CANNOT read 'ip:<hash>'
+  const rawHash = anonHeader.slice(3);
+  const hijackWithoutPrefix = await handleWorkerRequest(
+    new Request(`https://mock.travelkit.dev/expedia-rapid${priceCheckHref}`, {
+      headers: {
+        ...baseHeaders,
+        "CF-Connecting-IP": "198.51.100.88",
+        "X-TravelKit-Session": rawHash,
+      },
+    }),
+    env,
+    { sessionStore: store, now: () => FIXED_NOW_MS },
+  );
+  assert.equal(hijackWithoutPrefix.status, 410, "user namespace must not read anonymous IP namespace");
+
+  // 5. Same anonymous IP A CAN still read its own quote
+  const ownerPc = await handleWorkerRequest(
+    new Request(`https://mock.travelkit.dev/expedia-rapid${priceCheckHref}`, {
+      headers: { ...baseHeaders, "CF-Connecting-IP": "203.0.113.5" },
+    }),
+    env,
+    { sessionStore: store, now: () => FIXED_NOW_MS },
+  );
+  assert.equal(ownerPc.status, 200);
+  assert.equal((await ownerPc.json()).status, "matched");
+
+  // 6. Different SESSION_HASH_SECRET produces a different anonymous IP hash
+  const diffSecretRes = await handleWorkerRequest(
+    new Request(
+      "https://mock.travelkit.dev/expedia-rapid/v3/properties/availability?checkin=2027-06-10&checkout=2027-06-12&currency=USD&country_code=US&language=en-US&occupancy=2&property_id=10001&sales_channel=website&sales_environment=hotel_only",
+      { headers: { ...baseHeaders, "CF-Connecting-IP": "203.0.113.5" } },
+    ),
+    { SESSION_HASH_SECRET: "unit-test-hmac-secret-2" },
+    { sessionStore: store, now: () => FIXED_NOW_MS },
+  );
+  assert.equal(diffSecretRes.status, 200);
+  assert.notEqual(diffSecretRes.headers.get("X-TravelKit-Session"), anonHeader);
+});
+
+test("Worker enforces streaming UTF-8 byte body limit (413) on POST/PUT/PATCH before dispatch", async () => {
+  // Multi-byte UTF-8 body: 25,000 '€' chars = 75,000 bytes (> 65,536) even though .length < 65,536
+  const oversizedStream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode("€".repeat(25_000)));
+      controller.close();
+    },
+  });
+  const res = await handleWorkerRequest(
+    new Request("https://mock.travelkit.dev/_webhooks/preview", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: oversizedStream,
+      duplex: "half",
+    }),
+  );
+  assert.equal(res.status, 413);
+  assert.equal((await res.json()).type, "payload_too_large");
+});
+
+function createMockDurableObjectState() {
+  const kv = new Map();
+  let alarmAt = null;
+  return {
+    kv,
+    getAlarm: () => alarmAt,
+    state: {
+      storage: {
+        async get(key) {
+          return kv.get(key);
+        },
+        async put(key, value) {
+          kv.set(key, structuredClone(value));
+        },
+        async delete(key) {
+          return kv.delete(key);
+        },
+        async list(opts) {
+          const prefix = opts?.prefix ?? "";
+          const out = new Map();
+          for (const [k, v] of kv.entries()) {
+            if (k.startsWith(prefix)) out.set(k, structuredClone(v));
+          }
+          return out;
+        },
+        async setAlarm(ms) {
+          alarmAt = ms;
+        },
+        async deleteAll() {
+          kv.clear();
+          alarmAt = null;
+        },
+      },
+    },
+  };
+}
+
+function createMockDurableObjectNamespace() {
+  const instances = new Map();
+  const seenNames = [];
+  return {
+    instances,
+    seenNames,
+    namespace: {
+      idFromName(name) {
+        seenNames.push(name);
+        return { toString: () => name, name };
+      },
+      get(id) {
+        const key = id.toString();
+        let entry = instances.get(key);
+        if (!entry) {
+          const mock = createMockDurableObjectState();
+          entry = { doInstance: new BookingSessionDO(mock.state), mock };
+          instances.set(key, entry);
+        }
+        return {
+          fetch(url, init) {
+            return entry.doInstance.fetch(new Request(url, init));
+          },
+        };
+      },
+    },
+  };
+}
+
+test("BookingSessionDO supports get/set/delete/TTL expiry/200-key eviction/alarm cleanup and rejects unknown ops", async () => {
+  const mock = createMockDurableObjectState();
+  const sessionDo = new BookingSessionDO(mock.state);
+
+  const rpc = async (payload) =>
+    sessionDo.fetch(
+      new Request("https://session.internal/rpc", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }),
+    );
+
+  // Set & Get
+  const setRes = await rpc({ op: "set", key: "k1", value: { ok: true }, ttlSeconds: 60 });
+  assert.equal(setRes.status, 200);
+  assert.ok(mock.getAlarm() !== null, "set must schedule inactivity alarm");
+
+  const getRes = await rpc({ op: "get", key: "k1" });
+  assert.deepEqual(await getRes.json(), { found: true, value: { ok: true } });
+
+  // Delete
+  const delRes = await rpc({ op: "delete", key: "k1" });
+  assert.equal(delRes.status, 200);
+  const afterDel = await rpc({ op: "get", key: "k1" });
+  assert.deepEqual(await afterDel.json(), { found: false, value: null });
+
+  // TTL expiry cleans up on get
+  await rpc({ op: "set", key: "expired", value: "old", ttlSeconds: -1 });
+  const expGet = await rpc({ op: "get", key: "expired" });
+  assert.deepEqual(await expGet.json(), { found: false, value: null });
+  assert.equal(mock.kv.has("kv:expired"), false);
+
+  // 200-key cap evicts oldest-expiring entry
+  await rpc({ op: "set", key: "soonest", value: 0, ttlSeconds: 10 });
+  for (let i = 1; i < 200; i++) {
+    await rpc({ op: "set", key: `item-${i}`, value: i, ttlSeconds: 600 + i });
+  }
+  assert.equal(mock.kv.size, 200);
+  await rpc({ op: "set", key: "item-200", value: 200, ttlSeconds: 1200 });
+  assert.equal(mock.kv.size, 200);
+  assert.equal(mock.kv.has("kv:soonest"), false, "oldest-expiring key must be evicted");
+  assert.equal(mock.kv.has("kv:item-200"), true);
+
+  // Removed rateLimit op / unknown op returns 400
+  const unknownRes = await rpc({ op: "rateLimit", limitPerMinute: 10, nowMs: Date.now() });
+  assert.equal(unknownRes.status, 400);
+
+  // Alarm wipes storage
+  await sessionDo.alarm();
+  assert.equal(mock.kv.size, 0);
+});
+
+test("DurableObjectSessionStore + handleWorkerRequest work end-to-end with mocked DO namespace and rate limiter", async () => {
+  const { namespace, seenNames } = createMockDurableObjectNamespace();
+  const sessionLimiterCalls = [];
+  const sessionLimiter = {
+    async limit({ key }) {
+      sessionLimiterCalls.push(key);
+      return { success: true };
+    },
+  };
+
+  // Direct store RPC error handling when DO returns 500
+  const failingNs = {
+    idFromName: (name) => ({ toString: () => name }),
+    get: () => ({ fetch: async () => new Response("boom", { status: 500 }) }),
+  };
+  const failingStore = new DurableObjectSessionStore(failingNs);
+  await assert.rejects(() => failingStore.get("s", "k"), /HTTP 500/);
+  await assert.rejects(() => failingStore.set("s", "k", 1, 60), /HTTP 500/);
+  await assert.rejects(() => failingStore.delete("s", "k"), /HTTP 500/);
+
+  // Direct MOCK_SESSION_LIMITER denial
+  const denyingStore = new DurableObjectSessionStore(namespace, {
+    async limit() {
+      return { success: false };
+    },
+  });
+  const rlDenied = await denyingStore.checkRateLimit("u:denied", 120, FIXED_NOW_MS);
+  assert.equal(rlDenied.exceeded, true);
+  assert.equal(rlDenied.remaining, 0);
+
+  // Full worker flow backed by real BookingSessionDO via mocked DurableObjectNamespace
+  const auth = await createEanAuthHeader("tk_demo_key", "tk_demo_secret", FIXED_TS_SEC);
+  const headers = {
+    Authorization: auth,
+    Accept: "application/json",
+    "Customer-Ip": "198.51.100.12",
+    "CF-Connecting-IP": "198.51.100.12",
+    "X-TravelKit-Session": "ci-do-flow",
+  };
+  const env = {
+    BOOKING_SESSIONS: namespace,
+    MOCK_SESSION_LIMITER: sessionLimiter,
+    SESSION_HASH_SECRET: "do-test-secret",
+  };
+
+  const availRes = await handleWorkerRequest(
+    new Request(
+      "https://mock.travelkit.dev/expedia-rapid/v3/properties/availability?checkin=2027-06-10&checkout=2027-06-12&currency=EUR&country_code=TR&language=en-US&occupancy=2&property_id=10001&sales_channel=website&sales_environment=hotel_only",
+      { headers },
+    ),
+    env,
+    { now: () => FIXED_NOW_MS },
+  );
+  assert.equal(availRes.status, 200);
+  const avail = await availRes.json();
+  const pcHref = Object.values(avail[0].rooms[0].rates[0].bed_groups)[0].links.price_check.href;
+
+  const pcRes = await handleWorkerRequest(
+    new Request(`https://mock.travelkit.dev/expedia-rapid${pcHref}`, { headers }),
+    env,
+    { now: () => FIXED_NOW_MS },
+  );
+  assert.equal(pcRes.status, 200);
+  assert.equal((await pcRes.json()).status, "matched");
+
+  assert.ok(seenNames.includes("u:ci-do-flow"), "client sessions must map to u: DO namespace");
+  assert.ok(sessionLimiterCalls.includes("sess:u:ci-do-flow"));
+});
+
+test("Worker supports HEAD on / and /health and logs safe structured error metadata on unexpected failures", async () => {
+  const headRoot = await handleWorkerRequest(
+    new Request("https://mock.travelkit.dev/", { method: "HEAD" }),
+  );
+  assert.equal(headRoot.status, 200);
+  assert.equal(headRoot.body, null);
+  assert.equal(await headRoot.text(), "");
+  assert.match(headRoot.headers.get("Content-Type") ?? "", /application\/json/);
+
+  const headHealth = await handleWorkerRequest(
+    new Request("https://mock.travelkit.dev/health", { method: "HEAD" }),
+  );
+  assert.equal(headHealth.status, 200);
+  assert.equal(headHealth.body, null);
+  assert.equal(await headHealth.text(), "");
+  assert.match(headHealth.headers.get("Content-Type") ?? "", /application\/json/);
+
+  const logged = [];
+  const originalError = console.error;
+  console.error = (...args) => {
+    logged.push(args.join(" "));
+  };
+  try {
+    const errRes = await handleWorkerRequest(
+      new Request("https://mock.travelkit.dev/health?api_key=leak_me_not", {
+        method: "GET",
+        headers: {
+          "CF-Connecting-IP": "203.0.113.77",
+          Authorization: "Bearer super_secret_worker_token",
+          "X-TravelKit-Session": "worker-secret-session",
+        },
+      }),
+      {
+        MOCK_IP_LIMITER: {
+          async limit() {
+            throw new TypeError("rate limiter binding failed");
+          },
+        },
+      },
+      { now: () => FIXED_NOW_MS },
+    );
+    assert.equal(errRes.status, 500);
+    assert.equal((await errRes.json()).type, "internal_error");
+  } finally {
+    console.error = originalError;
+  }
+
+  assert.equal(logged.length, 1);
+  assert.doesNotMatch(logged[0], /203\.0\.113\.77/);
+  assert.doesNotMatch(logged[0], /super_secret_worker_token/);
+  assert.doesNotMatch(logged[0], /worker-secret-session/);
+  assert.doesNotMatch(logged[0], /leak_me_not/);
+  const parsed = JSON.parse(logged[0]);
+  assert.deepEqual(parsed, {
+    event: "mock_unhandled_error",
+    source: "worker",
+    method: "GET",
+    pathname: "/health",
+    errorName: "TypeError",
+    errorMessage: "rate limiter binding failed",
+  });
+});
+
+test("Worker falls back to lazy per-isolate HMAC key and logs one-time warning when SESSION_HASH_SECRET is absent", async () => {
+  const store = new InMemorySessionStore();
+  const auth = await createEanAuthHeader("tk_demo_key", "tk_demo_secret", FIXED_TS_SEC);
+  const clientIp = "203.0.113.199";
+  const headers = {
+    Authorization: auth,
+    Accept: "application/json",
+    "Customer-Ip": clientIp,
+    "CF-Connecting-IP": clientIp,
+  };
+
+  const logged = [];
+  const originalError = console.error;
+  console.error = (...args) => {
+    logged.push(args.join(" "));
+  };
+  try {
+    // 1. First anonymous request without SESSION_HASH_SECRET warns once and hashes IP cleanly
+    const availRes = await handleWorkerRequest(
+      new Request(
+        "https://mock.travelkit.dev/expedia-rapid/v3/properties/availability?checkin=2027-06-10&checkout=2027-06-12&currency=USD&country_code=US&language=en-US&occupancy=2&property_id=10001&sales_channel=website&sales_environment=hotel_only",
+        { headers },
+      ),
+      {},
+      { sessionStore: store, now: () => FIXED_NOW_MS },
+    );
+    assert.equal(availRes.status, 200);
+    const firstSession = availRes.headers.get("X-TravelKit-Session") ?? "";
+    assert.match(firstSession, /^ip-[a-f0-9]{24}$/);
+    const avail = await availRes.json();
+    const priceCheckHref = Object.values(avail[0].rooms[0].rates[0].bed_groups)[0].links.price_check.href;
+
+    // 2. Second request without SESSION_HASH_SECRET reuses the same per-isolate key and does NOT log again
+    const pcRes = await handleWorkerRequest(
+      new Request(`https://mock.travelkit.dev/expedia-rapid${priceCheckHref}`, { headers }),
+      {},
+      { sessionStore: store, now: () => FIXED_NOW_MS },
+    );
+    assert.equal(pcRes.status, 200);
+    assert.equal(pcRes.headers.get("X-TravelKit-Session"), firstSession);
+    assert.equal((await pcRes.json()).status, "matched");
+
+    // 3. Whitespace-only SESSION_HASH_SECRET also uses fallback without logging a second time
+    const wsRes = await handleWorkerRequest(
+      new Request(`https://mock.travelkit.dev/expedia-rapid${priceCheckHref}`, { headers }),
+      { SESSION_HASH_SECRET: "   " },
+      { sessionStore: store, now: () => FIXED_NOW_MS },
+    );
+    assert.equal(wsRes.status, 200);
+    assert.equal(wsRes.headers.get("X-TravelKit-Session"), firstSession);
+  } finally {
+    console.error = originalError;
+  }
+
+  assert.equal(logged.length, 1, "missing SESSION_HASH_SECRET warning must be emitted exactly once per isolate");
+  assert.doesNotMatch(logged[0], /203\.0\.113\.199/);
+  const parsed = JSON.parse(logged[0]);
+  assert.deepEqual(parsed, {
+    level: "warn",
+    event: "mock_missing_session_hash_secret",
+    message:
+      "SESSION_HASH_SECRET is not configured; anonymous IP sessions will not persist across isolates. Set it via wrangler secret put SESSION_HASH_SECRET.",
+  });
+});
+
+test("BookingSessionDO and DurableObjectSessionStore reject >1024-byte UTF-8 and control-char keys before touching DO storage", async () => {
+  let storageCalls = 0;
+  const mock = createMockDurableObjectState();
+  const wrappedState = {
+    storage: {
+      async get(key) {
+        storageCalls += 1;
+        return mock.state.storage.get(key);
+      },
+      async put(key, value) {
+        storageCalls += 1;
+        return mock.state.storage.put(key, value);
+      },
+      async delete(key) {
+        storageCalls += 1;
+        return mock.state.storage.delete(key);
+      },
+      list: mock.state.storage.list,
+      setAlarm: mock.state.storage.setAlarm,
+      deleteAll: mock.state.storage.deleteAll,
+    },
+  };
+  const sessionDo = new BookingSessionDO(wrappedState);
+
+  const rpc = (payload) =>
+    sessionDo.fetch(
+      new Request("https://session.internal/rpc", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }),
+    );
+
+  // Oversized ASCII key ("kv:" + 1022 = 1025 bytes > 1024)
+  const overAscii = "a".repeat(1022);
+  assert.equal((await rpc({ op: "set", key: overAscii, value: 1, ttlSeconds: 60 })).status, 400);
+  assert.equal((await rpc({ op: "get", key: overAscii })).status, 400);
+  assert.equal((await rpc({ op: "delete", key: overAscii })).status, 400);
+
+  // Oversized multi-byte UTF-8 key (341 * 3 = 1023 + 3 = 1026 bytes > 1024)
+  const overUtf8 = "€".repeat(341);
+  assert.equal((await rpc({ op: "set", key: overUtf8, value: 1, ttlSeconds: 60 })).status, 400);
+
+  // Control characters & empty key
+  assert.equal((await rpc({ op: "set", key: "bad\u0000key", value: 1, ttlSeconds: 60 })).status, 400);
+  assert.equal((await rpc({ op: "get", key: "" })).status, 400);
+
+  // Malformed JSON RPC payload returns 400
+  const badJson = await sessionDo.fetch(
+    new Request("https://session.internal/rpc", { method: "POST", body: "not-json" }),
+  );
+  assert.equal(badJson.status, 400);
+
+  assert.equal(storageCalls, 0, "invalid storage keys must never reach DO storage");
+
+  // Exact 1024-byte UTF-8 key ("kv:" + 1021 = 1024) succeeds
+  const exact1024 = "a".repeat(1021);
+  assert.equal((await rpc({ op: "set", key: exact1024, value: "ok", ttlSeconds: 60 })).status, 200);
+  const exactGet = await rpc({ op: "get", key: exact1024 });
+  assert.equal(exactGet.status, 200);
+  assert.deepEqual(await exactGet.json(), { found: true, value: "ok" });
+
+  // DurableObjectSessionStore validates keys before instantiating any DO stub
+  const { namespace, seenNames } = createMockDurableObjectNamespace();
+  const doStore = new DurableObjectSessionStore(namespace);
+  await assert.rejects(() => doStore.get("u:test", overAscii), RangeError);
+  await assert.rejects(() => doStore.set("u:test", overUtf8, 1, 60), RangeError);
+  await assert.rejects(() => doStore.delete("u:test", "bad\u0000key"), RangeError);
+  assert.equal(seenNames.length, 0, "oversized keys must not spawn a DO stub");
+
+  // End-to-end Worker + BookingSessionDO returns 400 (never 500) on oversized Idempotency-Key & clientReference
+  const env = { BOOKING_SESSIONS: namespace, SESSION_HASH_SECRET: "do-bounds-secret" };
+  const dfRes = await handleWorkerRequest(
+    new Request("https://mock.travelkit.dev/duffel/air/orders", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${DUFFEL_DEMO_TOKEN}`,
+        "Duffel-Version": "v2",
+        "Content-Type": "application/json",
+        "Idempotency-Key": "x".repeat(3000),
+      },
+      body: JSON.stringify({ data: {} }),
+    }),
+    env,
+    { now: () => FIXED_NOW_MS },
+  );
+  assert.equal(dfRes.status, 400);
+
+  const hbSig = await createHotelbedsSignature(
+    HOTELBEDS_DEMO_API_KEY,
+    HOTELBEDS_DEMO_SECRET,
+    FIXED_TS_SEC,
+  );
+  const hbRes = await handleWorkerRequest(
+    new Request("https://mock.travelkit.dev/hotelbeds/hotel-api/1.0/bookings", {
+      method: "POST",
+      headers: {
+        "Api-key": HOTELBEDS_DEMO_API_KEY,
+        "X-Signature": hbSig,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        holder: { name: "Ada", surname: "Lovelace" },
+        clientReference: "y".repeat(3000),
+        rooms: [{ rateKey: "dummy" }],
+      }),
+    }),
+    env,
+    { now: () => FIXED_NOW_MS },
+  );
+  assert.equal(hbRes.status, 400);
+});
+
+test("BookingSessionDO refreshes 30-min inactivity alarm on reads and enforces per-value byte limit", async () => {
+  const alarms = [];
+  const kv = new Map();
+  let putCalls = 0;
+  const state = {
+    storage: {
+      async get(key) {
+        return kv.get(key);
+      },
+      async put(key, value) {
+        putCalls += 1;
+        kv.set(key, value);
+      },
+      async delete(key) {
+        kv.delete(key);
+      },
+      async list({ prefix }) {
+        const out = new Map();
+        for (const [k, v] of kv.entries()) {
+          if (!prefix || k.startsWith(prefix)) out.set(k, v);
+        }
+        return out;
+      },
+      async setAlarm(ts) {
+        alarms.push(ts);
+      },
+      async deleteAll() {
+        kv.clear();
+      },
+    },
+  };
+  const sessionDo = new BookingSessionDO(state);
+  const rpc = (payload) =>
+    sessionDo.fetch(
+      new Request("https://session.internal/rpc", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }),
+    );
+
+  const originalNow = Date.now;
+  let fakeNow = Date.parse("2027-01-15T12:00:00Z");
+  Date.now = () => fakeNow;
+  try {
+    // 1. Initial write sets alarm at +30m
+    assert.equal((await rpc({ op: "set", key: "bk:1", value: { ok: true }, ttlSeconds: 3600 })).status, 200);
+    assert.equal(alarms.length, 1);
+    assert.equal(alarms[0], fakeNow + 30 * 60 * 1000);
+
+    // 2. Read after 10 minutes refreshes the inactivity alarm (+30m from read time)
+    fakeNow += 10 * 60 * 1000;
+    const hitRes = await rpc({ op: "get", key: "bk:1" });
+    assert.equal(hitRes.status, 200);
+    assert.deepEqual(await hitRes.json(), { found: true, value: { ok: true } });
+    assert.equal(alarms.length, 2);
+    assert.equal(alarms[1], fakeNow + 30 * 60 * 1000);
+
+    // 3. Read of missing key after another 10 minutes does NOT refresh alarm
+    fakeNow += 10 * 60 * 1000;
+    const missRes = await rpc({ op: "get", key: "bk:missing" });
+    assert.equal(missRes.status, 200);
+    assert.deepEqual(await missRes.json(), { found: false, value: null });
+    assert.equal(alarms.length, 2);
+
+    // 4. Oversized value (> MAX_STORAGE_VALUE_BYTES) returns 413 without touching DO storage
+    const putsBefore = putCalls;
+    const oversized = "x".repeat(MAX_STORAGE_VALUE_BYTES + 1);
+    const overRes = await rpc({ op: "set", key: "bk:big", value: oversized, ttlSeconds: 60 });
+    assert.equal(overRes.status, 413);
+    assert.equal(putCalls, putsBefore);
+
+    // 5. DurableObjectSessionStore also rejects oversized value before instantiating DO stub
+    const { namespace, seenNames } = createMockDurableObjectNamespace();
+    const doStore = new DurableObjectSessionStore(namespace);
+    await assert.rejects(() => doStore.set("u:size-check", "bk:big", oversized, 60), RangeError);
+    assert.equal(seenNames.length, 0);
+  } finally {
+    Date.now = originalNow;
+  }
+});
+
+test("Oversized stateful booking payload returns HTTP 413 payload_too_large instead of 500", async () => {
+  const { namespace } = createMockDurableObjectNamespace();
+  const env = { BOOKING_SESSIONS: namespace, SESSION_HASH_SECRET: "oversize-secret" };
+  const headers = {
+    Authorization: "Bearer duffel_test_tk_demo",
+    "Duffel-Version": "v2",
+    "Content-Type": "application/json",
+    "CF-Connecting-IP": "198.51.100.77",
+    "X-TravelKit-Session": "oversize-order-test",
+  };
+
+  // 1. Create a valid Duffel offer request
+  const reqRes = await handleWorkerRequest(
+    new Request("https://mock.travelkit.dev/duffel/air/offer_requests", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        data: {
+          slices: [{ origin: "LHR", destination: "JFK", departure_date: "2027-07-10" }],
+          passengers: [{ type: "adult" }],
+        },
+      }),
+    }),
+    env,
+    { now: () => FIXED_NOW_MS },
+  );
+  assert.equal(reqRes.status, 201);
+  const offerReq = await reqRes.json();
+  const offer = offerReq.data.offers[0];
+  const passengerId = offer.passengers[0].id;
+
+  // 2. Submit an order under the 64 KiB body limit whose stored object exceeds 32 KiB DO limit
+  const hugeNote = "A".repeat(36 * 1024);
+  const orderRes = await handleWorkerRequest(
+    new Request("https://mock.travelkit.dev/duffel/air/orders", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        data: {
+          selected_offers: [offer.id],
+          payments: [
+            {
+              type: "balance",
+              amount: offer.total_amount,
+              currency: offer.total_currency,
+            },
+          ],
+          passengers: [
+            {
+              id: passengerId,
+              given_name: hugeNote,
+              family_name: "Traveler",
+              born_on: "1990-01-01",
+              email: "traveler@example.com",
+              phone_number: "+442079460000",
+              gender: "m",
+              title: "mr",
+            },
+          ],
+        },
+      }),
+    }),
+    env,
+    { now: () => FIXED_NOW_MS },
+  );
+  assert.equal(orderRes.status, 413);
+  const body = await orderRes.json();
+  assert.equal(body.type, "payload_too_large");
+});
+
+test("IPv6 clients in the same /64 share MOCK_IP_LIMITER keys and session cardinality limits", async () => {
+  const limiterKeys = [];
+  const env = {
+    MOCK_IP_LIMITER: {
+      async limit({ key }) {
+        limiterKeys.push(key);
+        return { success: true };
+      },
+    },
+    SESSION_HASH_SECRET: "ipv6-secret",
+  };
+
+  for (let i = 1; i <= 20; i++) {
+    const res = await handleWorkerRequest(
+      new Request("https://mock.travelkit.dev/health", {
+        headers: {
+          "CF-Connecting-IP": `2001:db8:cafe:1234::${i.toString(16)}`,
+          "X-TravelKit-Session": `v6-sess-${i}`,
+        },
+      }),
+      env,
+      { now: () => FIXED_NOW_MS },
+    );
+    assert.equal(res.status, 200);
+  }
+
+  assert.ok(
+    limiterKeys.every((k) => k === "ip:2001:db8:cafe:1234::/64"),
+    `expected all keys normalized to /64, got: ${JSON.stringify(limiterKeys.slice(0, 3))}`,
+  );
+
+  // 21st distinct session from yet another interface ID in the same /64 is rejected with 429
+  const blocked = await handleWorkerRequest(
+    new Request("https://mock.travelkit.dev/health", {
+      headers: {
+        "CF-Connecting-IP": "2001:0db8:cafe:1234:ffff:eeee:dddd:cccc",
+        "X-TravelKit-Session": "v6-sess-21",
+      },
+    }),
+    env,
+    { now: () => FIXED_NOW_MS },
+  );
+  assert.equal(blocked.status, 429);
+  const blockedBody = await blocked.json();
+  assert.equal(blockedBody.type, "session_limit_exceeded");
+});
+
+test("Mock HTML landing page includes non-affiliation notice in meta and OG descriptions", async () => {
+  const res = await handleWorkerRequest(
+    new Request("https://mock.travelkit.dev/", { headers: { Accept: "text/html" } }),
+  );
+  assert.equal(res.status, 200);
+  const html = await res.text();
+  assert.match(html, /Unofficial, independent stateful travel API sandboxes \(not affiliated with listed providers\)/);
+});

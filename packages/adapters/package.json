@@ -1,0 +1,102 @@
+{
+  "name": "@travelkit/mock-adapters",
+  "version": "0.1.0",
+  "description": "Unofficial contract-shaped stateful travel API mock adapters for 9 travel API providers (Expedia Rapid, Duffel, Hotelbeds, Booking.com, GetYourGuide, Apaleo, Airwallex, Rail Europe, Avis Budget) + signed webhook simulator. Not affiliated with listed providers.",
+  "license": "MIT",
+  "homepage": "https://travelkit.dev/mock",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/travelkitdev/mock.git",
+    "directory": "packages/adapters"
+  },
+  "bugs": {
+    "url": "https://github.com/travelkitdev/mock/issues"
+  },
+  "keywords": [
+    "travel",
+    "traveltech",
+    "mock",
+    "sandbox",
+    "expedia-rapid",
+    "duffel",
+    "hotelbeds",
+    "booking-com",
+    "getyourguide",
+    "apaleo",
+    "airwallex",
+    "rail-europe",
+    "avis-budget",
+    "acriss",
+    "ndc",
+    "travelkit"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./expedia-rapid": {
+      "types": "./dist/expedia-rapid/index.d.ts",
+      "default": "./dist/expedia-rapid/index.js"
+    },
+    "./duffel": {
+      "types": "./dist/duffel/index.d.ts",
+      "default": "./dist/duffel/index.js"
+    },
+    "./hotelbeds": {
+      "types": "./dist/hotelbeds/index.d.ts",
+      "default": "./dist/hotelbeds/index.js"
+    },
+    "./booking-com": {
+      "types": "./dist/booking-com/index.d.ts",
+      "default": "./dist/booking-com/index.js"
+    },
+    "./getyourguide": {
+      "types": "./dist/getyourguide/index.d.ts",
+      "default": "./dist/getyourguide/index.js"
+    },
+    "./apaleo": {
+      "types": "./dist/apaleo/index.d.ts",
+      "default": "./dist/apaleo/index.js"
+    },
+    "./airwallex": {
+      "types": "./dist/airwallex/index.d.ts",
+      "default": "./dist/airwallex/index.js"
+    },
+    "./rail-europe": {
+      "types": "./dist/rail-europe/index.d.ts",
+      "default": "./dist/rail-europe/index.js"
+    },
+    "./avis-budget": {
+      "types": "./dist/avis-budget/index.d.ts",
+      "default": "./dist/avis-budget/index.js"
+    },
+    "./webhooks": {
+      "types": "./dist/webhooks/index.d.ts",
+      "default": "./dist/webhooks/index.js"
+    }
+  },
+  "files": ["dist", "!dist/**/*.map", "README.md", "LICENSE"],
+  "dependencies": {
+    "@travelkit/mock-core": "workspace:*"
+  },
+  "devDependencies": {
+    "ajv": "^8.17.1",
+    "ajv-formats": "^3.0.1"
+  },
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "build": "node -e \"import('node:fs').then(f=>f.rmSync('dist',{recursive:true,force:true}))\" && tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test test/*.test.mjs",
+    "prepublishOnly": "pnpm run build && pnpm run test"
+  }
+}

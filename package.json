@@ -1,0 +1,27 @@
+{
+  "name": "travelkit-mock-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Independent contract-shaped stateful travel API sandboxes and mock runtime powering mock.travelkit.dev",
+  "license": "MIT",
+  "packageManager": "pnpm@12.18.0",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "sync:datasets": "node scripts/sync-datasets.mjs",
+    "build": "pnpm -r build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test",
+    "check": "pnpm build && pnpm typecheck && pnpm test",
+    "dev:worker": "pnpm --filter @travelkit/mock-api-worker run dev",
+    "deploy:worker": "pnpm --filter @travelkit/mock-api-worker run deploy"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250906.0",
+    "ajv": "^8.17.1",
+    "ajv-formats": "^3.0.1",
+    "typescript": "^5.9.3",
+    "wrangler": "4.173.1"
+  }
+}

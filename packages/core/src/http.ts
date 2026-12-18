@@ -1,0 +1,313 @@
+import type { RateLimitState } from "./session-store.js";
+
+export const CORS_ALLOW_HEADERS = [
+  "Accept",
+  "Accept-Encoding",
+  "Api-key",
+  "Authorization",
+  "client_id",
+  "Content-Type",
+  "Customer-Ip",
+  "Customer-Session-Id",
+  "Duffel-Version",
+  "Idempotency-Key",
+  "Test",
+  "User-Agent",
+  "X-Access-Token",
+  "X-Affiliate-Id",
+  "X-Api-Key",
+  "X-Client-Id",
+  "X-Point-Of-Sale",
+  "X-Signature",
+  "X-TravelKit-Auth-Mode",
+  "X-TravelKit-Latency",
+  "X-TravelKit-Scenario",
+  "X-TravelKit-Seed",
+  "X-TravelKit-Session",
+].join(", ");
+
+export const CORS_EXPOSE_HEADERS = [
+  "Link",
+  "Rate-Limit-Limit",
+  "Rate-Limit-Remaining",
+  "Rate-Limit-Reset",
+  "Retry-After",
+  "X-TravelKit-Auth-Hint",
+  "X-TravelKit-Mock",
+  "X-TravelKit-Provider",
+  "X-TravelKit-Provider-Version",
+  "X-TravelKit-RateLimit-Reason",
+  "X-TravelKit-Scenario-Applied",
+  "X-TravelKit-Session",
+].join(", ");
+
+export function applyCorsHeaders(headers: Headers): void {
+  headers.set("Access-Control-Allow-Origin", "*");
+  headers.set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
+  headers.set("Access-Control-Allow-Headers", CORS_ALLOW_HEADERS);
+  headers.set("Access-Control-Expose-Headers", CORS_EXPOSE_HEADERS);
+  headers.set("Access-Control-Max-Age", "86400");
+}
+
+export function buildPreflightResponse(): Response {
+  const headers = new Headers();
+  applyCorsHeaders(headers);
+  return new Response(null, { status: 204, headers });
+}
+
+export interface JsonResponseOptions {
+  status?: number;
+  headers?: Record<string, string>;
+  provider?: string;
+  providerVersion?: string;
+  sessionId?: string;
+  scenarioApplied?: string | null;
+  rateLimit?: RateLimitState;
+}
+
+export function jsonResponse(body: unknown, options: JsonResponseOptions = {}): Response {
+  const status = options.status ?? 200;
+  const headers = new Headers(options.headers);
+  headers.set("Content-Type", "application/json; charset=utf-8");
+  headers.set("X-Content-Type-Options", "nosniff");
+  headers.set("Cache-Control", "no-store");
+  headers.set("X-TravelKit-Mock", "true");
+
+  if (options.provider) headers.set("X-TravelKit-Provider", options.provider);
+  if (options.providerVersion) {
+    headers.set("X-TravelKit-Provider-Version", options.providerVersion);
+  }
+  if (options.sessionId) headers.set("X-TravelKit-Session", options.sessionId);
+  if (options.scenarioApplied) {
+    headers.set("X-TravelKit-Scenario-Applied", options.scenarioApplied);
+  }
+  if (options.rateLimit) {
+    headers.set("Rate-Limit-Limit", String(options.rateLimit.limit));
+    headers.set("Rate-Limit-Remaining", String(options.rateLimit.remaining));
+    headers.set("Rate-Limit-Reset", String(options.rateLimit.resetEpochSeconds));
+  }
+
+  applyCorsHeaders(headers);
+
+  if (status === 204) {
+    headers.delete("Content-Type");
+    return new Response(null, { status: 204, headers });
+  }
+
+  return new Response(JSON.stringify(body), { status, headers });
+}
+
+export const MAX_REQUEST_BODY_BYTES = 64 * 1024;
+
+export function safeDecodePathSegment(segment: string): string | null {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return null;
+  }
+}
+
+export type LimitedBodyBytesResult =
+  | { readonly ok: true; readonly bytes: Uint8Array; readonly byteLength: number }
+  | { readonly ok: false; readonly status: 413; readonly error: string };
+
+export type LimitedBodyResult =
+  | { readonly ok: true; readonly text: string; readonly byteLength: number }
+  | { readonly ok: false; readonly status: 413; readonly error: string };
+
+export type LimitedJsonBodyResult<T> =
+  | { readonly ok: true; readonly data: T; readonly rawText: string; readonly byteLength: number }
+  | { readonly ok: false; readonly status: 400 | 413; readonly error: string };
+
+const utf8Encoder = new TextEncoder();
+const utf8Decoder = new TextDecoder();
+
+export async function readLimitedBodyBytes(
+  request: Request,
+  maxBytes: number = MAX_REQUEST_BODY_BYTES,
+): Promise<LimitedBodyBytesResult> {
+  const rawCl = request.headers.get("content-length")?.trim();
+  if (rawCl && /^\d+$/.test(rawCl)) {
+    const declared = Number.parseInt(rawCl, 10);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      if (request.body) {
+        await request.body.cancel().catch(() => {});
+      }
+      return {
+        ok: false,
+        status: 413,
+        error: `Request body exceeds ${maxBytes}-byte limit.`,
+      };
+    }
+  }
+
+  if (!request.body) {
+    const fallbackText = await request.text();
+    const encoded = utf8Encoder.encode(fallbackText);
+    if (encoded.byteLength > maxBytes) {
+      return {
+        ok: false,
+        status: 413,
+        error: `Request body exceeds ${maxBytes}-byte limit.`,
+      };
+    }
+    return { ok: true, bytes: encoded, byteLength: encoded.byteLength };
+  }
+
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return {
+          ok: false,
+          status: 413,
+          error: `Request body exceeds ${maxBytes}-byte limit.`,
+        };
+      }
+      chunks.push(value);
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // already released
+    }
+  }
+
+  const combined = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  return { ok: true, bytes: combined, byteLength: totalBytes };
+}
+
+export async function readLimitedBody(
+  request: Request,
+  maxBytes: number = MAX_REQUEST_BODY_BYTES,
+): Promise<LimitedBodyResult> {
+  const res = await readLimitedBodyBytes(request, maxBytes);
+  if (!res.ok) return res;
+  return {
+    ok: true,
+    text: utf8Decoder.decode(res.bytes),
+    byteLength: res.byteLength,
+  };
+}
+
+export async function readLimitedJsonBody<T = Record<string, unknown>>(
+  request: Request,
+  maxBytes: number = MAX_REQUEST_BODY_BYTES,
+): Promise<LimitedJsonBodyResult<T>> {
+  const res = await readLimitedBody(request, maxBytes);
+  if (!res.ok) return res;
+  try {
+    const parsed: unknown = JSON.parse(res.text);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { ok: false, status: 400, error: "Request body must be a JSON object." };
+    }
+    return {
+      ok: true,
+      data: parsed as T,
+      rawText: res.text,
+      byteLength: res.byteLength,
+    };
+  } catch {
+    return { ok: false, status: 400, error: "Request body must be valid JSON." };
+  }
+}
+
+export async function sleepMs(ms: number): Promise<void> {
+  if (ms <= 0) return;
+  await new Promise<void>((resolve) => setTimeout(resolve, ms));
+}
+
+function parseIpv4Octets(raw: string): [number, number, number, number] | null {
+  const parts = raw.split(".");
+  if (parts.length !== 4) return null;
+  const nums: number[] = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const n = Number.parseInt(part, 10);
+    if (n < 0 || n > 255) return null;
+    nums.push(n);
+  }
+  return [nums[0]!, nums[1]!, nums[2]!, nums[3]!];
+}
+
+function parseIpv6Groups(raw: string): number[] | null {
+  const doubleColonParts = raw.split("::");
+  if (doubleColonParts.length > 2) return null;
+
+  const expandSide = (side: string): number[] | null => {
+    if (side === "") return [];
+    const tokens = side.split(":");
+    const groups: number[] = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i]!;
+      if (token.includes(".")) {
+        if (i !== tokens.length - 1) return null;
+        const octets = parseIpv4Octets(token);
+        if (!octets) return null;
+        groups.push((octets[0] << 8) | octets[1], (octets[2] << 8) | octets[3]);
+      } else {
+        if (!/^[0-9a-fA-F]{1,4}$/.test(token)) return null;
+        groups.push(Number.parseInt(token, 16));
+      }
+    }
+    return groups;
+  };
+
+  if (doubleColonParts.length === 1) {
+    const groups = expandSide(doubleColonParts[0]!);
+    return groups && groups.length === 8 ? groups : null;
+  }
+
+  const left = expandSide(doubleColonParts[0]!);
+  const right = expandSide(doubleColonParts[1]!);
+  if (!left || !right) return null;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+  return [...left, ...new Array<number>(missing).fill(0), ...right];
+}
+
+/**
+ * Normalizes a client IP for rate limiting:
+ * - IPv4 addresses are returned as-is.
+ * - IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) are collapsed to their IPv4 form.
+ * - All other IPv6 addresses are normalized to their canonical `/64` prefix so rotating
+ *   interface identifiers within a single `/64` allocation cannot bypass IP rate limits.
+ */
+export function normalizeIpForRateLimit(rawIp: string): string {
+  const trimmed = rawIp.trim().replace(/^\[|\]$/g, "").split("%")[0] ?? "";
+  if (!trimmed.includes(":")) return trimmed;
+
+  const groups = parseIpv6Groups(trimmed);
+  if (!groups) return trimmed;
+
+  // Collapse IPv4-mapped IPv6 (::ffff:0:0/96) to canonical IPv4 dotted quad.
+  if (
+    groups[0] === 0 &&
+    groups[1] === 0 &&
+    groups[2] === 0 &&
+    groups[3] === 0 &&
+    groups[4] === 0 &&
+    groups[5] === 0xffff
+  ) {
+    const g6 = groups[6]!;
+    const g7 = groups[7]!;
+    return `${(g6 >> 8) & 0xff}.${g6 & 0xff}.${(g7 >> 8) & 0xff}.${g7 & 0xff}`;
+  }
+
+  return `${groups[0]!.toString(16)}:${groups[1]!.toString(16)}:${groups[2]!.toString(16)}:${groups[3]!.toString(16)}::/64`;
+}

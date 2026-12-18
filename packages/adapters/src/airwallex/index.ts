@@ -1,0 +1,540 @@
+import {
+  MAX_REQUEST_BODY_BYTES,
+  buildPreflightResponse,
+  formatMinorUnits,
+  getCurrencyMinorUnits,
+  hashStringToSeed,
+  isSupportedCurrency,
+  jsonResponse,
+  mintSignedDemoToken,
+  parseMockControlHeaders,
+  randomTokenId,
+  readLimitedJsonBody,
+  safeDecodePathSegment,
+  sleepMs,
+  timingSafeEqual,
+  validateStorageKeyPart,
+  verifySignedDemoToken,
+  type AuthMode,
+  type MockControlHeaders,
+  type RateLimitState,
+  type SessionStore,
+} from "@travelkit/mock-core";
+
+export const AIRWALLEX_DEMO_CLIENT_ID = "tk_awx_client";
+export const AIRWALLEX_DEMO_API_KEY = "tk_awx_key";
+
+// Static, universally recognized documentation test PANs and CVV — never randomly generated PANs.
+export const AIRWALLEX_DEMO_TEST_PANS = [
+  "4242424242424242",
+  "4111111111111111",
+] as const;
+export const AIRWALLEX_DEMO_TEST_CVV = "000";
+
+const TOKEN_TTL_SECONDS = 30 * 60;
+const CARD_TTL_SECONDS = 30 * 60;
+const MAX_CARD_TRANSACTIONS = 50;
+const ALLOWED_CARD_STATUSES = new Set(["ACTIVE", "INACTIVE", "CLOSED"]);
+
+export interface AirwallexAdapterOptions {
+  sessionStore: SessionStore;
+  rateLimitPerMinute?: number;
+  now?: () => number;
+}
+
+interface AwxCtx {
+  request: Request;
+  path: string;
+  control: MockControlHeaders;
+  sessionId: string;
+  rateLimit: RateLimitState;
+  nowMs: number;
+  store: SessionStore;
+}
+
+interface StoredVirtualCard {
+  card_id: string;
+  card_number: string;
+  last4: string;
+  expiry_month: number;
+  expiry_year: number;
+  cvv: string;
+  card_status: "ACTIVE" | "INACTIVE" | "CLOSED";
+  form_factor: "VIRTUAL";
+  usage: "SINGLE_USE" | "MULTI_USE";
+  currency: string;
+  limit_minor: number;
+  remaining_minor: number;
+  allowed_currencies: string[];
+  booking_reference?: string;
+  transactions: Array<{
+    transaction_id: string;
+    merchant_name: string;
+    amount: number;
+    currency: string;
+    status: "APPROVED" | "DECLINED";
+    decline_reason?: string;
+    created_at: string;
+  }>;
+  created_at: string;
+}
+
+function selectDemoTestPan(seedKey: string): (typeof AIRWALLEX_DEMO_TEST_PANS)[number] {
+  return AIRWALLEX_DEMO_TEST_PANS[hashStringToSeed(seedKey) % AIRWALLEX_DEMO_TEST_PANS.length]!;
+}
+
+function awxMeta(ctx: AwxCtx, scenarioApplied?: string | null) {
+  return {
+    provider: "airwallex",
+    providerVersion: "v1",
+    sessionId: ctx.sessionId,
+    rateLimit: ctx.rateLimit,
+    scenarioApplied: scenarioApplied ?? ctx.control.scenario,
+  };
+}
+
+function awxError(
+  ctx: AwxCtx,
+  status: number,
+  code: string,
+  message: string,
+  extra?: { headers?: Record<string, string>; scenarioApplied?: string | null },
+): Response {
+  return jsonResponse(
+    { code, message },
+    { ...awxMeta(ctx, extra?.scenarioApplied), status, headers: extra?.headers },
+  );
+}
+
+function normalizeAwxPath(pathname: string): string {
+  const stripped = pathname.replace(/^\/airwallex(?=\/|$)/i, "");
+  return stripped.replace(/\/+$/, "") || "/";
+}
+
+async function handleLogin(
+  request: Request,
+  store: SessionStore,
+  control: MockControlHeaders,
+  rateLimitPerMinute: number,
+  nowMs: number,
+): Promise<Response> {
+  const rateLimitSession = control.sessionId ?? "awx:login";
+  const rateLimit = await store.checkRateLimit(rateLimitSession, rateLimitPerMinute, nowMs);
+  if (rateLimit.exceeded) {
+    const retryAfter = Math.max(1, rateLimit.resetEpochSeconds - Math.floor(nowMs / 1000));
+    return jsonResponse(
+      { code: "too_many_requests", message: "Mock login endpoint rate limit exceeded." },
+      {
+        status: 429,
+        provider: "airwallex",
+        providerVersion: "v1",
+        rateLimit,
+        headers: { "Retry-After": String(retryAfter), "X-TravelKit-RateLimit-Reason": "mock-quota" },
+      },
+    );
+  }
+
+  const clientId = request.headers.get("x-client-id")?.trim();
+  const apiKey = request.headers.get("x-api-key")?.trim();
+  if (!clientId || !apiKey) {
+    return jsonResponse(
+      { code: "unauthorized", message: "Headers 'x-client-id' and 'x-api-key' are required." },
+      { status: 401, provider: "airwallex", providerVersion: "v1", rateLimit },
+    );
+  }
+  const expectedKey =
+    clientId === AIRWALLEX_DEMO_CLIENT_ID
+      ? AIRWALLEX_DEMO_API_KEY
+      : /^tk_[a-zA-Z0-9_-]{2,64}$/.test(clientId)
+        ? `${clientId}_key`
+        : null;
+
+  if (!expectedKey) {
+    return jsonResponse(
+      {
+        code: "invalid_argument",
+        message: `Refusing non-demo Airwallex client ID. Use '${AIRWALLEX_DEMO_CLIENT_ID}' / '${AIRWALLEX_DEMO_API_KEY}'.`,
+      },
+      { status: 400, provider: "airwallex", providerVersion: "v1", rateLimit },
+    );
+  }
+  if (!timingSafeEqual(apiKey, expectedKey)) {
+    return jsonResponse(
+      { code: "unauthorized", message: "Invalid x-api-key for demo client." },
+      { status: 401, provider: "airwallex", providerVersion: "v1", rateLimit },
+    );
+  }
+
+  if (control.latencyMs > 0) await sleepMs(control.latencyMs);
+
+  const expiresAtMs = nowMs + TOKEN_TTL_SECONDS * 1000;
+  const token = await mintSignedDemoToken("tk_awx_at", {
+    provider: "airwallex",
+    clientId,
+    expMs: expiresAtMs,
+  });
+  return jsonResponse(
+    { token, expires_at: new Date(expiresAtMs).toISOString() },
+    { status: 201, provider: "airwallex", providerVersion: "v1", rateLimit },
+  );
+}
+
+async function verifyAwxBearer(
+  headers: Headers,
+  _store: SessionStore,
+  authMode: AuthMode,
+  nowMs: number,
+): Promise<{ ok: true; clientId: string } | { ok: false; status: 400 | 401; message: string; hint: string }> {
+  if (authMode === "permissive") return { ok: true, clientId: AIRWALLEX_DEMO_CLIENT_ID };
+  const auth = headers.get("authorization")?.trim();
+  if (!auth || !/^Bearer\s+\S+$/i.test(auth)) {
+    return {
+      ok: false,
+      status: 401,
+      message: "Missing Bearer token. Authenticate via POST /api/v1/authentication/login first.",
+      hint: "missing-bearer-token",
+    };
+  }
+  const token = auth.replace(/^Bearer\s+/i, "");
+  if (!token.startsWith("tk_awx_at_")) {
+    return {
+      ok: false,
+      status: 400,
+      message: "Refusing non-demo Airwallex token on mock.travelkit.dev.",
+      hint: "non-demo-token-blocked",
+    };
+  }
+  const verified = await verifySignedDemoToken(token, "tk_awx_at", "airwallex", nowMs);
+  if (!verified.ok) {
+    return { ok: false, status: 401, message: "Airwallex token expired or unknown.", hint: "token-expired" };
+  }
+  return { ok: true, clientId: verified.clientId };
+}
+
+export function createAirwallexHandler(options: AirwallexAdapterOptions) {
+  const rateLimitPerMinute = options.rateLimitPerMinute ?? 300;
+  const nowFn = options.now ?? (() => Date.now());
+
+  return async function handleAirwallexRequest(request: Request): Promise<Response> {
+    if (request.method === "OPTIONS") return buildPreflightResponse();
+
+    const nowMs = nowFn();
+    const url = new URL(request.url);
+    const path = normalizeAwxPath(url.pathname);
+    const control = parseMockControlHeaders(request.headers);
+
+    if (request.method === "POST" && path === "/api/v1/authentication/login") {
+      return handleLogin(request, options.sessionStore, control, rateLimitPerMinute, nowMs);
+    }
+
+    const auth = await verifyAwxBearer(request.headers, options.sessionStore, control.authMode, nowMs);
+    if (!auth.ok) {
+      return jsonResponse(
+        { code: "unauthorized", message: auth.message },
+        {
+          status: auth.status,
+          provider: "airwallex",
+          providerVersion: "v1",
+          headers: { "X-TravelKit-Auth-Hint": auth.hint },
+        },
+      );
+    }
+
+    const sessionId = control.sessionId ?? `awx:${auth.clientId}`;
+    const rateLimit = await options.sessionStore.checkRateLimit(sessionId, rateLimitPerMinute, nowMs);
+    const ctx: AwxCtx = {
+      request,
+      path,
+      control,
+      sessionId,
+      rateLimit,
+      nowMs,
+      store: options.sessionStore,
+    };
+
+    if (rateLimit.exceeded) {
+      return awxError(ctx, 429, "too_many_requests", "Rate limit exceeded.", {
+        headers: { "Retry-After": "15", "X-TravelKit-RateLimit-Reason": "mock-quota" },
+        scenarioApplied: "mock-quota",
+      });
+    }
+
+    if (control.latencyMs > 0) await sleepMs(control.latencyMs);
+
+    if (control.scenario === "rate-limit") {
+      return awxError(ctx, 429, "too_many_requests", "Rate limit exceeded.", {
+        headers: { "Retry-After": "15" },
+        scenarioApplied: "rate-limit",
+      });
+    }
+    if (control.scenario === "upstream-500") {
+      return awxError(ctx, 500, "internal_error", "Simulated Airwallex 500.", {
+        scenarioApplied: "upstream-500",
+      });
+    }
+    if (control.scenario === "timeout") {
+      return awxError(ctx, 504, "gateway_timeout", "Simulated Airwallex 504 timeout.", {
+        scenarioApplied: "timeout",
+      });
+    }
+
+    // 1. POST /api/v1/issuing/cards/create
+    if (request.method === "POST" && path === "/api/v1/issuing/cards/create") {
+      const parsed = await readLimitedJsonBody<{
+        request_id?: string;
+        form_factor?: string;
+        usage?: "SINGLE_USE" | "MULTI_USE";
+        authorization_controls?: {
+          transaction_limits?: {
+            currency?: string;
+            limits?: Array<{ amount?: number; interval?: string }>;
+          };
+          allowed_currencies?: string[];
+        };
+        metadata?: { booking_reference?: string };
+      }>(request, MAX_REQUEST_BODY_BYTES);
+      if (!parsed.ok) {
+        return awxError(
+          ctx,
+          parsed.status,
+          parsed.status === 413 ? "payload_too_large" : "invalid_argument",
+          parsed.error,
+        );
+      }
+      const body = parsed.data;
+      const rawReqId = body.request_id;
+      if (typeof rawReqId !== "string" || !rawReqId.trim()) {
+        return awxError(ctx, 400, "invalid_argument", "request_id is required for idempotency.");
+      }
+      const reqIdCheck = validateStorageKeyPart(rawReqId, "request_id");
+      if (!reqIdCheck.ok) {
+        return awxError(ctx, 400, "invalid_argument", reqIdCheck.error);
+      }
+      const reqId = reqIdCheck.value;
+
+      const existingId = await ctx.store.get<string>(sessionId, `awx_req:${reqId}`);
+      if (existingId) {
+        const existing = await ctx.store.get<StoredVirtualCard>(sessionId, `awx_card:${existingId}`);
+        if (existing) return jsonResponse(existing, { ...awxMeta(ctx), status: 201 });
+      }
+
+      const rawCurrency = body.authorization_controls?.transaction_limits?.currency ?? "EUR";
+      if (typeof rawCurrency !== "string") {
+        return awxError(ctx, 400, "invalid_argument", "Currency must be an ISO 4217 string.");
+      }
+      const currency = rawCurrency.trim().toUpperCase();
+      if (!isSupportedCurrency(currency)) {
+        return awxError(ctx, 400, "invalid_argument", `Unsupported currency '${currency}'.`);
+      }
+      const rawLimit = body.authorization_controls?.transaction_limits?.limits?.[0]?.amount;
+      const limitAmount = rawLimit === undefined ? 500 : rawLimit;
+      if (typeof limitAmount !== "number" || !Number.isFinite(limitAmount) || limitAmount <= 0) {
+        return awxError(ctx, 400, "invalid_argument", "Transaction limit amount must be a finite number > 0.");
+      }
+
+      const minorFactor = 10 ** getCurrencyMinorUnits(currency);
+      const limitMinor = Math.round(limitAmount * minorFactor);
+      const rawAllowed = body.authorization_controls?.allowed_currencies;
+      if (
+        rawAllowed !== undefined &&
+        (!Array.isArray(rawAllowed) || rawAllowed.some((c) => typeof c !== "string" || !c.trim()))
+      ) {
+        return awxError(ctx, 400, "invalid_argument", "allowed_currencies must be an array of currency codes.");
+      }
+      const allowedCurrencies = (rawAllowed?.length ? rawAllowed : [currency]).map((c) =>
+        c.trim().toUpperCase(),
+      );
+
+      const cardId = randomTokenId("tk_vcc", 8);
+      const pan = selectDemoTestPan(`${sessionId}:${reqId}`);
+      const card: StoredVirtualCard = {
+        card_id: cardId,
+        card_number: pan,
+        last4: pan.slice(-4),
+        expiry_month: 12,
+        expiry_year: 2028,
+        cvv: AIRWALLEX_DEMO_TEST_CVV,
+        card_status: "ACTIVE",
+        form_factor: "VIRTUAL",
+        usage: body.usage === "MULTI_USE" ? "MULTI_USE" : "SINGLE_USE",
+        currency,
+        limit_minor: limitMinor,
+        remaining_minor: limitMinor,
+        allowed_currencies: allowedCurrencies,
+        booking_reference:
+          typeof body.metadata?.booking_reference === "string"
+            ? body.metadata.booking_reference
+            : undefined,
+        transactions: [],
+        created_at: new Date(nowMs).toISOString(),
+      };
+
+      await ctx.store.set(sessionId, `awx_card:${cardId}`, card, CARD_TTL_SECONDS);
+      await ctx.store.set(sessionId, `awx_req:${reqId}`, cardId, CARD_TTL_SECONDS);
+      return jsonResponse(card, { ...awxMeta(ctx), status: 201 });
+    }
+
+    // 2. POST /api/v1/simulation/issuing/create (sandbox-only; legacy alias /api/v1/issuing/authorizations/simulate)
+    if (
+      request.method === "POST" &&
+      (path === "/api/v1/simulation/issuing/create" || path === "/api/v1/issuing/authorizations/simulate")
+    ) {
+      const parsed = await readLimitedJsonBody<{
+        card_id?: string;
+        amount?: number;
+        currency?: string;
+        merchant_name?: string;
+      }>(request, MAX_REQUEST_BODY_BYTES);
+      if (!parsed.ok) {
+        return awxError(
+          ctx,
+          parsed.status,
+          parsed.status === 413 ? "payload_too_large" : "invalid_argument",
+          parsed.error,
+        );
+      }
+      const { card_id, amount, currency, merchant_name } = parsed.data;
+      if (
+        typeof card_id !== "string" ||
+        !card_id.trim() ||
+        typeof amount !== "number" ||
+        !Number.isFinite(amount) ||
+        amount <= 0 ||
+        typeof currency !== "string" ||
+        !currency.trim()
+      ) {
+        return awxError(
+          ctx,
+          400,
+          "invalid_argument",
+          "card_id, finite positive amount, and currency are required.",
+        );
+      }
+
+      const cardIdCheck = validateStorageKeyPart(card_id, "card_id");
+      if (!cardIdCheck.ok) {
+        return awxError(ctx, 400, "invalid_argument", cardIdCheck.error);
+      }
+      const cardId = cardIdCheck.value;
+
+      const card = await ctx.store.get<StoredVirtualCard>(sessionId, `awx_card:${cardId}`);
+      if (!card) return awxError(ctx, 404, "not_found", `Virtual card '${cardId}' not found.`);
+
+      const reqCur = currency.trim().toUpperCase();
+      const amountMinor = Math.round(amount * 10 ** getCurrencyMinorUnits(reqCur));
+      let status: "APPROVED" | "DECLINED" = "APPROVED";
+      let declineReason: string | undefined;
+
+      if (card.card_status !== "ACTIVE") {
+        status = "DECLINED";
+        declineReason = "CARD_CLOSED";
+      } else if (!card.allowed_currencies.includes(reqCur)) {
+        status = "DECLINED";
+        declineReason = "CURRENCY_NOT_ALLOWED";
+      } else if (amountMinor > card.remaining_minor) {
+        status = "DECLINED";
+        declineReason = "LIMIT_EXCEEDED";
+      } else if (control.scenario === "payment-failed") {
+        status = "DECLINED";
+        declineReason = "SCENARIO_DECLINED";
+      }
+
+      const safeMerchant =
+        typeof merchant_name === "string" && merchant_name.trim()
+          ? merchant_name.trim().slice(0, 128)
+          : "TK Demo Hotel Merchant";
+
+      const tx = {
+        transaction_id: randomTokenId("tk_tx", 8),
+        merchant_name: safeMerchant,
+        amount,
+        currency: reqCur,
+        status,
+        ...(declineReason ? { decline_reason: declineReason } : {}),
+        created_at: new Date(nowMs).toISOString(),
+      };
+
+      if (status === "APPROVED") {
+        card.remaining_minor = Math.max(0, card.remaining_minor - amountMinor);
+        if (card.usage === "SINGLE_USE") {
+          card.card_status = "CLOSED";
+        }
+      }
+      card.transactions.push(tx);
+      if (card.transactions.length > MAX_CARD_TRANSACTIONS) {
+        card.transactions = card.transactions.slice(-MAX_CARD_TRANSACTIONS);
+      }
+      await ctx.store.set(sessionId, `awx_card:${cardId}`, card, CARD_TTL_SECONDS);
+
+      return jsonResponse(
+        {
+          ...tx,
+          card_id: card.card_id,
+          card_status: card.card_status,
+          remaining_limit: Number(formatMinorUnits(card.remaining_minor, card.currency)),
+        },
+        { ...awxMeta(ctx), status: status === "APPROVED" ? 200 : 402 },
+      );
+    }
+
+    // 3. GET /api/v1/issuing/cards/{card_id}
+    const getCardMatch = request.method === "GET" ? /^\/api\/v1\/issuing\/cards\/([^/]+)$/.exec(path) : null;
+    if (getCardMatch) {
+      const cardId = safeDecodePathSegment(getCardMatch[1]!);
+      if (cardId === null) {
+        return awxError(ctx, 400, "invalid_argument", "Malformed URL-encoded card_id.");
+      }
+      const cardIdCheck = validateStorageKeyPart(cardId, "card_id");
+      if (!cardIdCheck.ok) {
+        return awxError(ctx, 400, "invalid_argument", cardIdCheck.error);
+      }
+      const card = await ctx.store.get<StoredVirtualCard>(sessionId, `awx_card:${cardId}`);
+      if (!card) return awxError(ctx, 404, "not_found", `Virtual card '${cardId}' not found.`);
+      return jsonResponse(card, awxMeta(ctx));
+    }
+
+    // 4. POST /api/v1/issuing/cards/{card_id}/update
+    const updMatch =
+      request.method === "POST" ? /^\/api\/v1\/issuing\/cards\/([^/]+)\/update$/.exec(path) : null;
+    if (updMatch) {
+      const cardId = safeDecodePathSegment(updMatch[1]!);
+      if (cardId === null) {
+        return awxError(ctx, 400, "invalid_argument", "Malformed URL-encoded card_id.");
+      }
+      const cardIdCheck = validateStorageKeyPart(cardId, "card_id");
+      if (!cardIdCheck.ok) {
+        return awxError(ctx, 400, "invalid_argument", cardIdCheck.error);
+      }
+      const card = await ctx.store.get<StoredVirtualCard>(sessionId, `awx_card:${cardId}`);
+      if (!card) return awxError(ctx, 404, "not_found", `Virtual card '${cardId}' not found.`);
+      const parsed = await readLimitedJsonBody<{ card_status?: unknown }>(
+        request,
+        MAX_REQUEST_BODY_BYTES,
+      );
+      if (!parsed.ok) {
+        return awxError(
+          ctx,
+          parsed.status,
+          parsed.status === 413 ? "payload_too_large" : "invalid_argument",
+          parsed.error,
+        );
+      }
+      if (
+        typeof parsed.data.card_status !== "string" ||
+        !ALLOWED_CARD_STATUSES.has(parsed.data.card_status)
+      ) {
+        return awxError(
+          ctx,
+          400,
+          "invalid_argument",
+          "card_status must be one of ACTIVE, INACTIVE, or CLOSED.",
+        );
+      }
+      card.card_status = parsed.data.card_status as StoredVirtualCard["card_status"];
+      await ctx.store.set(sessionId, `awx_card:${cardId}`, card, CARD_TTL_SECONDS);
+      return jsonResponse(card, awxMeta(ctx));
+    }
+
+    return awxError(ctx, 404, "not_found", `Unsupported Airwallex VCC endpoint: ${request.method} ${path}.`);
+  };
+}

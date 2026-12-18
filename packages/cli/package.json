@@ -1,0 +1,54 @@
+{
+  "name": "@travelkit/mock-cli",
+  "version": "0.1.0",
+  "description": "Unofficial zero third-party dependency local HTTP mock server CLI (`npx @travelkit/mock-cli`) running all 9 TravelKit independent contract-shaped travel API sandboxes offline for local dev & CI. Not affiliated with simulated providers.",
+  "license": "MIT",
+  "homepage": "https://travelkit.dev/mock",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/travelkitdev/mock.git",
+    "directory": "packages/cli"
+  },
+  "bugs": {
+    "url": "https://github.com/travelkitdev/mock/issues"
+  },
+  "keywords": [
+    "travel",
+    "traveltech",
+    "mock-server",
+    "sandbox",
+    "cli",
+    "expedia-rapid",
+    "duffel",
+    "hotelbeds",
+    "booking-com",
+    "webhook-simulator",
+    "travelkit"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "type": "module",
+  "main": "./dist/server.js",
+  "types": "./dist/server.d.ts",
+  "bin": {
+    "travelkit-mock": "./dist/cli.js"
+  },
+  "files": ["dist", "!dist/**/*.map", "README.md", "LICENSE"],
+  "dependencies": {
+    "@travelkit/mock-adapters": "workspace:*",
+    "@travelkit/mock-core": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0"
+  },
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "build": "node -e \"import('node:fs').then(f=>f.rmSync('dist',{recursive:true,force:true}))\" && tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test test/*.test.mjs",
+    "prepublishOnly": "pnpm run build && pnpm run test"
+  }
+}

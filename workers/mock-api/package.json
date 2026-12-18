@@ -1,0 +1,26 @@
+{
+  "name": "@travelkit/mock-api-worker",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Cloudflare Worker + Durable Objects hosting mock.travelkit.dev contract-shaped travel API sandboxes.",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/worker.js",
+  "types": "./dist/worker.d.ts",
+  "dependencies": {
+    "@travelkit/mock-adapters": "workspace:*",
+    "@travelkit/mock-core": "workspace:*"
+  },
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "build": "node -e \"import('node:fs').then(f=>f.rmSync('dist',{recursive:true,force:true}))\" && tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test test/*.test.mjs",
+    "test:workerd": "node scripts/smoke-workerd.mjs",
+    "dev": "pnpm --dir ../.. build && wrangler dev",
+    "deploy:dry-run": "pnpm --dir ../.. build && wrangler deploy --dry-run",
+    "deploy": "pnpm --dir ../.. build && wrangler deploy"
+  }
+}

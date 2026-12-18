@@ -1,0 +1,563 @@
+import {
+  MAX_REQUEST_BODY_BYTES,
+  applyPercentMinor,
+  buildPreflightResponse,
+  createPrng,
+  diffNights,
+  formatMinorUnits,
+  hashStringToSeed,
+  jsonResponse,
+  mintSignedDemoToken,
+  parseIsoDate,
+  parseMockControlHeaders,
+  randomDigits,
+  randomTokenId,
+  readLimitedBody,
+  readLimitedJsonBody,
+  safeDecodePathSegment,
+  sleepMs,
+  timingSafeEqual,
+  todayIsoUtc,
+  usdToMinorUnits,
+  validateOptionalStorageKeyPart,
+  validateStorageKeyPart,
+  verifySignedDemoToken,
+  type AuthMode,
+  type MockControlHeaders,
+  type RateLimitState,
+  type SessionStore,
+} from "@travelkit/mock-core";
+
+export const APALEO_DEMO_CLIENT_ID = "tk_apaleo_client";
+export const APALEO_DEMO_CLIENT_SECRET = "tk_apaleo_secret";
+
+const TOKEN_TTL_SECONDS = 30 * 60;
+const RESERVATION_TTL_SECONDS = 30 * 60;
+
+export interface ApaleoAdapterOptions {
+  sessionStore: SessionStore;
+  rateLimitPerMinute?: number;
+  now?: () => number;
+}
+
+interface ApaleoCtx {
+  request: Request;
+  url: URL;
+  path: string;
+  control: MockControlHeaders;
+  sessionId: string;
+  rateLimit: RateLimitState;
+  nowMs: number;
+  store: SessionStore;
+}
+
+interface StoredApaleoReservation {
+  id: string;
+  bookingId: string;
+  propertyId: string;
+  status: "Confirmed" | "Canceled";
+  arrival: string;
+  departure: string;
+  adults: number;
+  ratePlanId: string;
+  totalGrossAmount: { amount: number; currency: string };
+  primaryGuest: { firstName: string; lastName: string; email?: string };
+  folioId: string;
+  created: string;
+  canceled?: string;
+}
+
+function apMeta(ctx: ApaleoCtx, scenarioApplied?: string | null) {
+  return {
+    provider: "apaleo",
+    providerVersion: "v1",
+    sessionId: ctx.sessionId,
+    rateLimit: ctx.rateLimit,
+    scenarioApplied: scenarioApplied ?? ctx.control.scenario,
+  };
+}
+
+function apError(
+  ctx: ApaleoCtx,
+  status: number,
+  title: string,
+  messages: string[],
+  extra?: { headers?: Record<string, string>; scenarioApplied?: string | null },
+): Response {
+  return jsonResponse(
+    { title, messages },
+    { ...apMeta(ctx, extra?.scenarioApplied), status, headers: extra?.headers },
+  );
+}
+
+function normalizeApaleoPath(pathname: string): string {
+  const stripped = pathname.replace(/^\/apaleo(?=\/|$)/i, "");
+  return stripped.replace(/\/+$/, "") || "/";
+}
+
+async function handleOAuthToken(
+  request: Request,
+  store: SessionStore,
+  control: MockControlHeaders,
+  rateLimitPerMinute: number,
+  nowMs: number,
+): Promise<Response> {
+  const rateLimitSession = control.sessionId ?? "ap:oauth";
+  const rateLimit = await store.checkRateLimit(rateLimitSession, rateLimitPerMinute, nowMs);
+  if (rateLimit.exceeded) {
+    const retryAfter = Math.max(1, rateLimit.resetEpochSeconds - Math.floor(nowMs / 1000));
+    return jsonResponse(
+      { error: "rate_limit_exceeded", error_description: "Mock token endpoint rate limit exceeded." },
+      {
+        status: 429,
+        provider: "apaleo",
+        providerVersion: "v1",
+        rateLimit,
+        headers: { "Retry-After": String(retryAfter), "X-TravelKit-RateLimit-Reason": "mock-quota" },
+      },
+    );
+  }
+
+  const contentType = request.headers.get("content-type") ?? "";
+  let grantType = "";
+  let clientId = "";
+  let clientSecret = "";
+
+  const bodyRes = await readLimitedBody(request, MAX_REQUEST_BODY_BYTES);
+  if (!bodyRes.ok) {
+    return jsonResponse(
+      { error: "invalid_request", error_description: bodyRes.error },
+      { status: 413, provider: "apaleo", providerVersion: "v1", rateLimit },
+    );
+  }
+  const raw = bodyRes.text;
+  if (contentType.includes("application/json")) {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      const j = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, string>) : {};
+      grantType = typeof j.grant_type === "string" ? j.grant_type : "";
+      clientId = typeof j.client_id === "string" ? j.client_id : "";
+      clientSecret = typeof j.client_secret === "string" ? j.client_secret : "";
+    } catch {
+      return jsonResponse({ error: "invalid_request" }, { status: 400, provider: "apaleo", providerVersion: "v1", rateLimit });
+    }
+  } else {
+    const params = new URLSearchParams(raw);
+    grantType = params.get("grant_type") ?? "";
+    clientId = params.get("client_id") ?? "";
+    clientSecret = params.get("client_secret") ?? "";
+  }
+
+  // Also support HTTP Basic auth for client_id:client_secret (Apaleo's standard OAuth2 flow)
+  const authHeader = request.headers.get("authorization");
+  if (!clientId && authHeader && /^basic\s+/i.test(authHeader)) {
+    try {
+      const decoded = atob(authHeader.replace(/^basic\s+/i, "").trim());
+      const idx = decoded.indexOf(":");
+      if (idx > 0) {
+        clientId = decoded.slice(0, idx);
+        clientSecret = decoded.slice(idx + 1);
+      }
+    } catch {
+      // invalid base64
+    }
+  }
+
+  if (grantType !== "client_credentials") {
+    return jsonResponse(
+      { error: "unsupported_grant_type", error_description: "Use grant_type=client_credentials." },
+      { status: 400, provider: "apaleo", providerVersion: "v1", rateLimit },
+    );
+  }
+
+  const expectedSecret =
+    clientId === APALEO_DEMO_CLIENT_ID
+      ? APALEO_DEMO_CLIENT_SECRET
+      : /^tk_[a-zA-Z0-9_-]{2,64}$/.test(clientId)
+        ? `${clientId}_secret`
+        : null;
+
+  if (!expectedSecret) {
+    return jsonResponse(
+      {
+        error: "invalid_client",
+        error_description: `Refusing non-demo Apaleo client_id. Use '${APALEO_DEMO_CLIENT_ID}' / '${APALEO_DEMO_CLIENT_SECRET}'.`,
+      },
+      { status: 400, provider: "apaleo", providerVersion: "v1", rateLimit },
+    );
+  }
+
+  if (!timingSafeEqual(clientSecret, expectedSecret)) {
+    return jsonResponse(
+      { error: "invalid_client", error_description: "Invalid client_secret." },
+      { status: 401, provider: "apaleo", providerVersion: "v1", rateLimit },
+    );
+  }
+
+  if (control.latencyMs > 0) await sleepMs(control.latencyMs);
+
+  const accessToken = await mintSignedDemoToken("tk_ap_at", {
+    provider: "apaleo",
+    clientId,
+    expMs: nowMs + TOKEN_TTL_SECONDS * 1000,
+  });
+  const tokenSession = control.sessionId ?? `ap:${clientId}`;
+
+  return jsonResponse(
+    {
+      access_token: accessToken,
+      token_type: "Bearer",
+      expires_in: TOKEN_TTL_SECONDS,
+      scope: "reservations.read reservations.manage folios.read offers.read",
+    },
+    { provider: "apaleo", providerVersion: "v1", sessionId: tokenSession, rateLimit },
+  );
+}
+
+async function verifyBearerToken(
+  headers: Headers,
+  _store: SessionStore,
+  authMode: AuthMode,
+  nowMs: number,
+): Promise<{ ok: true; clientId: string } | { ok: false; status: 400 | 401; message: string; hint: string }> {
+  if (authMode === "permissive") return { ok: true, clientId: APALEO_DEMO_CLIENT_ID };
+  const auth = headers.get("authorization")?.trim();
+  if (!auth || !/^Bearer\s+\S+$/i.test(auth)) {
+    return {
+      ok: false,
+      status: 401,
+      message: "Missing or malformed OAuth2 Bearer token. Obtain one from POST /connect/token.",
+      hint: "missing-bearer-token",
+    };
+  }
+  const token = auth.replace(/^Bearer\s+/i, "");
+  if (!token.startsWith("tk_ap_at_")) {
+    return {
+      ok: false,
+      status: 400,
+      message: "Refusing non-demo Apaleo Bearer token. Mint a demo token via POST /connect/token.",
+      hint: "non-demo-token-blocked",
+    };
+  }
+  const verified = await verifySignedDemoToken(token, "tk_ap_at", "apaleo", nowMs);
+  if (!verified.ok) {
+    return {
+      ok: false,
+      status: 401,
+      message: "OAuth2 access token is invalid or expired.",
+      hint: "token-expired",
+    };
+  }
+  return { ok: true, clientId: verified.clientId };
+}
+
+export function createApaleoHandler(options: ApaleoAdapterOptions) {
+  const rateLimitPerMinute = options.rateLimitPerMinute ?? 300;
+  const nowFn = options.now ?? (() => Date.now());
+
+  return async function handleApaleoRequest(request: Request): Promise<Response> {
+    if (request.method === "OPTIONS") return buildPreflightResponse();
+
+    const nowMs = nowFn();
+    const url = new URL(request.url);
+    const path = normalizeApaleoPath(url.pathname);
+    const control = parseMockControlHeaders(request.headers);
+
+    // OAuth2 Token endpoint (no Bearer required)
+    if (request.method === "POST" && path === "/connect/token") {
+      return handleOAuthToken(request, options.sessionStore, control, rateLimitPerMinute, nowMs);
+    }
+
+    const auth = await verifyBearerToken(request.headers, options.sessionStore, control.authMode, nowMs);
+    if (!auth.ok) {
+      return jsonResponse(
+        { title: "Unauthorized", messages: [auth.message] },
+        {
+          status: auth.status,
+          provider: "apaleo",
+          providerVersion: "v1",
+          headers: { "X-TravelKit-Auth-Hint": auth.hint },
+        },
+      );
+    }
+
+    const sessionId = control.sessionId ?? `ap:${auth.clientId}`;
+    const rateLimit = await options.sessionStore.checkRateLimit(sessionId, rateLimitPerMinute, nowMs);
+    const ctx: ApaleoCtx = {
+      request,
+      url,
+      path,
+      control,
+      sessionId,
+      rateLimit,
+      nowMs,
+      store: options.sessionStore,
+    };
+
+    if (rateLimit.exceeded) {
+      return apError(ctx, 429, "Too Many Requests", ["Rate limit exceeded."], {
+        headers: { "Retry-After": "15", "X-TravelKit-RateLimit-Reason": "mock-quota" },
+        scenarioApplied: "mock-quota",
+      });
+    }
+
+    if (control.latencyMs > 0) await sleepMs(control.latencyMs);
+
+    if (control.scenario === "rate-limit") {
+      return apError(ctx, 429, "Too Many Requests", ["Rate limit exceeded."], {
+        headers: { "Retry-After": "15" },
+        scenarioApplied: "rate-limit",
+      });
+    }
+    if (control.scenario === "upstream-500") {
+      return apError(ctx, 500, "Internal Server Error", ["Simulated Apaleo 500."], {
+        scenarioApplied: "upstream-500",
+      });
+    }
+    if (control.scenario === "timeout") {
+      return apError(ctx, 504, "Gateway Timeout", ["Simulated Apaleo 504 timeout."], {
+        scenarioApplied: "timeout",
+      });
+    }
+
+    // 1. GET /booking/v1/offers
+    if (request.method === "GET" && path === "/booking/v1/offers") {
+      const propertyId = (url.searchParams.get("propertyId")?.trim() || "MUC").toUpperCase();
+      const arrival = url.searchParams.get("arrival")?.trim() ?? "";
+      const departure = url.searchParams.get("departure")?.trim() ?? "";
+      const rawAdults = url.searchParams.get("adults");
+      let adults = 2;
+      if (rawAdults !== null) {
+        const trimmedAdults = rawAdults.trim();
+        if (!/^\d+$/.test(trimmedAdults)) {
+          return apError(ctx, 400, "Validation Error", [
+            "Query parameter 'adults' must be a positive integer.",
+          ]);
+        }
+        adults = Number.parseInt(trimmedAdults, 10);
+        if (!Number.isSafeInteger(adults) || adults < 1 || adults > 50) {
+          return apError(ctx, 400, "Validation Error", [
+            "Query parameter 'adults' must be a positive integer between 1 and 50.",
+          ]);
+        }
+      }
+      const todayIso = todayIsoUtc(new Date(nowMs));
+      const nights = diffNights(arrival, departure);
+
+      if (!parseIsoDate(arrival) || arrival < todayIso || !parseIsoDate(departure) || !nights || nights < 1) {
+        return apError(ctx, 400, "Validation Error", ["arrival and departure must be valid future YYYY-MM-DD dates."]);
+      }
+      if (propertyId === "TKRL") {
+        return apError(ctx, 429, "Too Many Requests", ["Magic property TKRL rate limit."], {
+          headers: { "Retry-After": "15" },
+          scenarioApplied: "magic:rate-limit",
+        });
+      }
+      if (propertyId === "TKEM" || control.scenario === "empty-result") {
+        return jsonResponse({ property: { id: propertyId }, offers: [] }, apMeta(ctx, control.scenario ?? "magic:empty-result"));
+      }
+
+      const baseMinor = usdToMinorUnits(165 + Math.max(0, adults - 2) * 30, "EUR");
+      const totalMinor =
+        propertyId === "TKPC" || control.scenario === "price-changed"
+          ? applyPercentMinor(baseMinor * nights, 12)
+          : baseMinor * nights;
+      const totalNum = Number(formatMinorUnits(totalMinor, "EUR"));
+
+      return jsonResponse(
+        {
+          property: { id: propertyId, name: `TK Demo Apaleo Property (${propertyId})` },
+          offers: [
+            {
+              arrival: `${arrival}T15:00:00Z`,
+              departure: `${departure}T11:00:00Z`,
+              unitGroup: { id: `${propertyId}-DBL`, code: "DBL", name: "Double Room" },
+              ratePlan: { id: `${propertyId}-FLEX-BB`, code: "FLEX-BB", name: "Flexible Bed & Breakfast", isSubjectToCityTax: true },
+              availableUnits: propertyId === "TKSO" ? 0 : 6,
+              totalGrossAmount: { amount: totalNum, currency: "EUR" },
+            },
+          ],
+        },
+        apMeta(ctx),
+      );
+    }
+
+    // 2. POST /booking/v1/bookings
+    if (request.method === "POST" && path === "/booking/v1/bookings") {
+      const parsedBody = await readLimitedJsonBody<{
+        booker?: { firstName?: string; lastName?: string; email?: string };
+        reservations?: Array<{
+          arrival?: string;
+          departure?: string;
+          adults?: number;
+          ratePlanId?: string;
+          primaryGuest?: { firstName?: string; lastName?: string; email?: string };
+        }>;
+      }>(request, MAX_REQUEST_BODY_BYTES);
+      if (!parsedBody.ok) {
+        return apError(
+          ctx,
+          parsedBody.status,
+          parsedBody.status === 413 ? "Payload Too Large" : "Invalid JSON",
+          [parsedBody.error],
+        );
+      }
+      const body = parsedBody.data;
+
+      const idemCheck = validateOptionalStorageKeyPart(
+        request.headers.get("idempotency-key"),
+        "Idempotency-Key",
+      );
+      if (!idemCheck.ok) {
+        return apError(ctx, 400, "Validation Error", [idemCheck.error]);
+      }
+      const idemKey = idemCheck.value;
+      if (idemKey) {
+        const existingId = await ctx.store.get<string>(sessionId, `ap_idem:${idemKey}`);
+        if (existingId) {
+          const existing = await ctx.store.get<StoredApaleoReservation>(sessionId, `ap_res:${existingId}`);
+          if (existing) {
+            return jsonResponse(
+              { id: existing.bookingId, reservationIds: [{ id: existing.id }] },
+              { ...apMeta(ctx), status: 201 },
+            );
+          }
+        }
+      }
+
+      const r0 = body.reservations?.[0];
+      if (!r0?.arrival || !r0?.departure || !r0?.ratePlanId || !body.booker?.lastName) {
+        return apError(ctx, 400, "Validation Error", [
+          "booker.lastName and reservations[0].{arrival,departure,ratePlanId} are required.",
+        ]);
+      }
+      if (r0.ratePlanId.startsWith("TKSO") || control.scenario === "sold-out") {
+        return apError(ctx, 422, "Sold Out", ["No available units for the requested ratePlanId."], {
+          scenarioApplied: control.scenario ?? "magic:sold-out",
+        });
+      }
+      if (
+        control.scenario === "payment-failed" ||
+        body.booker.email?.toLowerCase() === "decline@mock.travelkit.dev"
+      ) {
+        return apError(ctx, 402, "Payment Failed", ["Simulated payment guarantee failure."], {
+          scenarioApplied: control.scenario ?? "magic:payment-failed",
+        });
+      }
+
+      const nights = Math.max(1, diffNights(r0.arrival.slice(0, 10), r0.departure.slice(0, 10)) ?? 1);
+      const propId = r0.ratePlanId.split("-")[0] || "MUC";
+      const rng = createPrng(hashStringToSeed(`${sessionId}:${r0.ratePlanId}:${body.booker.lastName}`));
+      const bookingId = `TK${randomDigits(rng, 6)}`;
+      const resId = `${bookingId}-1`;
+      const folioId = `${resId}-1`;
+      const amount = Number(formatMinorUnits(usdToMinorUnits(165, "EUR") * nights, "EUR"));
+
+      const reservation: StoredApaleoReservation = {
+        id: resId,
+        bookingId,
+        propertyId: propId,
+        status: "Confirmed",
+        arrival: r0.arrival,
+        departure: r0.departure,
+        adults: r0.adults ?? 2,
+        ratePlanId: r0.ratePlanId,
+        totalGrossAmount: { amount, currency: "EUR" },
+        primaryGuest: {
+          firstName: r0.primaryGuest?.firstName ?? body.booker.firstName ?? "Guest",
+          lastName: r0.primaryGuest?.lastName ?? body.booker.lastName,
+          email: r0.primaryGuest?.email ?? body.booker.email,
+        },
+        folioId,
+        created: new Date(nowMs).toISOString(),
+      };
+
+      await ctx.store.set(sessionId, `ap_res:${resId}`, reservation, RESERVATION_TTL_SECONDS);
+      if (idemKey) {
+        await ctx.store.set(sessionId, `ap_idem:${idemKey}`, resId, RESERVATION_TTL_SECONDS);
+      }
+
+      return jsonResponse(
+        { id: bookingId, reservationIds: [{ id: resId }] },
+        { ...apMeta(ctx), status: 201 },
+      );
+    }
+
+    // 3. GET /booking/v1/reservations/{id}
+    const getResMatch = request.method === "GET" ? /^\/booking\/v1\/reservations\/([^/]+)$/.exec(path) : null;
+    if (getResMatch) {
+      const id = safeDecodePathSegment(getResMatch[1]!);
+      if (id === null) {
+        return apError(ctx, 400, "Validation Error", ["Malformed URL-encoded reservation ID."]);
+      }
+      const idCheck = validateStorageKeyPart(id, "id");
+      if (!idCheck.ok) {
+        return apError(ctx, 400, "Validation Error", [idCheck.error]);
+      }
+      const res = await ctx.store.get<StoredApaleoReservation>(sessionId, `ap_res:${id}`);
+      if (!res) return apError(ctx, 404, "Not Found", [`Reservation '${id}' not found.`]);
+      return jsonResponse(res, apMeta(ctx));
+    }
+
+    // 4. GET /finance/v1/folios/{id}
+    const folioMatch = request.method === "GET" ? /^\/finance\/v1\/folios\/([^/]+)$/.exec(path) : null;
+    if (folioMatch) {
+      const folioId = safeDecodePathSegment(folioMatch[1]!);
+      if (folioId === null) {
+        return apError(ctx, 400, "Validation Error", ["Malformed URL-encoded folio ID."]);
+      }
+      const folioCheck = validateStorageKeyPart(folioId, "id");
+      if (!folioCheck.ok) {
+        return apError(ctx, 400, "Validation Error", [folioCheck.error]);
+      }
+      const resId = folioId.replace(/-\d+$/, "");
+      const res = await ctx.store.get<StoredApaleoReservation>(sessionId, `ap_res:${resId}`);
+      if (!res) return apError(ctx, 404, "Not Found", [`Folio '${folioId}' not found.`]);
+      return jsonResponse(
+        {
+          id: res.folioId,
+          reservationId: res.id,
+          status: res.status === "Canceled" ? "Closed" : "Open",
+          balance: {
+            amount: res.status === "Canceled" ? 0 : -res.totalGrossAmount.amount,
+            currency: res.totalGrossAmount.currency,
+          },
+          charges: [
+            {
+              id: "chg_1",
+              serviceType: "Accommodation",
+              name: "Room Accommodation",
+              amount: res.totalGrossAmount,
+            },
+          ],
+        },
+        apMeta(ctx),
+      );
+    }
+
+    // 5. PUT /booking/v1/reservation-actions/{id}/cancel
+    const cancelMatch =
+      request.method === "PUT" ? /^\/booking\/v1\/reservation-actions\/([^/]+)\/cancel$/.exec(path) : null;
+    if (cancelMatch) {
+      const id = safeDecodePathSegment(cancelMatch[1]!);
+      if (id === null) {
+        return apError(ctx, 400, "Validation Error", ["Malformed URL-encoded reservation ID."]);
+      }
+      const idCheck = validateStorageKeyPart(id, "id");
+      if (!idCheck.ok) {
+        return apError(ctx, 400, "Validation Error", [idCheck.error]);
+      }
+      const res = await ctx.store.get<StoredApaleoReservation>(sessionId, `ap_res:${id}`);
+      if (!res) return apError(ctx, 404, "Not Found", [`Reservation '${id}' not found.`]);
+      if (res.status === "Canceled") {
+        return apError(ctx, 409, "Already Canceled", [`Reservation '${id}' is already canceled.`]);
+      }
+      res.status = "Canceled";
+      res.canceled = new Date(nowMs).toISOString();
+      await ctx.store.set(sessionId, `ap_res:${id}`, res, RESERVATION_TTL_SECONDS);
+      return jsonResponse(null, { ...apMeta(ctx), status: 204 });
+    }
+
+    return apError(ctx, 404, "Not Found", [`Unsupported Apaleo PMS endpoint: ${request.method} ${path}.`]);
+  };
+}
