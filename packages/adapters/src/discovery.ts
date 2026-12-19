@@ -11,6 +11,10 @@ import {
 import { GYG_DEMO_TOKEN } from "./getyourguide/index.js";
 import { HOTELBEDS_DEMO_API_KEY, HOTELBEDS_DEMO_SECRET } from "./hotelbeds/index.js";
 import {
+  ENDPOINT_OPENAPI_CONTRACTS,
+  OPENAPI_COMPONENTS_SCHEMAS,
+} from "./openapi-schemas.js";
+import {
   ERA_DEMO_CLIENT_ID,
   ERA_DEMO_CLIENT_SECRET,
   ERA_DEMO_POS,
@@ -353,7 +357,7 @@ export const PROVIDER_DISCOVERY_SPECS: readonly ProviderDiscoverySpec[] = [
     name: "Booking.com Demand API",
     vertical: "lodging-demand",
     tier: "contract-shaped",
-    providerVersion: "v3.1 / v3.3",
+    providerVersion: "v3.3 / v3.1",
     apiSlug: API_PAGE_SLUGS["booking-com"],
     authScheme: "Bearer Token + X-Affiliate-Id",
     demoAuthHint: `Authorization: Bearer ${BOOKING_DEMO_TOKEN} + X-Affiliate-Id: ${BOOKING_DEMO_AFFILIATE_ID}`,
@@ -366,24 +370,8 @@ export const PROVIDER_DISCOVERY_SPECS: readonly ProviderDiscoverySpec[] = [
     endpoints: [
       {
         method: "POST",
-        path: "/3.1/accommodations/search",
-        summary: "Search accommodations (v3.1; also mounted at /3.3/accommodations/search and /demand/v3.{1,3}/*)",
-        authRequired: true,
-        hasJsonBody: true,
-        responses: [200, 400, 401, 413, 429, 500, 504],
-      },
-      {
-        method: "POST",
         path: "/3.3/accommodations/search",
-        summary: "Search accommodations (v3.3; validates optional booker.{country,platform} and guests.number_of_rooms)",
-        authRequired: true,
-        hasJsonBody: true,
-        responses: [200, 400, 401, 413, 429, 500, 504],
-      },
-      {
-        method: "POST",
-        path: "/3.1/accommodations/availability",
-        summary: "Check single-accommodation product availability (v3.1)",
+        summary: "Search accommodations (v3.3 primary; validates optional booker.{country,platform} and guests.number_of_rooms; also mounted at /demand/v3.3/*)",
         authRequired: true,
         hasJsonBody: true,
         responses: [200, 400, 401, 413, 429, 500, 504],
@@ -391,7 +379,55 @@ export const PROVIDER_DISCOVERY_SPECS: readonly ProviderDiscoverySpec[] = [
       {
         method: "POST",
         path: "/3.3/accommodations/availability",
-        summary: "Check single-accommodation product availability (v3.3)",
+        summary: "Check single-accommodation product availability (v3.3 primary)",
+        authRequired: true,
+        hasJsonBody: true,
+        responses: [200, 400, 401, 413, 429, 500, 504],
+      },
+      {
+        method: "POST",
+        path: "/3.3/orders/preview",
+        summary: "Preview a selected accommodation product and obtain an order_token (v3.3 primary)",
+        authRequired: true,
+        hasJsonBody: true,
+        responses: [200, 400, 401, 409, 410, 413, 429, 500, 504],
+      },
+      {
+        method: "POST",
+        path: "/3.3/orders/create",
+        summary: "Create an accommodation order from order_token (v3.3 primary)",
+        authRequired: true,
+        hasJsonBody: true,
+        responses: [201, 400, 401, 402, 409, 410, 413, 429, 500, 504],
+      },
+      {
+        method: "POST",
+        path: "/3.3/orders/details",
+        summary: "Retrieve order status and booking details (v3.3 primary)",
+        authRequired: true,
+        hasJsonBody: true,
+        responses: [200, 400, 401, 404, 413, 429, 500, 504],
+      },
+      {
+        method: "POST",
+        path: "/3.3/orders/cancel",
+        summary: "Cancel a booked accommodation order (v3.3 primary)",
+        authRequired: true,
+        hasJsonBody: true,
+        responses: [200, 400, 401, 404, 409, 413, 429, 500, 504],
+      },
+      {
+        method: "POST",
+        path: "/3.1/accommodations/search",
+        summary: "Search accommodations (v3.1 legacy compatible alias; also mounted at /demand/v3.1/*)",
+        authRequired: true,
+        hasJsonBody: true,
+        responses: [200, 400, 401, 413, 429, 500, 504],
+      },
+      {
+        method: "POST",
+        path: "/3.1/accommodations/availability",
+        summary: "Check single-accommodation product availability (v3.1 legacy compatible alias)",
         authRequired: true,
         hasJsonBody: true,
         responses: [200, 400, 401, 413, 429, 500, 504],
@@ -399,15 +435,7 @@ export const PROVIDER_DISCOVERY_SPECS: readonly ProviderDiscoverySpec[] = [
       {
         method: "POST",
         path: "/3.1/orders/preview",
-        summary: "Preview a selected accommodation product and obtain an order_token (v3.1)",
-        authRequired: true,
-        hasJsonBody: true,
-        responses: [200, 400, 401, 409, 410, 413, 429, 500, 504],
-      },
-      {
-        method: "POST",
-        path: "/3.3/orders/preview",
-        summary: "Preview a selected accommodation product and obtain an order_token (v3.3)",
+        summary: "Preview a selected accommodation product and obtain an order_token (v3.1 legacy compatible alias)",
         authRequired: true,
         hasJsonBody: true,
         responses: [200, 400, 401, 409, 410, 413, 429, 500, 504],
@@ -415,15 +443,7 @@ export const PROVIDER_DISCOVERY_SPECS: readonly ProviderDiscoverySpec[] = [
       {
         method: "POST",
         path: "/3.1/orders/create",
-        summary: "Create an accommodation order from order_token (v3.1)",
-        authRequired: true,
-        hasJsonBody: true,
-        responses: [201, 400, 401, 402, 409, 410, 413, 429, 500, 504],
-      },
-      {
-        method: "POST",
-        path: "/3.3/orders/create",
-        summary: "Create an accommodation order from order_token (v3.3)",
+        summary: "Create an accommodation order from order_token (v3.1 legacy compatible alias)",
         authRequired: true,
         hasJsonBody: true,
         responses: [201, 400, 401, 402, 409, 410, 413, 429, 500, 504],
@@ -431,15 +451,7 @@ export const PROVIDER_DISCOVERY_SPECS: readonly ProviderDiscoverySpec[] = [
       {
         method: "POST",
         path: "/3.1/orders/details",
-        summary: "Retrieve order status and booking details (v3.1)",
-        authRequired: true,
-        hasJsonBody: true,
-        responses: [200, 400, 401, 404, 413, 429, 500, 504],
-      },
-      {
-        method: "POST",
-        path: "/3.3/orders/details",
-        summary: "Retrieve order status and booking details (v3.3)",
+        summary: "Retrieve order status and booking details (v3.1 legacy compatible alias)",
         authRequired: true,
         hasJsonBody: true,
         responses: [200, 400, 401, 404, 413, 429, 500, 504],
@@ -447,15 +459,7 @@ export const PROVIDER_DISCOVERY_SPECS: readonly ProviderDiscoverySpec[] = [
       {
         method: "POST",
         path: "/3.1/orders/cancel",
-        summary: "Cancel a booked accommodation order (v3.1)",
-        authRequired: true,
-        hasJsonBody: true,
-        responses: [200, 400, 401, 404, 409, 413, 429, 500, 504],
-      },
-      {
-        method: "POST",
-        path: "/3.3/orders/cancel",
-        summary: "Cancel a booked accommodation order (v3.3)",
+        summary: "Cancel a booked accommodation order (v3.1 legacy compatible alias)",
         authRequired: true,
         hasJsonBody: true,
         responses: [200, 400, 401, 404, 409, 413, 429, 500, 504],
@@ -469,7 +473,7 @@ export const PROVIDER_DISCOVERY_SPECS: readonly ProviderDiscoverySpec[] = [
       { trigger: "booker.email=decline@mock.travelkit.dev", behavior: "402 payment_failed on /orders/create" },
     ],
     coverageAndLimitations: [
-      "Supports both /3.1/* and /3.3/* routes (plus /demand/v3.1/* and /demand/v3.3/* aliases).",
+      "Supports v3.3 primary (/3.3/* and /demand/v3.3/*) alongside v3.1 legacy compatible routes (/3.1/* and /demand/v3.1/*).",
       "Validates optional booker.{country,platform} and guests.{number_of_adults,number_of_rooms} and scales pricing by room count.",
       "Static accommodation details/reviews bulk endpoints and payment-card vaulting are not simulated.",
     ],
@@ -960,6 +964,21 @@ function extractPathParams(pathTemplate: string): string[] {
   return out;
 }
 
+function schemaRef(name: string) {
+  return { $ref: `#/components/schemas/${name}` };
+}
+
+function errorResponseObj(code: number) {
+  return {
+    description: STATUS_DESCRIPTIONS[code] ?? `HTTP ${code}`,
+    content: {
+      "application/json": {
+        schema: schemaRef("ErrorResponse"),
+      },
+    },
+  };
+}
+
 export function buildOpenApiDocument(baseOrigin = "https://mock.travelkit.dev") {
   const cleanOrigin = baseOrigin.replace(/\/+$/, "");
 
@@ -973,11 +992,16 @@ export function buildOpenApiDocument(baseOrigin = "https://mock.travelkit.dev") 
           "200": {
             description: "JSON discovery index or HTML landing page",
             content: {
-              "application/json": { schema: { type: "object" } },
-              "text/html": { schema: { type: "string" } },
+              "application/json": { schema: schemaRef("PlatformIndex") },
+              "text/html": {
+                schema: {
+                  type: "string",
+                  description: "Interactive HTML landing page for mock.travelkit.dev",
+                },
+              },
             },
           },
-          "405": { description: STATUS_DESCRIPTIONS[405] },
+          "405": errorResponseObj(405),
         },
       },
     },
@@ -987,8 +1011,11 @@ export function buildOpenApiDocument(baseOrigin = "https://mock.travelkit.dev") 
         operationId: "getCatalogIndexJson",
         summary: "Retrieve machine-readable provider catalog manifest, rate limits, and control headers",
         responses: {
-          "200": { description: "Provider catalog index JSON", content: { "application/json": { schema: { type: "object" } } } },
-          "405": { description: STATUS_DESCRIPTIONS[405] },
+          "200": {
+            description: "Provider catalog index JSON",
+            content: { "application/json": { schema: schemaRef("PlatformIndex") } },
+          },
+          "405": errorResponseObj(405),
         },
       },
     },
@@ -998,8 +1025,11 @@ export function buildOpenApiDocument(baseOrigin = "https://mock.travelkit.dev") 
         operationId: "getOpenApiDocument",
         summary: "Retrieve this OpenAPI 3.1.0 specification for all 9 mock providers",
         responses: {
-          "200": { description: "OpenAPI 3.1.0 JSON document", content: { "application/json": { schema: { type: "object" } } } },
-          "405": { description: STATUS_DESCRIPTIONS[405] },
+          "200": {
+            description: "OpenAPI 3.1.0 JSON document",
+            content: { "application/json": { schema: schemaRef("OpenApiDocument") } },
+          },
+          "405": errorResponseObj(405),
         },
       },
     },
@@ -1009,8 +1039,11 @@ export function buildOpenApiDocument(baseOrigin = "https://mock.travelkit.dev") 
         operationId: "getHealth",
         summary: "Health check returning active providers and UTC timestamp",
         responses: {
-          "200": { description: "Service healthy", content: { "application/json": { schema: { type: "object" } } } },
-          "405": { description: STATUS_DESCRIPTIONS[405] },
+          "200": {
+            description: "Service healthy",
+            content: { "application/json": { schema: schemaRef("HealthStatus") } },
+          },
+          "405": errorResponseObj(405),
         },
       },
     },
@@ -1020,10 +1053,13 @@ export function buildOpenApiDocument(baseOrigin = "https://mock.travelkit.dev") 
         operationId: "listWebhookEvents",
         summary: "List supported signed webhook event specs across 6 travel providers",
         responses: {
-          "200": { description: "Webhook event specs", content: { "application/json": { schema: { type: "object" } } } },
-          "400": { description: STATUS_DESCRIPTIONS[400] },
-          "405": { description: STATUS_DESCRIPTIONS[405] },
-          "429": { description: STATUS_DESCRIPTIONS[429] },
+          "200": {
+            description: "Webhook event specs",
+            content: { "application/json": { schema: schemaRef("WebhookEventsResponse") } },
+          },
+          "400": errorResponseObj(400),
+          "405": errorResponseObj(405),
+          "429": errorResponseObj(429),
         },
       },
     },
@@ -1036,26 +1072,19 @@ export function buildOpenApiDocument(baseOrigin = "https://mock.travelkit.dev") 
           required: true,
           content: {
             "application/json": {
-              schema: {
-                type: "object",
-                required: ["provider"],
-                properties: {
-                  provider: { type: "string" },
-                  eventType: { type: "string" },
-                  secret: { type: "string" },
-                  resourceId: { type: "string" },
-                  targetUrl: { type: "string" },
-                },
-              },
+              schema: schemaRef("WebhookPreviewRequest"),
             },
           },
         },
         responses: {
-          "200": { description: "Generated signed webhook preview", content: { "application/json": { schema: { type: "object" } } } },
-          "400": { description: STATUS_DESCRIPTIONS[400] },
-          "405": { description: STATUS_DESCRIPTIONS[405] },
-          "413": { description: STATUS_DESCRIPTIONS[413] },
-          "429": { description: STATUS_DESCRIPTIONS[429] },
+          "200": {
+            description: "Generated signed webhook preview",
+            content: { "application/json": { schema: schemaRef("WebhookPreviewResponse") } },
+          },
+          "400": errorResponseObj(400),
+          "405": errorResponseObj(405),
+          "413": errorResponseObj(413),
+          "429": errorResponseObj(429),
         },
       },
     },
@@ -1079,9 +1108,9 @@ export function buildOpenApiDocument(baseOrigin = "https://mock.travelkit.dev") 
         responses: {
           "200": {
             description: `${spec.name} static discovery document`,
-            content: { "application/json": { schema: { type: "object" } } },
+            content: { "application/json": { schema: schemaRef("ProviderEndpointsDoc") } },
           },
-          "405": { description: STATUS_DESCRIPTIONS[405] },
+          "405": errorResponseObj(405),
         },
       },
     };
@@ -1089,25 +1118,56 @@ export function buildOpenApiDocument(baseOrigin = "https://mock.travelkit.dev") 
     for (const ep of spec.endpoints) {
       const fullPath = `/${spec.id}${ep.path}`;
       const methodKey = ep.method.toLowerCase();
-      const pathParams = extractPathParams(ep.path).map((name) => ({
-        name,
-        in: "path",
-        required: true,
-        schema: { type: "string" },
+      const contract = ENDPOINT_OPENAPI_CONTRACTS[`${ep.method} ${fullPath}`];
+
+      const pathParams = extractPathParams(ep.path).map((name) => {
+        const meta = contract?.pathParameters?.[name];
+        return {
+          name,
+          in: "path",
+          required: true,
+          ...(meta?.description ? { description: meta.description } : {}),
+          schema: meta?.schema ?? { type: "string", minLength: 1 },
+          ...(meta?.example !== undefined ? { example: meta.example } : {}),
+        };
+      });
+
+      const queryParams = (contract?.queryParameters ?? []).map((p) => ({
+        name: p.name,
+        in: p.in,
+        required: p.required,
+        description: p.description,
+        schema: p.schema,
+        ...(p.example !== undefined ? { example: p.example } : {}),
+      }));
+
+      const headerParams = (contract?.headerParameters ?? []).map((p) => ({
+        name: p.name,
+        in: p.in,
+        required: p.required,
+        description: p.description,
+        schema: p.schema,
+        ...(p.example !== undefined ? { example: p.example } : {}),
       }));
 
       const responsesObj: Record<string, unknown> = {};
       for (const code of ep.responses) {
-        responsesObj[String(code)] =
-          code === 204
-            ? { description: STATUS_DESCRIPTIONS[code] ?? "No Content" }
-            : {
-                description: STATUS_DESCRIPTIONS[code] ?? `HTTP ${code}`,
-                content: { "application/json": { schema: { type: "object" } } },
-              };
+        if (code === 204) {
+          responsesObj[String(code)] = { description: STATUS_DESCRIPTIONS[code] ?? "No Content" };
+        } else if (code >= 200 && code < 300) {
+          const successSchema = contract?.successSchemaRef
+            ? schemaRef(contract.successSchemaRef)
+            : schemaRef("ErrorResponse");
+          responsesObj[String(code)] = {
+            description: STATUS_DESCRIPTIONS[code] ?? `HTTP ${code}`,
+            content: { "application/json": { schema: successSchema } },
+          };
+        } else {
+          responsesObj[String(code)] = errorResponseObj(code);
+        }
       }
       if (!responsesObj["405"]) {
-        responsesObj["405"] = { description: STATUS_DESCRIPTIONS[405] };
+        responsesObj["405"] = errorResponseObj(405);
       }
 
       const opSlug = ep.path
@@ -1119,20 +1179,21 @@ export function buildOpenApiDocument(baseOrigin = "https://mock.travelkit.dev") 
         tags: [spec.name],
         operationId: `${spec.id.replaceAll("-", "_")}_${methodKey}_${opSlug}`,
         summary: ep.summary,
-        parameters: [...pathParams, ...controlParamRefs],
+        parameters: [...pathParams, ...queryParams, ...headerParams, ...controlParamRefs],
         responses: responsesObj,
       };
       if (ep.authRequired) {
         operation.security = spec.openApiSecurity;
       }
-      if (ep.hasJsonBody) {
+      if (contract?.requestBody) {
+        const content: Record<string, { schema: { $ref: string } }> = {};
+        for (const contentType of contract.requestBody.contentTypes) {
+          content[contentType] = { schema: schemaRef(contract.requestBody.schemaRef) };
+        }
         operation.requestBody = {
-          required: true,
-          content: {
-            "application/json": {
-              schema: { type: "object" },
-            },
-          },
+          required: contract.requestBody.required,
+          ...(contract.requestBody.description ? { description: contract.requestBody.description } : {}),
+          content,
         };
       }
 
@@ -1174,6 +1235,7 @@ export function buildOpenApiDocument(baseOrigin = "https://mock.travelkit.dev") 
       })),
     ],
     components: {
+      schemas: OPENAPI_COMPONENTS_SCHEMAS,
       securitySchemes: {
         ExpediaEanSignature: {
           type: "apiKey",

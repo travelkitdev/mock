@@ -39,6 +39,12 @@
       }
     }
   ],
+  "analytics_engine_datasets": [
+    {
+      "binding": "MOCK_ANALYTICS",
+      "dataset": "travelkit_mock_events"
+    }
+  ],
   "migrations": [
     {
       "tag": "v1",

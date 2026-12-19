@@ -37,6 +37,13 @@ test("#11 HTML landing page has TravelKit SVG brand header, data-URI favicon + C
 
   const csp = res.headers.get("Content-Security-Policy") ?? "";
   assert.match(csp, /default-src 'none'/);
+  assert.match(csp, /script-src 'self'/);
+  const scriptSrcDirective = csp
+    .split(";")
+    .map((d) => d.trim())
+    .find((d) => d.startsWith("script-src "));
+  assert.ok(scriptSrcDirective, "CSP must declare script-src");
+  assert.doesNotMatch(scriptSrcDirective, /'unsafe-inline'|'unsafe-eval'/);
   assert.match(csp, /img-src 'self' data:/);
   assert.match(csp, /style-src 'unsafe-inline'/);
   assert.match(csp, /base-uri 'none'/);
@@ -55,11 +62,17 @@ test("#11 HTML landing page has TravelKit SVG brand header, data-URI favicon + C
   assert.match(html, /href="https:\/\/travelkit\.dev\/status"/);
   assert.match(html, /href="https:\/\/github\.com\/travelkitdev\/mock"/);
 
-  // SVG data-URI favicon + OG/Twitter image tags
+  // SVG data-URI favicon + dedicated mock.travelkit.dev OG/Twitter PNG tags + defer /copy.js
   assert.match(html, /<link rel="icon" type="image\/svg\+xml" href="data:image\/svg\+xml,/);
-  assert.match(html, /<meta property="og:image" content="https:\/\/travelkit\.dev\/opengraph-image" \/>/);
-  assert.match(html, /<meta name="twitter:image" content="https:\/\/travelkit\.dev\/opengraph-image" \/>/);
+  assert.match(html, /<meta property="og:image" content="https:\/\/mock\.travelkit\.dev\/og\.png" \/>/);
+  assert.match(html, /<meta property="og:image:width" content="1200" \/>/);
+  assert.match(html, /<meta property="og:image:height" content="630" \/>/);
+  assert.match(html, /<meta property="og:image:type" content="image\/png" \/>/);
+  assert.match(html, /<meta property="og:image:alt" content="[^"]+" \/>/);
+  assert.match(html, /<meta name="twitter:image" content="https:\/\/mock\.travelkit\.dev\/og\.png" \/>/);
+  assert.match(html, /<meta name="twitter:image:alt" content="[^"]+" \/>/);
   assert.match(html, /<meta name="twitter:card" content="summary_large_image" \/>/);
+  assert.match(html, /<script src="\/copy\.js" defer><\/script>/);
 
   // Brand CSS tokens (#0b1220 dark bg, #5eead4 mint, #0f766e teal, #0f172a ink/card)
   assert.match(html, /--bg:\s*#0b1220/);

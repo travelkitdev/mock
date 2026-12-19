@@ -97,57 +97,103 @@ jobs:
           node --input-type=module -e '
             const ORIGIN = "https://mock.travelkit.dev";
             const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-            async function fetchWithRetry(url, init = {}, attempts = 4) {
+            // Allow Cloudflare edge propagation to settle after wrangler deploy.
+            await sleep(3_000);
+            async function verifyWithRetry(label, fn, attempts = 6) {
               let lastErr;
               for (let i = 0; i < attempts; i++) {
                 try {
-                  const res = await fetch(url, { ...init, signal: AbortSignal.timeout(10_000) });
-                  if (res.ok) return res;
-                  lastErr = new Error(`HTTP ${res.status} for ${url}`);
+                  return await fn();
                 } catch (err) {
                   lastErr = err;
                 }
-                if (i < attempts - 1) await sleep(2_000);
+                if (i < attempts - 1) await sleep(2_500);
               }
-              throw lastErr;
+              throw new Error(`${label} failed after ${attempts} attempts: ${lastErr?.message ?? lastErr}`);
+            }
+            async function getOk(url, init = {}) {
+              const res = await fetch(url, { ...init, signal: AbortSignal.timeout(10_000) });
+              if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
+              return res;
             }
 
             // 1. /health
-            const healthRes = await fetchWithRetry(`${ORIGIN}/health`);
-            const health = await healthRes.json();
-            if (health?.status !== "ok" || !Array.isArray(health?.providers) || health.providers.length !== 9) {
-              throw new Error(`Unexpected /health payload: ${JSON.stringify(health)}`);
-            }
+            await verifyWithRetry("/health", async () => {
+              const healthRes = await getOk(`${ORIGIN}/health`);
+              const health = await healthRes.json();
+              if (health?.status !== "ok" || !Array.isArray(health?.providers) || health.providers.length !== 9) {
+                throw new Error(`Unexpected /health payload: ${JSON.stringify(health)}`);
+              }
+            });
 
-            // 2. /openapi.json
-            const openapiRes = await fetchWithRetry(`${ORIGIN}/openapi.json`);
-            const openapi = await openapiRes.json();
-            if (openapi?.openapi !== "3.1.0" || !openapi?.paths?.["/duffel/air/offer_requests"]) {
-              throw new Error(`Unexpected /openapi.json payload: openapi=${openapi?.openapi}`);
-            }
+            // 2. /openapi.json (rich contract schemas + Booking.com v3.3 fields)
+            await verifyWithRetry("/openapi.json", async () => {
+              const openapiRes = await getOk(`${ORIGIN}/openapi.json`);
+              const openapi = await openapiRes.json();
+              const bookingSearchSchema =
+                openapi?.components?.schemas?.BookingAccommodationsSearchRequest?.properties;
+              if (
+                openapi?.openapi !== "3.1.0" ||
+                !openapi?.paths?.["/duffel/air/offer_requests"] ||
+                !bookingSearchSchema?.booker ||
+                !bookingSearchSchema?.guests
+              ) {
+                throw new Error(`Unexpected /openapi.json payload: openapi=${openapi?.openapi}`);
+              }
+            });
 
             // 3. /duffel/_endpoints
-            const duffelEpRes = await fetchWithRetry(`${ORIGIN}/duffel/_endpoints`);
-            const duffelEp = await duffelEpRes.json();
-            if (duffelEp?.provider !== "duffel" || !Array.isArray(duffelEp?.endpoints) || duffelEp.endpoints.length === 0) {
-              throw new Error(`Unexpected /duffel/_endpoints payload: ${JSON.stringify(duffelEp)}`);
-            }
+            await verifyWithRetry("/duffel/_endpoints", async () => {
+              const duffelEpRes = await getOk(`${ORIGIN}/duffel/_endpoints`);
+              const duffelEp = await duffelEpRes.json();
+              if (duffelEp?.provider !== "duffel" || !Array.isArray(duffelEp?.endpoints) || duffelEp.endpoints.length === 0) {
+                throw new Error(`Unexpected /duffel/_endpoints payload: ${JSON.stringify(duffelEp)}`);
+              }
+            });
 
             // 4. / (JSON)
-            const rootJsonRes = await fetchWithRetry(`${ORIGIN}/`, { headers: { Accept: "application/json" } });
-            const rootJsonCt = rootJsonRes.headers.get("content-type") ?? "";
-            const rootJson = await rootJsonRes.json();
-            if (!rootJsonCt.includes("application/json") || rootJson?.providers?.length !== 9) {
-              throw new Error(`Unexpected JSON / response: ct=${rootJsonCt}`);
-            }
+            await verifyWithRetry("/ JSON", async () => {
+              const rootJsonRes = await getOk(`${ORIGIN}/`, { headers: { Accept: "application/json" } });
+              const rootJsonCt = rootJsonRes.headers.get("content-type") ?? "";
+              const rootJson = await rootJsonRes.json();
+              if (!rootJsonCt.includes("application/json") || rootJson?.providers?.length !== 9) {
+                throw new Error(`Unexpected JSON / response: ct=${rootJsonCt}`);
+              }
+            });
 
-            // 5. / (HTML)
-            const rootHtmlRes = await fetchWithRetry(`${ORIGIN}/`, { headers: { Accept: "text/html" } });
-            const rootHtmlCt = rootHtmlRes.headers.get("content-type") ?? "";
-            const rootHtml = await rootHtmlRes.text();
-            if (!rootHtmlCt.includes("text/html") || !rootHtml.includes("TravelKit Mock Platform") || !rootHtml.includes("<svg")) {
-              throw new Error(`Unexpected HTML / response: ct=${rootHtmlCt}`);
-            }
+            // 5. / (HTML + subdomain OG + copy.js)
+            await verifyWithRetry("/ HTML", async () => {
+              const rootHtmlRes = await getOk(`${ORIGIN}/`, { headers: { Accept: "text/html" } });
+              const rootHtmlCt = rootHtmlRes.headers.get("content-type") ?? "";
+              const rootHtml = await rootHtmlRes.text();
+              if (
+                !rootHtmlCt.includes("text/html") ||
+                !rootHtml.includes("TravelKit Mock Platform") ||
+                !rootHtml.includes("https://mock.travelkit.dev/og.png") ||
+                !rootHtml.includes("/copy.js")
+              ) {
+                throw new Error(`Unexpected HTML / response: ct=${rootHtmlCt}`);
+              }
+            });
 
-            console.log("Post-deploy HTTP smoke checks passed for /health, /openapi.json, /duffel/_endpoints, and / (JSON + HTML).");
+            // 6. /og.png & /copy.js
+            await verifyWithRetry("/og.png", async () => {
+              const ogRes = await getOk(`${ORIGIN}/og.png`);
+              const ct = ogRes.headers.get("content-type") ?? "";
+              const bytes = new Uint8Array(await ogRes.arrayBuffer());
+              if (!ct.includes("image/png") || bytes[0] !== 0x89 || bytes[1] !== 0x50 || bytes[2] !== 0x4e || bytes[3] !== 0x47) {
+                throw new Error(`Unexpected /og.png response: ct=${ct}, bytes=${bytes.length}`);
+              }
+            });
+
+            await verifyWithRetry("/copy.js", async () => {
+              const jsRes = await getOk(`${ORIGIN}/copy.js`);
+              const ct = jsRes.headers.get("content-type") ?? "";
+              const text = await jsRes.text();
+              if (!ct.includes("javascript") || !text.includes("data-copy")) {
+                throw new Error(`Unexpected /copy.js response: ct=${ct}`);
+              }
+            });
+
+            console.log("Post-deploy HTTP smoke checks passed for /health, /openapi.json, /duffel/_endpoints, / (JSON + HTML), /og.png, and /copy.js.");
           '

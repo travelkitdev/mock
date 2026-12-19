@@ -24,6 +24,7 @@ export const CORS_ALLOW_HEADERS = [
   "X-TravelKit-Scenario",
   "X-TravelKit-Seed",
   "X-TravelKit-Session",
+  "X-TravelKit-Source",
 ].join(", ");
 
 export const CORS_EXPOSE_HEADERS = [

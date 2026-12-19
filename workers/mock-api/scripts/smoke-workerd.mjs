@@ -192,6 +192,42 @@ async function main() {
       );
     }
 
+    // Verify dedicated OG PNG and CSP-safe copy helper inside workerd.
+    const ogRes = await fetch(`${baseUrl}/og.png`, {
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (ogRes.status !== 200 || !(ogRes.headers.get("Content-Type") ?? "").startsWith("image/png")) {
+      throw new Error(
+        `Expected HTTP 200 image/png from GET /og.png, got ${ogRes.status} (${ogRes.headers.get("Content-Type")}).`,
+      );
+    }
+    const ogBytes = new Uint8Array(await ogRes.arrayBuffer());
+    if (
+      ogBytes.length < 8 ||
+      ogBytes[0] !== 0x89 ||
+      ogBytes[1] !== 0x50 ||
+      ogBytes[2] !== 0x4e ||
+      ogBytes[3] !== 0x47
+    ) {
+      throw new Error("GET /og.png did not return valid PNG magic bytes.");
+    }
+
+    const copyRes = await fetch(`${baseUrl}/copy.js`, {
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (
+      copyRes.status !== 200 ||
+      !(copyRes.headers.get("Content-Type") ?? "").startsWith("text/javascript")
+    ) {
+      throw new Error(
+        `Expected HTTP 200 text/javascript from GET /copy.js, got ${copyRes.status} (${copyRes.headers.get("Content-Type")}).`,
+      );
+    }
+    const copyText = await copyRes.text();
+    if (!copyText.includes("data-copy")) {
+      throw new Error("GET /copy.js did not return expected copy script content.");
+    }
+
     // Exercise IP-session HMAC hashing (getSessionHmacKey) + BookingSessionDO persistence inside real workerd.
     const nowMs = Date.now();
     const checkin = formatIsoDateUtc(nowMs + 14 * 86_400_000);

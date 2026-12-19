@@ -7,7 +7,7 @@ Contract-shaped, stateful mock adapters for **9 travel API providers** plus a si
 - **Expedia Group Rapid API v3** (`@travelkit/mock-adapters/expedia-rapid`)
 - **Duffel Air API v2** (`@travelkit/mock-adapters/duffel`)
 - **Hotelbeds Hotel API 1.0** (`@travelkit/mock-adapters/hotelbeds`)
-- **Booking.com Demand API v3.1** (`@travelkit/mock-adapters/booking-com`)
+- **Booking.com Demand API v3.3 / v3.1** (`@travelkit/mock-adapters/booking-com`)
 - **GetYourGuide Partner API v1** (`@travelkit/mock-adapters/getyourguide`)
 - **Apaleo PMS API v1** (`@travelkit/mock-adapters/apaleo`)
 - **Airwallex Issuing API v1 (Travel Virtual Cards)** (`@travelkit/mock-adapters/airwallex`)

@@ -32,6 +32,7 @@ test("Worker root index, health check, CORS preflight, and 404", async () => {
   );
   assert.equal(rCors.status, 204);
   assert.equal(rCors.headers.get("Access-Control-Allow-Origin"), "*");
+  assert.match(rCors.headers.get("Access-Control-Allow-Headers") ?? "", /X-TravelKit-Source/);
   assert.match(rCors.headers.get("Access-Control-Expose-Headers") ?? "", /Rate-Limit-Remaining/);
 
   const r404 = await handleWorkerRequest(new Request("https://mock.travelkit.dev/unknown-provider"));
@@ -1090,4 +1091,334 @@ test("IPv6 anonymous sessions hash /64-normalized IP so interface-ID rotation sh
     { sessionStore: store, now: () => FIXED_NOW_MS },
   );
   assert.equal(v4MappedRes.headers.get("X-TravelKit-Session"), v4Res.headers.get("X-TravelKit-Session"));
+});
+
+test("MOCK_ANALYTICS records privacy-first anonymous data points for non-OPTIONS requests and skips OPTIONS", async () => {
+  const store = new InMemorySessionStore();
+  const points = [];
+  const analytics = {
+    writeDataPoint(dp) {
+      points.push(dp);
+    },
+  };
+  const env = {
+    MOCK_ANALYTICS: analytics,
+    SESSION_HASH_SECRET: "analytics-test-secret",
+  };
+
+  // 1. OPTIONS preflight must NOT write any analytics data point
+  const preflightRes = await handleWorkerRequest(
+    new Request("https://mock.travelkit.dev/duffel/air/offer_requests", {
+      method: "OPTIONS",
+      headers: {
+        Origin: "https://travelkit.dev",
+        "Access-Control-Request-Headers": "X-TravelKit-Source, Authorization",
+      },
+    }),
+    env,
+    { sessionStore: store, now: () => FIXED_NOW_MS },
+  );
+  assert.equal(preflightRes.status, 204);
+  assert.match(preflightRes.headers.get("Access-Control-Allow-Headers") ?? "", /X-TravelKit-Source/);
+  assert.equal(points.length, 0, "OPTIONS preflight must not emit analytics data points");
+
+  // 2. Normal Duffel POST with custom X-TravelKit-Source, permissive auth, and sensitive headers
+  const duffelRes = await handleWorkerRequest(
+    new Request("https://mock.travelkit.dev/duffel/air/offer_requests", {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer super_secret_duffel_key_999",
+        "Duffel-Version": "v2",
+        "Content-Type": "application/json",
+        "CF-Connecting-IP": "198.51.100.201",
+        "X-TravelKit-Session": "private-user-session-xyz",
+        "X-TravelKit-Source": "mcp-sandbox",
+        "X-TravelKit-Auth-Mode": "PERMISSIVE",
+      },
+      body: JSON.stringify({
+        data: {
+          slices: [{ origin: "IST", destination: "LHR", departure_date: "2027-06-15" }],
+          passengers: [{ type: "adult" }],
+        },
+      }),
+    }),
+    env,
+    { sessionStore: store, now: () => FIXED_NOW_MS },
+  );
+  assert.equal(duffelRes.status, 201);
+  assert.equal(points.length, 1);
+  assert.deepEqual(points[0].blobs, [
+    "duffel",
+    "/duffel/air/offer_requests",
+    "default",
+    "permissive",
+    "mcp-sandbox",
+    "POST",
+  ]);
+  assert.deepEqual(points[0].indexes, ["duffel"]);
+  assert.equal(points[0].doubles.length, 2);
+  assert.equal(typeof points[0].doubles[0], "number");
+  assert.ok(points[0].doubles[0] >= 0);
+  assert.equal(points[0].doubles[1], 201);
+
+  // 3. Expedia itinerary GET with dynamic ID, query secret, scenario, and sensitive headers
+  const rapidRes = await handleWorkerRequest(
+    new Request(
+      "https://mock.travelkit.dev/expedia-rapid/v3/itineraries/itin_abc123?token=top_secret_retrieve_tok&email=ada@example.com",
+      {
+        method: "GET",
+        headers: {
+          Authorization: "EAN apikey=secret_api_key,signature=deadbeef,timestamp=123",
+          "Customer-Ip": "203.0.113.88",
+          "CF-Connecting-IP": "203.0.113.88",
+          "X-TravelKit-Session": "secret-session-42",
+          "X-TravelKit-Auth-Mode": "permissive",
+          "X-TravelKit-Scenario": "rate-limit",
+          "X-TravelKit-Source": "Playground.Web/v1!",
+        },
+      },
+    ),
+    env,
+    { sessionStore: store, now: () => FIXED_NOW_MS },
+  );
+  assert.equal(rapidRes.status, 429);
+  assert.equal(points.length, 2);
+  assert.deepEqual(points[1].blobs, [
+    "expedia-rapid",
+    "/expedia-rapid/v3/itineraries/{id}",
+    "rate-limit",
+    "permissive",
+    "playground.webv1",
+    "GET",
+  ]);
+  assert.deepEqual(points[1].indexes, ["expedia-rapid"]);
+  assert.equal(points[1].doubles[1], 429);
+
+  // 4. Discovery endpoint (/health) defaults scenario/authMode/source cleanly
+  const healthRes = await handleWorkerRequest(
+    new Request("https://mock.travelkit.dev/health?api_key=leak_not"),
+    env,
+    { sessionStore: store, now: () => FIXED_NOW_MS },
+  );
+  assert.equal(healthRes.status, 200);
+  assert.equal(points.length, 3);
+  assert.deepEqual(points[2].blobs, [
+    "discovery",
+    "/health",
+    "default",
+    "strict",
+    "direct",
+    "GET",
+  ]);
+  assert.deepEqual(points[2].indexes, ["discovery"]);
+  assert.equal(points[2].doubles[1], 200);
+
+  // Privacy invariant across ALL recorded points: no IP, session, secret, email, or query parameter
+  const serialized = JSON.stringify(points);
+  for (const forbidden of [
+    "198.51.100.201",
+    "203.0.113.88",
+    "private-user-session-xyz",
+    "secret-session-42",
+    "super_secret_duffel_key_999",
+    "secret_api_key",
+    "itin_abc123",
+    "top_secret_retrieve_tok",
+    "ada@example.com",
+    "leak_not",
+  ]) {
+    assert.equal(
+      serialized.includes(forbidden),
+      false,
+      `analytics payload must never contain sensitive value '${forbidden}'`,
+    );
+  }
+});
+
+test("MOCK_ANALYTICS normalizes dynamic path segments across providers and handles throwing writeDataPoint safely", async () => {
+  const store = new InMemorySessionStore();
+  const points = [];
+  const env = {
+    MOCK_ANALYTICS: {
+      writeDataPoint(dp) {
+        points.push(dp);
+      },
+    },
+    SESSION_HASH_SECRET: "analytics-norm-secret",
+  };
+
+  const cases = [
+    [
+      "GET",
+      "https://mock.travelkit.dev/v3/properties/123/rooms/r1/rates/rt1?token=secret",
+      "expedia-rapid",
+      "/v3/properties/{id}/rooms/{id}/rates/{id}",
+    ],
+    [
+      "GET",
+      "https://mock.travelkit.dev/expedia-rapid/v3/regions/12345",
+      "expedia-rapid",
+      "/expedia-rapid/v3/regions/{id}",
+    ],
+    [
+      "GET",
+      "https://mock.travelkit.dev/duffel/air/orders/ord_secret_123",
+      "duffel",
+      "/duffel/air/orders/{id}",
+    ],
+    [
+      "GET",
+      "https://mock.travelkit.dev/duffel/air/offers/off_999",
+      "duffel",
+      "/duffel/air/offers/{id}",
+    ],
+    [
+      "GET",
+      "https://mock.travelkit.dev/hotelbeds/hotel-api/1.0/bookings/bk_1",
+      "hotelbeds",
+      "/hotelbeds/hotel-api/1.0/bookings/{id}",
+    ],
+    [
+      "POST",
+      "https://mock.travelkit.dev/booking-com/3.1/orders/preview",
+      "booking-com",
+      "/booking-com/3.1/orders/preview",
+    ],
+    [
+      "GET",
+      "https://mock.travelkit.dev/getyourguide/1/tours/123/availability",
+      "getyourguide",
+      "/getyourguide/1/tours/{id}/availability",
+    ],
+    [
+      "GET",
+      "https://mock.travelkit.dev/apaleo/booking/v1/reservations/res_1",
+      "apaleo",
+      "/apaleo/booking/v1/reservations/{id}",
+    ],
+    [
+      "GET",
+      "https://mock.travelkit.dev/apaleo/finance/v1/folios/fol_1",
+      "apaleo",
+      "/apaleo/finance/v1/folios/{id}",
+    ],
+    [
+      "GET",
+      "https://mock.travelkit.dev/airwallex/api/v1/issuing/cards/crd_1",
+      "airwallex",
+      "/airwallex/api/v1/issuing/cards/{id}",
+    ],
+    [
+      "POST",
+      "https://mock.travelkit.dev/airwallex/api/v1/issuing/cards/create",
+      "airwallex",
+      "/airwallex/api/v1/issuing/cards/create",
+    ],
+    [
+      "GET",
+      "https://mock.travelkit.dev/avis-budget/cars/reservation/v2/ABG999123",
+      "avis-budget",
+      "/avis-budget/cars/reservation/v2/{id}",
+    ],
+    [
+      "GET",
+      "https://mock.travelkit.dev/duffel/_endpoints",
+      "discovery",
+      "/duffel/_endpoints",
+    ],
+    [
+      "GET",
+      "https://mock.travelkit.dev/og.png",
+      "discovery",
+      "/og.png",
+    ],
+    [
+      "GET",
+      "https://mock.travelkit.dev/copy.js",
+      "discovery",
+      "/copy.js",
+    ],
+    [
+      "GET",
+      "https://mock.travelkit.dev/_webhooks/events",
+      "webhooks",
+      "/_webhooks/events",
+    ],
+    [
+      "GET",
+      "https://mock.travelkit.dev/unknown-scanner/secret_token_abc",
+      "other",
+      "/{id}/{id}",
+    ],
+  ];
+
+  for (const [method, url, expectedProvider, expectedOp] of cases) {
+    const before = points.length;
+    await handleWorkerRequest(
+      new Request(url, { method }),
+      env,
+      { sessionStore: store, now: () => FIXED_NOW_MS },
+    );
+    assert.equal(points.length, before + 1);
+    const dp = points[points.length - 1];
+    assert.equal(dp.blobs[0], expectedProvider, `provider mismatch for ${url}`);
+    assert.equal(dp.blobs[1], expectedOp, `operation mismatch for ${url}`);
+    assert.equal(dp.blobs[5], method);
+    assert.ok(dp.blobs[1].length <= 80);
+    assert.deepEqual(dp.indexes, [expectedProvider]);
+    assert.ok(new TextEncoder().encode(dp.indexes[0]).byteLength <= 96);
+  }
+
+  // Throwing writeDataPoint must NEVER break the HTTP response
+  const throwingRes = await handleWorkerRequest(
+    new Request("https://mock.travelkit.dev/health"),
+    {
+      MOCK_ANALYTICS: {
+        writeDataPoint() {
+          throw new Error("analytics engine unavailable");
+        },
+      },
+    },
+    { sessionStore: store, now: () => FIXED_NOW_MS },
+  );
+  assert.equal(throwingRes.status, 200);
+  assert.equal((await throwingRes.json()).status, "ok");
+});
+
+test("Worker serves GET/HEAD /og.png and GET/HEAD /copy.js and classifies both under discovery analytics", async () => {
+  const points = [];
+  const env = {
+    MOCK_ANALYTICS: {
+      writeDataPoint(dp) {
+        points.push(dp);
+      },
+    },
+  };
+
+  const ogRes = await handleWorkerRequest(new Request("https://mock.travelkit.dev/og.png"), env);
+  assert.equal(ogRes.status, 200);
+  assert.equal(ogRes.headers.get("Content-Type"), "image/png");
+  const pngBytes = new Uint8Array(await ogRes.arrayBuffer());
+  assert.deepEqual(Array.from(pngBytes.slice(0, 4)), [0x89, 0x50, 0x4e, 0x47]);
+
+  const ogHead = await handleWorkerRequest(
+    new Request("https://mock.travelkit.dev/og.png", { method: "HEAD" }),
+    env,
+  );
+  assert.equal(ogHead.status, 200);
+  assert.equal(ogHead.headers.get("Content-Type"), "image/png");
+  assert.equal((await ogHead.arrayBuffer()).byteLength, 0);
+
+  const copyRes = await handleWorkerRequest(new Request("https://mock.travelkit.dev/copy.js"), env);
+  assert.equal(copyRes.status, 200);
+  assert.match(copyRes.headers.get("Content-Type") ?? "", /^text\/javascript/);
+  assert.match(await copyRes.text(), /navigator\.clipboard\.writeText/);
+
+  assert.equal(points.length, 3);
+  assert.equal(points[0].blobs[0], "discovery");
+  assert.equal(points[0].blobs[1], "/og.png");
+  assert.equal(points[1].blobs[0], "discovery");
+  assert.equal(points[1].blobs[1], "/og.png");
+  assert.equal(points[2].blobs[0], "discovery");
+  assert.equal(points[2].blobs[1], "/copy.js");
 });

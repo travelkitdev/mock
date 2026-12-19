@@ -57,6 +57,7 @@ import {
   createHotelbedsHandler,
   createHotelbedsSignature,
 } from "./hotelbeds/index.js";
+import { getOgImagePngBytes } from "./og-image.generated.js";
 import {
   ERA_DEMO_CLIENT_ID,
   ERA_DEMO_CLIENT_SECRET,
@@ -151,6 +152,116 @@ const TRAVELKIT_LOGO_SVG_RAW =
 const TRAVELKIT_LOGO_DATA_URI = `data:image/svg+xml,${encodeURIComponent(TRAVELKIT_LOGO_SVG_RAW)}`;
 const TRAVELKIT_INLINE_LOGO_MARK =
   '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="28" height="28" fill="none" aria-hidden="true" class="brand-mark"><rect width="64" height="64" rx="14" fill="#0f766e" /><path d="M15 20h34v6H35v22h-6V26H15v-6z" fill="#ffffff" /><circle cx="46" cy="43" r="5" fill="#5eead4" /></svg>';
+
+const OG_IMAGE_URL = "https://mock.travelkit.dev/og.png";
+const OG_IMAGE_ALT =
+  "TravelKit Mock Platform — 9 contract-shaped stateful travel API sandboxes on mock.travelkit.dev";
+
+const COPY_CLIENT_JS = `(function () {
+  "use strict";
+
+  var timers = new WeakMap();
+
+  function fallbackCopy(text) {
+    var ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.top = "-9999px";
+    ta.style.left = "-9999px";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    var active = document.activeElement;
+    try {
+      ta.focus();
+      ta.select();
+      ta.setSelectionRange(0, text.length);
+      return Boolean(document.execCommand && document.execCommand("copy"));
+    } catch (_err) {
+      return false;
+    } finally {
+      document.body.removeChild(ta);
+      if (active && typeof active.focus === "function") {
+        active.focus();
+      }
+    }
+  }
+
+  function copyText(text) {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      return navigator.clipboard.writeText(text).then(
+        function () {
+          return true;
+        },
+        function () {
+          return fallbackCopy(text);
+        }
+      );
+    }
+    return Promise.resolve(fallbackCopy(text));
+  }
+
+  function readCopySource(btn) {
+    if (btn.hasAttribute("data-copy")) {
+      return btn.getAttribute("data-copy") || "";
+    }
+    if (btn.hasAttribute("data-copy-code")) {
+      var wrap = btn.closest(".code-wrap");
+      var code = wrap ? wrap.querySelector("pre code") : null;
+      return code ? code.textContent || "" : "";
+    }
+    return "";
+  }
+
+  function announce(message) {
+    var live = document.getElementById("copy-status");
+    if (!live) return;
+    live.textContent = "";
+    window.setTimeout(function () {
+      live.textContent = message;
+    }, 10);
+  }
+
+  function markCopied(btn) {
+    if (!btn.dataset.copyOriginal) {
+      btn.dataset.copyOriginal = btn.textContent || "Copy";
+    }
+    var prev = timers.get(btn);
+    if (prev) window.clearTimeout(prev);
+    btn.textContent = "Copied \\u2713";
+    btn.classList.add("is-copied");
+    var label = btn.getAttribute("aria-label") || "Value";
+    announce(label + " copied to clipboard.");
+    var id = window.setTimeout(function () {
+      btn.textContent = btn.dataset.copyOriginal || "Copy";
+      btn.classList.remove("is-copied");
+      timers.delete(btn);
+    }, 1800);
+    timers.set(btn, id);
+  }
+
+  function bindButtons() {
+    var buttons = document.querySelectorAll("[data-copy], [data-copy-code]");
+    for (var i = 0; i < buttons.length; i++) {
+      (function (btn) {
+        btn.addEventListener("click", function () {
+          var text = readCopySource(btn);
+          if (!text) return;
+          copyText(text).then(function (ok) {
+            if (ok) markCopied(btn);
+          });
+        });
+      })(buttons[i]);
+    }
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", bindButtons, { once: true });
+  } else {
+    bindButtons();
+  }
+})();
+`;
 
 function escapeHtml(text: string): string {
   return text
@@ -307,7 +418,7 @@ function renderMockLandingHtml(origin: string): string {
           <h3>${escapeHtml(p.name)}</h3>
           <span class="badge">${escapeHtml(p.vertical)} · ${escapeHtml(p.providerVersion)}</span>
         </div>
-        <p class="url-line">Mount: <code class="mount-chip" title="${escapeHtml(p.baseUrl)}">/${escapeHtml(p.id)}</code> · <span class="auth-label">${escapeHtml(p.authScheme)}</span></p>
+        <p class="url-line">Mount: <code class="mount-chip" title="${escapeHtml(p.baseUrl)}">/${escapeHtml(p.id)}</code> <button type="button" class="copy-btn copy-btn-sm" data-copy="${escapeHtml(p.baseUrl)}" aria-label="Copy ${escapeHtml(p.name)} base URL">Copy</button> · <span class="auth-label">${escapeHtml(p.authScheme)}</span></p>
         <p class="card-links"><a href="${escapeHtml(p.docsUrl)}">API reference</a><span aria-hidden="true"> · </span><a href="${escapeHtml(p.playgroundUrl)}">Run sample →</a><span aria-hidden="true"> · </span><a href="/${escapeHtml(p.id)}/_endpoints">Endpoints</a></p>
       </article>`;
     })
@@ -337,12 +448,18 @@ function renderMockLandingHtml(origin: string): string {
   <meta property="og:title" content="${pageTitle}" />
   <meta property="og:description" content="${pageDesc}" />
   <meta property="og:url" content="${canonicalOrigin}" />
-  <meta property="og:image" content="https://travelkit.dev/opengraph-image" />
+  <meta property="og:image" content="${OG_IMAGE_URL}" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta property="og:image:type" content="image/png" />
+  <meta property="og:image:alt" content="${OG_IMAGE_ALT}" />
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="${pageTitle}" />
   <meta name="twitter:description" content="${pageDesc}" />
-  <meta name="twitter:image" content="https://travelkit.dev/opengraph-image" />
+  <meta name="twitter:image" content="${OG_IMAGE_URL}" />
+  <meta name="twitter:image:alt" content="${OG_IMAGE_ALT}" />
   <script type="application/ld+json">${jsonLd}</script>
+  <script src="/copy.js" defer></script>
   <style>
     :root {
       color-scheme: light dark;
@@ -354,6 +471,10 @@ function renderMockLandingHtml(origin: string): string {
       --accent: #0f766e;
       --code: #f1f5f9;
       --nav-bg: #ffffff;
+      --btn-bg: #ffffff;
+      --btn-hover: #f1f5f9;
+      --copied-bg: #f0fdfa;
+      --copied-border: #0f766e;
     }
     @media (prefers-color-scheme: dark) {
       :root {
@@ -365,6 +486,10 @@ function renderMockLandingHtml(origin: string): string {
         --accent: #5eead4;
         --code: #080e1a;
         --nav-bg: #0f172a;
+        --btn-bg: #0f172a;
+        --btn-hover: #1e293b;
+        --copied-bg: #042f2e;
+        --copied-border: #5eead4;
       }
     }
     * { box-sizing: border-box; }
@@ -398,6 +523,15 @@ function renderMockLandingHtml(origin: string): string {
     .card-links { margin: .25rem 0 0; font-size: .84rem; display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; }
     pre { background: var(--code); border: 1px solid var(--border); border-radius: 8px; padding: 1rem; overflow-x: auto; font-size: .82rem; font-family: 'Geist Mono', ui-monospace, SFMono-Regular, monospace; line-height: 1.5; }
     code { font-family: 'Geist Mono', ui-monospace, SFMono-Regular, monospace; }
+    .copy-btn { appearance: none; display: inline-flex; align-items: center; justify-content: center; font-family: 'Geist Mono', ui-monospace, SFMono-Regular, monospace; font-size: .74rem; font-weight: 500; line-height: 1.2; padding: .22rem .52rem; border-radius: 5px; border: 1px solid var(--border); background: var(--btn-bg); color: var(--fg); cursor: pointer; vertical-align: middle; transition: background-color .15s ease, border-color .15s ease, color .15s ease; }
+    .copy-btn:hover { background: var(--btn-hover); border-color: var(--accent); color: var(--accent); }
+    .copy-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    .copy-btn.is-copied { background: var(--copied-bg); border-color: var(--copied-border); color: var(--accent); }
+    .copy-btn-sm { font-size: .7rem; padding: .14rem .42rem; }
+    .code-wrap { position: relative; }
+    .code-wrap pre { margin: 0; padding-right: 5rem; }
+    .copy-btn-code { position: absolute; top: .6rem; right: .6rem; }
+    .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
     footer { margin-top: 3rem; padding-top: 1.25rem; border-top: 1px solid var(--border); font-size: .82rem; color: var(--muted); display: flex; justify-content: space-between; flex-wrap: wrap; gap: .5rem; }
   </style>
 </head>
@@ -435,17 +569,24 @@ function renderMockLandingHtml(origin: string): string {
     </header>
     <section aria-label="Active Sandboxes">
       <h2>Active Provider Sandboxes (${idx.providers.length})</h2>
-      <p class="origin-bar">Base origin: <code class="origin-chip">${escapeHtml(cleanOrigin)}</code> — append any provider mount path below or inspect <code>/{provider}/_endpoints</code> without auth.</p>
+      <p class="origin-bar">Base origin: <code class="origin-chip">${escapeHtml(cleanOrigin)}</code> <button type="button" class="copy-btn" data-copy="${escapeHtml(cleanOrigin)}" aria-label="Copy base origin URL">Copy</button> — append any provider mount path below or inspect <code>/{provider}/_endpoints</code> without auth.</p>
       <div class="grid">${cards}</div>
     </section>
     <section aria-label="Quick Start">
       <h2>Quick Start — Synthetic Flight Search (cURL)</h2>
-      <pre><code>${escapeHtml(quickStartCurl)}</code></pre>
+      <div class="code-wrap">
+        <button type="button" class="copy-btn copy-btn-code" data-copy-code aria-label="Copy cURL quick start command">Copy</button>
+        <pre><code>${escapeHtml(quickStartCurl)}</code></pre>
+      </div>
     </section>
     <section aria-label="Offline CLI">
       <h2>Run All ${idx.providers.length} Sandboxes Offline (Node.js &ge; 22.12.0)</h2>
-      <pre><code>npx @travelkit/mock-cli --port 4010</code></pre>
+      <div class="code-wrap">
+        <button type="button" class="copy-btn copy-btn-code" data-copy-code aria-label="Copy offline CLI command">Copy</button>
+        <pre><code>npx @travelkit/mock-cli --port 4010</code></pre>
+      </div>
     </section>
+    <div id="copy-status" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
     <footer>
       <span>Synthetic mock data only — never send real provider credentials. Powered by <a href="https://bobin.tech">bobin.tech</a>.</span>
       <span><a href="/health">/health</a> · <a href="/openapi.json">/openapi.json</a> · <a href="/_webhooks/events">/_webhooks/events</a> · <a href="https://travelkit.dev">travelkit.dev</a></span>
@@ -505,6 +646,35 @@ export function createUnifiedMockHandler(options?: {
     const isReadMethod = request.method === "GET" || request.method === "HEAD";
     const isHead = request.method === "HEAD";
 
+    if (pathname === "/og.png") {
+      if (!isReadMethod) return rootMethodNotAllowed(request.method, pathname);
+      const bytes = getOgImagePngBytes();
+      const body = isHead ? null : new Uint8Array(bytes);
+      return new Response(body, {
+        status: 200,
+        headers: {
+          "Content-Type": "image/png",
+          "Content-Length": String(bytes.byteLength),
+          "Cache-Control": "public, max-age=86400",
+          "X-Content-Type-Options": "nosniff",
+          "Access-Control-Allow-Origin": "*",
+        },
+      });
+    }
+
+    if (pathname === "/copy.js") {
+      if (!isReadMethod) return rootMethodNotAllowed(request.method, pathname);
+      return new Response(isHead ? null : COPY_CLIENT_JS, {
+        status: 200,
+        headers: {
+          "Content-Type": "text/javascript; charset=utf-8",
+          "Cache-Control": "public, max-age=3600",
+          "X-Content-Type-Options": "nosniff",
+          "Access-Control-Allow-Origin": "*",
+        },
+      });
+    }
+
     if (pathname === "/robots.txt") {
       if (!isReadMethod) return rootMethodNotAllowed(request.method, pathname);
       return new Response(isHead ? null : renderMockRobotsTxt(origin), {
@@ -547,7 +717,7 @@ export function createUnifiedMockHandler(options?: {
           headers: {
             "Content-Type": "text/html; charset=utf-8",
             "Content-Security-Policy":
-              "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+              "default-src 'none'; script-src 'self'; img-src 'self' data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
             "X-Frame-Options": "DENY",
             "Referrer-Policy": "strict-origin-when-cross-origin",
             "X-Content-Type-Options": "nosniff",

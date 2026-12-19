@@ -15,11 +15,338 @@ import { BookingSessionDO, DurableObjectSessionStore, type RateLimitBinding } fr
 
 export { BookingSessionDO };
 
+export interface AnalyticsEngineDataset {
+  writeDataPoint(data?: {
+    blobs?: (string | ArrayBuffer | null)[];
+    doubles?: number[];
+    indexes?: (string | ArrayBuffer | null)[];
+  }): void;
+}
+
 export interface MockWorkerEnv {
   BOOKING_SESSIONS?: DurableObjectNamespace;
   MOCK_IP_LIMITER?: RateLimitBinding;
   MOCK_SESSION_LIMITER?: RateLimitBinding;
+  MOCK_ANALYTICS?: AnalyticsEngineDataset;
   SESSION_HASH_SECRET?: string;
+}
+
+type AnalyticsProvider =
+  | "expedia-rapid"
+  | "duffel"
+  | "hotelbeds"
+  | "booking-com"
+  | "getyourguide"
+  | "apaleo"
+  | "airwallex"
+  | "rail-europe"
+  | "avis-budget"
+  | "webhooks"
+  | "discovery"
+  | "other";
+
+const KNOWN_PROVIDER_SEGMENTS: ReadonlySet<string> = new Set([
+  "expedia-rapid",
+  "duffel",
+  "hotelbeds",
+  "booking-com",
+  "getyourguide",
+  "apaleo",
+  "airwallex",
+  "rail-europe",
+  "avis-budget",
+]);
+
+const DISCOVERY_ROOT_SEGMENTS: ReadonlySet<string> = new Set([
+  "health",
+  "openapi.json",
+  "index.json",
+  "llms.txt",
+  "robots.txt",
+  "og.png",
+  "copy.js",
+]);
+
+const ALWAYS_ID_PARENT_SEGMENTS: ReadonlySet<string> = new Set([
+  "itineraries",
+  "regions",
+  "rooms",
+  "rates",
+  "bookings",
+  "reservations",
+  "folios",
+  "reservation-actions",
+  "order_cancellations",
+  "tours",
+]);
+
+const KNOWN_STATIC_SEGMENTS: ReadonlySet<string> = new Set([
+  // Providers
+  "expedia-rapid",
+  "duffel",
+  "hotelbeds",
+  "booking-com",
+  "getyourguide",
+  "apaleo",
+  "airwallex",
+  "rail-europe",
+  "avis-budget",
+  // Discovery & webhooks
+  "health",
+  "openapi.json",
+  "index.json",
+  "llms.txt",
+  "robots.txt",
+  "og.png",
+  "copy.js",
+  "_endpoints",
+  "_webhooks",
+  "events",
+  "preview",
+  // Versions & namespaces
+  "v1",
+  "v2",
+  "v3",
+  "1.0",
+  "3.1",
+  "3.3",
+  "v3.1",
+  "v3.3",
+  "demand",
+  "api",
+  "air",
+  "hotel-api",
+  "booking",
+  "finance",
+  "cars",
+  "connect",
+  "oauth",
+  "oauth2",
+  "oauth20",
+  "assets",
+  // Resource & static action segments
+  "regions",
+  "properties",
+  "content",
+  "availability",
+  "availabilities",
+  "rooms",
+  "rates",
+  "itineraries",
+  "offer_requests",
+  "offers",
+  "orders",
+  "order_cancellations",
+  "actions",
+  "confirm",
+  "hotels",
+  "checkrates",
+  "bookings",
+  "accommodations",
+  "search",
+  "create",
+  "details",
+  "cancel",
+  "tours",
+  "carts",
+  "token",
+  "reservations",
+  "folios",
+  "reservation-actions",
+  "authentication",
+  "login",
+  "issuing",
+  "cards",
+  "update",
+  "simulation",
+  "authorizations",
+  "simulate",
+  "point-to-point",
+  "searches",
+  "checkout",
+  "refunds",
+  "locations",
+  "keyword",
+  "catalog",
+  "vehicles",
+  "reservation",
+]);
+
+const MAX_OPERATION_LENGTH = 80;
+const MAX_OPERATION_SEGMENTS = 12;
+
+function classifyAnalyticsProvider(segments: readonly string[]): AnalyticsProvider {
+  if (segments.length === 0) return "discovery";
+  const first = segments[0]!;
+  const second = segments[1];
+
+  if (segments.length === 1 && DISCOVERY_ROOT_SEGMENTS.has(first)) {
+    return "discovery";
+  }
+  if (segments.length === 2 && second === "_endpoints") {
+    return "discovery";
+  }
+  if (first === "_webhooks") {
+    return "webhooks";
+  }
+  if (KNOWN_PROVIDER_SEGMENTS.has(first)) {
+    return first as AnalyticsProvider;
+  }
+  if (first === "v3") return "expedia-rapid";
+  if (first === "air") return "duffel";
+  if (first === "hotel-api") return "hotelbeds";
+  if (
+    first === "3.1" ||
+    first === "3.3" ||
+    (first === "demand" && (second === "v3.1" || second === "v3.3"))
+  ) {
+    return "booking-com";
+  }
+  if (first === "1" && (second === "tours" || second === "carts" || second === "bookings")) {
+    return "getyourguide";
+  }
+  if (
+    (first === "connect" && second === "token") ||
+    (first === "booking" && second === "v1") ||
+    (first === "finance" && second === "v1")
+  ) {
+    return "apaleo";
+  }
+  if (
+    first === "api" &&
+    second === "v1" &&
+    (segments[2] === "authentication" || segments[2] === "issuing" || segments[2] === "simulation")
+  ) {
+    return "airwallex";
+  }
+  if (
+    ((first === "oauth20" || first === "oauth2") && second === "token") ||
+    (first === "offers" && second === "point-to-point") ||
+    first === "bookings"
+  ) {
+    return "rail-europe";
+  }
+  if ((first === "oauth" && second === "token" && segments[2] === "v2") || first === "cars") {
+    return "avis-budget";
+  }
+  return "other";
+}
+
+function normalizeAnalyticsOperation(
+  segments: readonly string[],
+  provider: AnalyticsProvider,
+): string {
+  if (segments.length === 0) return "/";
+  const limit = Math.min(segments.length, MAX_OPERATION_SEGMENTS);
+  const normalized: string[] = [];
+
+  for (let i = 0; i < limit; i++) {
+    const seg = segments[i]!;
+    const prev = i > 0 ? normalized[i - 1] : undefined;
+    const prevPrev = i > 1 ? normalized[i - 2] : undefined;
+    const next = i + 1 < segments.length ? segments[i + 1] : undefined;
+
+    if (prev && ALWAYS_ID_PARENT_SEGMENTS.has(prev)) {
+      normalized.push("{id}");
+    } else if (prev === "v2" && prevPrev === "reservation") {
+      normalized.push("{id}");
+    } else if (
+      prev === "{id}" &&
+      prevPrev === "properties" &&
+      i >= 3 &&
+      normalized[i - 3] === "assets"
+    ) {
+      normalized.push("{id}");
+    } else if (prev === "properties") {
+      normalized.push(seg === "availability" || seg === "content" ? seg : "{id}");
+    } else if (prev === "orders") {
+      normalized.push(
+        provider === "booking-com" &&
+          (seg === "preview" || seg === "create" || seg === "details" || seg === "cancel")
+          ? seg
+          : "{id}",
+      );
+    } else if (prev === "cards") {
+      normalized.push(seg === "create" ? seg : "{id}");
+    } else if (prev === "offers") {
+      normalized.push(seg === "point-to-point" ? seg : "{id}");
+    } else if (
+      seg === "1" &&
+      ((i === 0 && (next === "tours" || next === "carts" || next === "bookings")) ||
+        (i === 1 && prev === "getyourguide"))
+    ) {
+      normalized.push("1");
+    } else if (KNOWN_STATIC_SEGMENTS.has(seg)) {
+      normalized.push(seg);
+    } else {
+      normalized.push("{id}");
+    }
+  }
+
+  const template = `/${normalized.join("/")}`;
+  return template.length > MAX_OPERATION_LENGTH
+    ? template.slice(0, MAX_OPERATION_LENGTH)
+    : template;
+}
+
+function sanitizeAnalyticsHeader(
+  raw: string | null,
+  stripRe: RegExp,
+  fallback: string,
+  maxLength = 32,
+): string {
+  if (!raw) return fallback;
+  const cleaned = raw.trim().toLowerCase().replace(stripRe, "").slice(0, maxLength);
+  return cleaned || fallback;
+}
+
+function recordAnalyticsEvent(
+  analytics: AnalyticsEngineDataset,
+  request: Request,
+  status: number,
+  startMs: number,
+): void {
+  try {
+    let segments: string[] = [];
+    let urlValid = true;
+    try {
+      const pathname = new URL(request.url).pathname;
+      segments = pathname
+        .split("/")
+        .filter((s) => s.length > 0)
+        .map((s) => s.toLowerCase());
+    } catch {
+      urlValid = false;
+    }
+
+    const provider: AnalyticsProvider = urlValid ? classifyAnalyticsProvider(segments) : "other";
+    const operation = urlValid ? normalizeAnalyticsOperation(segments, provider) : "/invalid";
+    const scenario = sanitizeAnalyticsHeader(
+      request.headers.get("X-TravelKit-Scenario"),
+      /[^a-z0-9_-]/g,
+      "default",
+      32,
+    );
+    const rawAuthMode = request.headers.get("X-TravelKit-Auth-Mode")?.trim().toLowerCase();
+    const authMode = rawAuthMode === "permissive" ? "permissive" : "strict";
+    const source = sanitizeAnalyticsHeader(
+      request.headers.get("X-TravelKit-Source"),
+      /[^a-z0-9._-]/g,
+      "direct",
+      32,
+    );
+    const httpMethod =
+      request.method.trim().toUpperCase().replace(/[^A-Z]/g, "").slice(0, 12) || "UNKNOWN";
+    const latencyMs = Math.max(0, Date.now() - startMs);
+
+    analytics.writeDataPoint({
+      blobs: [provider, operation, scenario, authMode, source, httpMethod],
+      doubles: [latencyMs, status],
+      indexes: [provider],
+    });
+  } catch {
+    // Privacy-first telemetry must never throw or interfere with HTTP responses.
+  }
 }
 
 const fallbackStore = new InMemorySessionStore();
@@ -153,9 +480,9 @@ function checkIpLimits(
   return { allowed: true, retryAfterSec: 0 };
 }
 
-export async function handleWorkerRequest(
+async function executeWorkerRequest(
   request: Request,
-  env: MockWorkerEnv = {},
+  env: MockWorkerEnv,
   options?: { sessionStore?: SessionStore; now?: () => number },
 ): Promise<Response> {
   try {
@@ -337,6 +664,19 @@ export async function handleWorkerRequest(
       { status: 500 },
     );
   }
+}
+
+export async function handleWorkerRequest(
+  request: Request,
+  env: MockWorkerEnv = {},
+  options?: { sessionStore?: SessionStore; now?: () => number },
+): Promise<Response> {
+  const startMs = Date.now();
+  const response = await executeWorkerRequest(request, env, options);
+  if (request.method.toUpperCase() !== "OPTIONS" && env.MOCK_ANALYTICS) {
+    recordAnalyticsEvent(env.MOCK_ANALYTICS, request, response.status, startMs);
+  }
+  return response;
 }
 
 const worker: ExportedHandler<MockWorkerEnv> = {
