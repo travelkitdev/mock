@@ -2,9 +2,11 @@ import {
   MAX_REQUEST_BODY_BYTES,
   applyPercentMinor,
   buildPreflightResponse,
+  computeTimeoutExtraDelayMs,
   createPrng,
   formatMinorUnits,
   hashStringToSeed,
+  invalidScenarioResponse,
   jsonResponse,
   parseIsoDate,
   parseMockControlHeaders,
@@ -31,6 +33,7 @@ export interface GetYourGuideAdapterOptions {
   sessionStore: SessionStore;
   rateLimitPerMinute?: number;
   now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
 }
 
 interface GygCtx {
@@ -175,8 +178,9 @@ function verifyGygAuth(
   if (!/^tk_[a-zA-Z0-9_-]{3,64}$/.test(token)) {
     return {
       ok: false,
-      status: 400,
-      message: "Refusing non-demo GetYourGuide token on mock.travelkit.dev. Use 'tk_gyg_demo_token'.",
+      status: 401,
+      message:
+        "Refusing non-demo GetYourGuide token on mock.travelkit.dev. Use 'tk_gyg_demo_token' or any 'tk_<name>' demo token.",
       hint: "non-demo-token-blocked",
     };
   }
@@ -217,6 +221,7 @@ function normalizeGygPath(pathname: string): string {
 export function createGetYourGuideHandler(options: GetYourGuideAdapterOptions) {
   const rateLimitPerMinute = options.rateLimitPerMinute ?? 300;
   const nowFn = options.now ?? (() => Date.now());
+  const sleep = options.sleep ?? sleepMs;
 
   return async function handleGetYourGuideRequest(request: Request): Promise<Response> {
     if (request.method === "OPTIONS") return buildPreflightResponse();
@@ -225,6 +230,13 @@ export function createGetYourGuideHandler(options: GetYourGuideAdapterOptions) {
     const url = new URL(request.url);
     const path = normalizeGygPath(url.pathname);
     const control = parseMockControlHeaders(request.headers);
+
+    if (control.invalidScenario) {
+      return invalidScenarioResponse(control.invalidScenario, {
+        provider: "getyourguide",
+        providerVersion: "v1",
+      });
+    }
 
     const auth = verifyGygAuth(request.headers, control.authMode);
     if (!auth.ok) {
@@ -259,7 +271,11 @@ export function createGetYourGuideHandler(options: GetYourGuideAdapterOptions) {
       });
     }
 
-    if (control.latencyMs > 0) await sleepMs(control.latencyMs);
+    let appliedLatencyMs = 0;
+    if (control.latencyMs > 0) {
+      await sleep(control.latencyMs);
+      appliedLatencyMs = control.latencyMs;
+    }
 
     if (control.scenario === "rate-limit") {
       return gygError(ctx, 429, "RATE_LIMIT_EXCEEDED", "Rate limit exceeded.", {
@@ -273,13 +289,27 @@ export function createGetYourGuideHandler(options: GetYourGuideAdapterOptions) {
       });
     }
     if (control.scenario === "timeout") {
+      const extraDelay = computeTimeoutExtraDelayMs(control, appliedLatencyMs);
+      if (extraDelay > 0) {
+        await sleep(extraDelay);
+      }
       return gygError(ctx, 504, "GATEWAY_TIMEOUT", "Simulated upstream timeout.", {
         scenarioApplied: "timeout",
       });
     }
 
+    const methodNotAllowed = (allow: string) =>
+      gygError(
+        ctx,
+        405,
+        "METHOD_NOT_ALLOWED",
+        `HTTP method ${request.method} is not allowed for ${path}. Allowed: ${allow}.`,
+        { headers: { Allow: allow } },
+      );
+
     // 1. GET /1/tours
-    if (request.method === "GET" && path === "/1/tours") {
+    if (path === "/1/tours") {
+      if (request.method !== "GET") return methodNotAllowed("GET, OPTIONS");
       if (control.scenario === "empty-result") {
         return jsonResponse({ _metadata: { totalCount: 0 }, data: { tours: [] } }, gygMeta(ctx, "empty-result"));
       }
@@ -306,9 +336,9 @@ export function createGetYourGuideHandler(options: GetYourGuideAdapterOptions) {
     }
 
     // 2. GET /1/tours/{tour_id}/availability (canonical; alias /availabilities)
-    const availMatch =
-      request.method === "GET" ? /^\/1\/tours\/(\d+)\/(?:availability|availabilities)$/.exec(path) : null;
+    const availMatch = /^\/1\/tours\/(\d+)\/(?:availability|availabilities)$/.exec(path);
     if (availMatch) {
+      if (request.method !== "GET") return methodNotAllowed("GET, OPTIONS");
       const tourId = Number(availMatch[1]);
       const tour = TOUR_MAP.get(tourId);
       if (!tour) return gygError(ctx, 404, "TOUR_NOT_FOUND", `Tour '${tourId}' not found.`);
@@ -342,7 +372,8 @@ export function createGetYourGuideHandler(options: GetYourGuideAdapterOptions) {
     }
 
     // 3. POST /1/carts (Hold availability slot)
-    if (request.method === "POST" && path === "/1/carts") {
+    if (path === "/1/carts") {
+      if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS");
       const parsed = await readLimitedJsonBody<{
         tour_id?: number;
         start_time?: string;
@@ -415,7 +446,8 @@ export function createGetYourGuideHandler(options: GetYourGuideAdapterOptions) {
     }
 
     // 4. POST /1/bookings
-    if (request.method === "POST" && path === "/1/bookings") {
+    if (path === "/1/bookings") {
+      if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS");
       const parsed = await readLimitedJsonBody<{
         cart_id?: string;
         traveler?: { first_name?: string; last_name?: string; email?: string };
@@ -481,6 +513,9 @@ export function createGetYourGuideHandler(options: GetYourGuideAdapterOptions) {
     // 5. GET / DELETE /1/bookings/{booking_id}
     const bookMatch = /^\/1\/bookings\/([^/]+)$/.exec(path);
     if (bookMatch) {
+      if (request.method !== "GET" && request.method !== "DELETE") {
+        return methodNotAllowed("GET, DELETE, OPTIONS");
+      }
       const bookingId = safeDecodePathSegment(bookMatch[1]!);
       if (bookingId === null) {
         return gygError(ctx, 400, "INVALID_INPUT", "Malformed URL-encoded booking_id.");

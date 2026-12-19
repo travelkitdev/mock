@@ -1,13 +1,17 @@
 import {
   AIRPORT_MAP,
-  MAX_LATENCY_MS,
   MAX_REQUEST_BODY_BYTES,
   applyPercentMinor,
   buildPreflightResponse,
   computePercentMinor,
+  computeTimeoutExtraDelayMs,
   createPrng,
+  formatIsoDurationMinutes,
   formatMinorUnits,
+  formatWallClockInZone,
+  getTimeZoneOffsetMinutes,
   hashStringToSeed,
+  invalidScenarioResponse,
   isSupportedCurrency,
   jsonResponse,
   parseIsoDate,
@@ -21,6 +25,8 @@ import {
   usdToMinorUnits,
   validateOptionalStorageKeyPart,
   validateStorageKeyPart,
+  zonedWallClockToUtcMs,
+  type AirportRef,
   type MockControlHeaders,
   type RateLimitState,
   type SessionStore,
@@ -31,11 +37,184 @@ const OFFER_TTL_SECONDS = 15 * 60;
 const ORDER_TTL_SECONDS = 30 * 60;
 const ALLOWED_CABINS = new Set(["economy", "premium_economy", "business", "first"]);
 const ALLOWED_PAX_TYPES = new Set(["adult", "child", "infant_without_seat"]);
+const DUFFEL_MAGIC_DESTINATIONS = new Set(["RL1", "TO1", "EM1", "PC1", "SO1"]);
+
+/**
+ * Additional real IATA airports beyond `@travelkit/mock-core`'s 80-airport dataset,
+ * covering popular Turkish, European Mediterranean holiday, and major international gateways.
+ */
+const EXTRA_DUFFEL_AIRPORTS: ReadonlyMap<string, AirportRef> = new Map(
+  (
+    [
+      // Turkish domestic & holiday gateways
+      { iata: "BJV", icao: "LTFE", name: "Milas-Bodrum Airport", city: "Bodrum", country: "TR", timezone: "Europe/Istanbul" },
+      { iata: "DLM", icao: "LTBS", name: "Dalaman Airport", city: "Dalaman", country: "TR", timezone: "Europe/Istanbul" },
+      { iata: "TZX", icao: "LTCG", name: "Trabzon Airport", city: "Trabzon", country: "TR", timezone: "Europe/Istanbul" },
+      { iata: "ASR", icao: "LTAU", name: "Kayseri Erkilet Airport", city: "Kayseri", country: "TR", timezone: "Europe/Istanbul" },
+      { iata: "NAV", icao: "LTAZ", name: "Nevsehir Kapadokya Airport", city: "Nevsehir", country: "TR", timezone: "Europe/Istanbul" },
+      { iata: "GZT", icao: "LTAJ", name: "Gaziantep Oguzeli Airport", city: "Gaziantep", country: "TR", timezone: "Europe/Istanbul" },
+      { iata: "ADA", icao: "LTAF", name: "Adana Airport", city: "Adana", country: "TR", timezone: "Europe/Istanbul" },
+      { iata: "GZP", icao: "LTFG", name: "Gazipasa-Alanya Airport", city: "Alanya", country: "TR", timezone: "Europe/Istanbul" },
+      // UK & European major + holiday gateways
+      { iata: "LTN", icao: "EGGW", name: "London Luton Airport", city: "London", country: "GB", timezone: "Europe/London" },
+      { iata: "LCY", icao: "EGLC", name: "London City Airport", city: "London", country: "GB", timezone: "Europe/London" },
+      { iata: "MAN", icao: "EGCC", name: "Manchester Airport", city: "Manchester", country: "GB", timezone: "Europe/London" },
+      { iata: "EDI", icao: "EGPH", name: "Edinburgh Airport", city: "Edinburgh", country: "GB", timezone: "Europe/London" },
+      { iata: "BHX", icao: "EGBB", name: "Birmingham Airport", city: "Birmingham", country: "GB", timezone: "Europe/London" },
+      { iata: "BRS", icao: "EGGD", name: "Bristol Airport", city: "Bristol", country: "GB", timezone: "Europe/London" },
+      { iata: "GLA", icao: "EGPF", name: "Glasgow Airport", city: "Glasgow", country: "GB", timezone: "Europe/London" },
+      { iata: "NCE", icao: "LFMN", name: "Nice Cote d'Azur Airport", city: "Nice", country: "FR", timezone: "Europe/Paris" },
+      { iata: "LYS", icao: "LFLL", name: "Lyon-Saint Exupery Airport", city: "Lyon", country: "FR", timezone: "Europe/Paris" },
+      { iata: "MRS", icao: "LFML", name: "Marseille Provence Airport", city: "Marseille", country: "FR", timezone: "Europe/Paris" },
+      { iata: "TLS", icao: "LFBO", name: "Toulouse-Blagnac Airport", city: "Toulouse", country: "FR", timezone: "Europe/Paris" },
+      { iata: "AGP", icao: "LEMG", name: "Malaga-Costa del Sol Airport", city: "Malaga", country: "ES", timezone: "Europe/Madrid" },
+      { iata: "ALC", icao: "LEAL", name: "Alicante-Elche Airport", city: "Alicante", country: "ES", timezone: "Europe/Madrid" },
+      { iata: "IBZ", icao: "LEIB", name: "Ibiza Airport", city: "Ibiza", country: "ES", timezone: "Europe/Madrid" },
+      { iata: "TFS", icao: "GCTS", name: "Tenerife South Airport", city: "Tenerife", country: "ES", timezone: "Atlantic/Canary" },
+      { iata: "LPA", icao: "GCLP", name: "Gran Canaria Airport", city: "Las Palmas", country: "ES", timezone: "Atlantic/Canary" },
+      { iata: "VLC", icao: "LEVC", name: "Valencia Airport", city: "Valencia", country: "ES", timezone: "Europe/Madrid" },
+      { iata: "SVQ", icao: "LEZL", name: "Seville Airport", city: "Seville", country: "ES", timezone: "Europe/Madrid" },
+      { iata: "FAO", icao: "LPFR", name: "Faro Airport", city: "Faro", country: "PT", timezone: "Europe/Lisbon" },
+      { iata: "OPO", icao: "LPPR", name: "Francisco Sa Carneiro Airport", city: "Porto", country: "PT", timezone: "Europe/Lisbon" },
+      { iata: "FNC", icao: "LPMA", name: "Cristiano Ronaldo Madeira Airport", city: "Funchal", country: "PT", timezone: "Atlantic/Madeira" },
+      { iata: "NAP", icao: "LIRN", name: "Naples International Airport", city: "Naples", country: "IT", timezone: "Europe/Rome" },
+      { iata: "BLQ", icao: "LIPE", name: "Bologna Guglielmo Marconi Airport", city: "Bologna", country: "IT", timezone: "Europe/Rome" },
+      { iata: "FLR", icao: "LIRQ", name: "Florence Airport", city: "Florence", country: "IT", timezone: "Europe/Rome" },
+      { iata: "CTA", icao: "LICC", name: "Catania-Fontanarossa Airport", city: "Catania", country: "IT", timezone: "Europe/Rome" },
+      { iata: "PMO", icao: "LICJ", name: "Falcone Borsellino Airport", city: "Palermo", country: "IT", timezone: "Europe/Rome" },
+      { iata: "LIN", icao: "LIML", name: "Milan Linate Airport", city: "Milan", country: "IT", timezone: "Europe/Rome" },
+      { iata: "BGY", icao: "LIME", name: "Milan Bergamo Airport", city: "Bergamo", country: "IT", timezone: "Europe/Rome" },
+      { iata: "HER", icao: "LGIR", name: "Heraklion International Airport", city: "Heraklion", country: "GR", timezone: "Europe/Athens" },
+      { iata: "RHO", icao: "LGRP", name: "Rhodes International Airport", city: "Rhodes", country: "GR", timezone: "Europe/Athens" },
+      { iata: "SKG", icao: "LGTS", name: "Thessaloniki Airport", city: "Thessaloniki", country: "GR", timezone: "Europe/Athens" },
+      { iata: "JTR", icao: "LGSR", name: "Santorini International Airport", city: "Santorini", country: "GR", timezone: "Europe/Athens" },
+      { iata: "JMK", icao: "LGMK", name: "Mykonos Airport", city: "Mykonos", country: "GR", timezone: "Europe/Athens" },
+      { iata: "CFU", icao: "LGKR", name: "Corfu International Airport", city: "Corfu", country: "GR", timezone: "Europe/Athens" },
+      { iata: "LCA", icao: "LCLK", name: "Larnaca International Airport", city: "Larnaca", country: "CY", timezone: "Asia/Nicosia" },
+      { iata: "PFO", icao: "LCPH", name: "Paphos International Airport", city: "Paphos", country: "CY", timezone: "Asia/Nicosia" },
+      { iata: "MLA", icao: "LMML", name: "Malta International Airport", city: "Luqa", country: "MT", timezone: "Europe/Malta" },
+      { iata: "DBV", icao: "LDDU", name: "Dubrovnik Airport", city: "Dubrovnik", country: "HR", timezone: "Europe/Zagreb" },
+      { iata: "SPU", icao: "LDSP", name: "Split Airport", city: "Split", country: "HR", timezone: "Europe/Zagreb" },
+      { iata: "ZAG", icao: "LDZA", name: "Zagreb Airport", city: "Zagreb", country: "HR", timezone: "Europe/Zagreb" },
+      { iata: "BRU", icao: "EBBR", name: "Brussels Airport", city: "Brussels", country: "BE", timezone: "Europe/Brussels" },
+      { iata: "DUS", icao: "EDDL", name: "Dusseldorf Airport", city: "Dusseldorf", country: "DE", timezone: "Europe/Berlin" },
+      { iata: "HAM", icao: "EDDH", name: "Hamburg Airport", city: "Hamburg", country: "DE", timezone: "Europe/Berlin" },
+      { iata: "STR", icao: "EDDS", name: "Stuttgart Airport", city: "Stuttgart", country: "DE", timezone: "Europe/Berlin" },
+      { iata: "CGN", icao: "EDDK", name: "Cologne Bonn Airport", city: "Cologne", country: "DE", timezone: "Europe/Berlin" },
+      { iata: "BSL", icao: "LFSB", name: "EuroAirport Basel Mulhouse Freiburg", city: "Basel", country: "CH", timezone: "Europe/Zurich" },
+      { iata: "KEF", icao: "BIKF", name: "Keflavik International Airport", city: "Reykjavik", country: "IS", timezone: "Atlantic/Reykjavik" },
+      { iata: "OTP", icao: "LROP", name: "Henri Coanda International Airport", city: "Bucharest", country: "RO", timezone: "Europe/Bucharest" },
+      { iata: "SOF", icao: "LBSF", name: "Sofia Airport", city: "Sofia", country: "BG", timezone: "Europe/Sofia" },
+      { iata: "BEG", icao: "LYBE", name: "Belgrade Nikola Tesla Airport", city: "Belgrade", country: "RS", timezone: "Europe/Belgrade" },
+      { iata: "KRK", icao: "EPKK", name: "Krakow John Paul II International Airport", city: "Krakow", country: "PL", timezone: "Europe/Warsaw" },
+      // Americas, Middle East, Africa & Asia-Pacific major gateways
+      { iata: "IAD", icao: "KIAD", name: "Washington Dulles International Airport", city: "Washington", country: "US", timezone: "America/New_York" },
+      { iata: "DCA", icao: "KDCA", name: "Ronald Reagan Washington National Airport", city: "Washington", country: "US", timezone: "America/New_York" },
+      { iata: "DEN", icao: "KDEN", name: "Denver International Airport", city: "Denver", country: "US", timezone: "America/Denver" },
+      { iata: "PHX", icao: "KPHX", name: "Phoenix Sky Harbor International Airport", city: "Phoenix", country: "US", timezone: "America/Phoenix" },
+      { iata: "MCO", icao: "KMCO", name: "Orlando International Airport", city: "Orlando", country: "US", timezone: "America/New_York" },
+      { iata: "IAH", icao: "KIAH", name: "George Bush Intercontinental Airport", city: "Houston", country: "US", timezone: "America/Chicago" },
+      { iata: "MSP", icao: "KMSP", name: "Minneapolis-Saint Paul International Airport", city: "Minneapolis", country: "US", timezone: "America/Chicago" },
+      { iata: "DTW", icao: "KDTW", name: "Detroit Metropolitan Airport", city: "Detroit", country: "US", timezone: "America/Detroit" },
+      { iata: "PHL", icao: "KPHL", name: "Philadelphia International Airport", city: "Philadelphia", country: "US", timezone: "America/New_York" },
+      { iata: "CLT", icao: "KCLT", name: "Charlotte Douglas International Airport", city: "Charlotte", country: "US", timezone: "America/New_York" },
+      { iata: "SAN", icao: "KSAN", name: "San Diego International Airport", city: "San Diego", country: "US", timezone: "America/Los_Angeles" },
+      { iata: "HNL", icao: "PHNL", name: "Daniel K. Inouye International Airport", city: "Honolulu", country: "US", timezone: "Pacific/Honolulu" },
+      { iata: "YUL", icao: "CYUL", name: "Montreal-Trudeau International Airport", city: "Montreal", country: "CA", timezone: "America/Toronto" },
+      { iata: "YYC", icao: "CYYC", name: "Calgary International Airport", city: "Calgary", country: "CA", timezone: "America/Edmonton" },
+      { iata: "TLV", icao: "LLBG", name: "Ben Gurion Airport", city: "Tel Aviv", country: "IL", timezone: "Asia/Jerusalem" },
+      { iata: "AMM", icao: "OJAI", name: "Queen Alia International Airport", city: "Amman", country: "JO", timezone: "Asia/Amman" },
+      { iata: "MCT", icao: "OOMS", name: "Muscat International Airport", city: "Muscat", country: "OM", timezone: "Asia/Muscat" },
+      { iata: "KWI", icao: "OKBK", name: "Kuwait International Airport", city: "Kuwait City", country: "KW", timezone: "Asia/Kuwait" },
+      { iata: "BAH", icao: "OBBI", name: "Bahrain International Airport", city: "Manama", country: "BH", timezone: "Asia/Bahrain" },
+      { iata: "RAK", icao: "GMMX", name: "Marrakesh Menara Airport", city: "Marrakesh", country: "MA", timezone: "Africa/Casablanca" },
+      { iata: "HRG", icao: "HEGN", name: "Hurghada International Airport", city: "Hurghada", country: "EG", timezone: "Africa/Cairo" },
+      { iata: "SSH", icao: "HESH", name: "Sharm El Sheikh International Airport", city: "Sharm El Sheikh", country: "EG", timezone: "Africa/Cairo" },
+      { iata: "BNE", icao: "YBBN", name: "Brisbane Airport", city: "Brisbane", country: "AU", timezone: "Australia/Brisbane" },
+      { iata: "PER", icao: "YPPH", name: "Perth Airport", city: "Perth", country: "AU", timezone: "Australia/Perth" },
+      { iata: "MNL", icao: "RPLL", name: "Ninoy Aquino International Airport", city: "Manila", country: "PH", timezone: "Asia/Manila" },
+      { iata: "CGK", icao: "WIII", name: "Soekarno-Hatta International Airport", city: "Jakarta", country: "ID", timezone: "Asia/Jakarta" },
+      { iata: "HAN", icao: "VVNB", name: "Noi Bai International Airport", city: "Hanoi", country: "VN", timezone: "Asia/Bangkok" },
+      { iata: "BLR", icao: "VOBL", name: "Kempegowda International Airport", city: "Bengaluru", country: "IN", timezone: "Asia/Kolkata" },
+      { iata: "CAN", icao: "ZGGG", name: "Guangzhou Baiyun International Airport", city: "Guangzhou", country: "CN", timezone: "Asia/Shanghai" },
+      { iata: "LIM", icao: "SPJC", name: "Jorge Chavez International Airport", city: "Lima", country: "PE", timezone: "America/Lima" },
+      { iata: "SCL", icao: "SCEL", name: "Arturo Merino Benitez International Airport", city: "Santiago", country: "CL", timezone: "America/Santiago" },
+      { iata: "PTY", icao: "MPTO", name: "Tocumen International Airport", city: "Panama City", country: "PA", timezone: "America/Panama" },
+      { iata: "GIG", icao: "SBGL", name: "Rio de Janeiro/Galeao International Airport", city: "Rio de Janeiro", country: "BR", timezone: "America/Sao_Paulo" },
+    ] satisfies readonly AirportRef[]
+  ).map((a) => [a.iata, a]),
+);
+
+const CURATED_ROUTE_DURATIONS_MIN: Readonly<Record<string, number>> = {
+  "IST-LHR": 245,
+  "LHR-IST": 235,
+  "IST-LGW": 245,
+  "LGW-IST": 235,
+  "IST-CDG": 225,
+  "CDG-IST": 210,
+  "IST-AMS": 225,
+  "AMS-IST": 210,
+  "IST-FRA": 200,
+  "FRA-IST": 185,
+  "IST-BER": 185,
+  "BER-IST": 175,
+  "IST-DXB": 265,
+  "DXB-IST": 285,
+  "IST-JFK": 645,
+  "JFK-IST": 600,
+  "IST-AYT": 75,
+  "AYT-IST": 75,
+  "IST-ADB": 65,
+  "ADB-IST": 65,
+  "IST-ESB": 65,
+  "ESB-IST": 65,
+  "IST-BJV": 75,
+  "BJV-IST": 75,
+  "IST-DLM": 75,
+  "DLM-IST": 75,
+  "JFK-LHR": 430,
+  "LHR-JFK": 475,
+  "JFK-CDG": 450,
+  "CDG-JFK": 495,
+  "JFK-FRA": 475,
+  "FRA-JFK": 525,
+  "JFK-LAX": 365,
+  "LAX-JFK": 320,
+  "LHR-CDG": 80,
+  "CDG-LHR": 80,
+  "LHR-AMS": 80,
+  "AMS-LHR": 80,
+  "LHR-FRA": 95,
+  "FRA-LHR": 95,
+  "LHR-MAD": 145,
+  "MAD-LHR": 145,
+  "LHR-BCN": 130,
+  "BCN-LHR": 130,
+  "LHR-DXB": 420,
+  "DXB-LHR": 455,
+  "LHR-SIN": 780,
+  "SIN-LHR": 820,
+  "LHR-HND": 820,
+  "HND-LHR": 860,
+  "LHR-AYT": 250,
+  "AYT-LHR": 265,
+  "LHR-DLM": 245,
+  "DLM-LHR": 260,
+  "LHR-BJV": 240,
+  "BJV-LHR": 255,
+  "SFO-HND": 670,
+  "HND-SFO": 575,
+  "SIN-SYD": 470,
+  "SYD-SIN": 495,
+  "DXB-SIN": 445,
+  "SIN-DXB": 465,
+};
 
 export interface DuffelAdapterOptions {
   sessionStore: SessionStore;
   rateLimitPerMinute?: number;
   now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
 }
 
 interface DuffelCtx {
@@ -44,6 +223,7 @@ interface DuffelCtx {
   path: string;
   control: MockControlHeaders;
   appliedLatencyMs: number;
+  sleep: (ms: number) => Promise<void>;
   sessionId: string;
   rateLimit: RateLimitState;
   nowMs: number;
@@ -189,9 +369,25 @@ function normalizeDuffelPath(pathname: string): string {
   return stripped.replace(/\/+$/, "") || "/";
 }
 
-function resolveAirport(iata: string) {
+interface ResolvedDuffelAirport {
+  id: string;
+  iata_code: string;
+  icao_code: string;
+  name: string;
+  city_name: string;
+  iata_country_code: string;
+  time_zone: string;
+  type: "airport";
+}
+
+function lookupKnownAirport(iata: string): AirportRef | undefined {
   const code = iata.toUpperCase();
-  const known = AIRPORT_MAP.get(code);
+  return AIRPORT_MAP.get(code) ?? EXTRA_DUFFEL_AIRPORTS.get(code);
+}
+
+function resolveAirport(iata: string, allowMagicDestination = false): ResolvedDuffelAirport | null {
+  const code = iata.toUpperCase();
+  const known = lookupKnownAirport(code);
   if (known) {
     return {
       id: `arp_${code.toLowerCase()}`,
@@ -201,19 +397,50 @@ function resolveAirport(iata: string) {
       city_name: known.city,
       iata_country_code: known.country,
       time_zone: known.timezone,
-      type: "airport" as const,
+      type: "airport",
     };
   }
-  return {
-    id: `arp_${code.toLowerCase()}`,
-    iata_code: code,
-    icao_code: `Z${code}`,
-    name: `TK Demo Airport (${code})`,
-    city_name: `Demo City ${code}`,
-    iata_country_code: "GB",
-    time_zone: "UTC",
-    type: "airport" as const,
-  };
+  if (allowMagicDestination && DUFFEL_MAGIC_DESTINATIONS.has(code)) {
+    return {
+      id: `arp_${code.toLowerCase()}`,
+      iata_code: code,
+      icao_code: `Z${code}`,
+      name: `TK Magic Fixture Airport (${code})`,
+      city_name: `Magic Fixture ${code}`,
+      iata_country_code: "GB",
+      time_zone: "UTC",
+      type: "airport",
+    };
+  }
+  return null;
+}
+
+function computeSegmentDurationMinutes(
+  origin: ResolvedDuffelAirport,
+  destination: ResolvedDuffelAirport,
+  depUtcMs: number,
+): number {
+  const routeKey = `${origin.iata_code}-${destination.iata_code}`;
+  const curated = CURATED_ROUTE_DURATIONS_MIN[routeKey];
+  if (curated !== undefined) {
+    return curated;
+  }
+  if (origin.iata_code === destination.iata_code) {
+    return 60;
+  }
+  if (DUFFEL_MAGIC_DESTINATIONS.has(destination.iata_code)) {
+    return 195;
+  }
+  const originOffsetMin = getTimeZoneOffsetMinutes(depUtcMs, origin.time_zone);
+  const destOffsetMin = getTimeZoneOffsetMinutes(depUtcMs, destination.time_zone);
+  const offsetDiffHours = Math.abs(destOffsetMin - originOffsetMin) / 60;
+  const routeHash = hashStringToSeed(`${origin.iata_code}:${destination.iata_code}`);
+  if (origin.iata_country_code === destination.iata_country_code && offsetDiffHours <= 1) {
+    return 65 + (routeHash % 11) * 5;
+  }
+  const baseMin = Math.round((95 + Math.min(offsetDiffHours, 12) * 55) / 5) * 5;
+  const jitterMin = (routeHash % 9) * 5;
+  return Math.max(75, Math.min(900, baseMin + jitterMin));
 }
 
 function randomPnr(rng: () => number): string {
@@ -267,18 +494,36 @@ async function handleCreateOfferRequest(ctx: DuffelCtx): Promise<Response> {
   }
 
   const todayIso = todayIsoUtc(new Date(ctx.nowMs));
+  const resolvedSlicePairs: Array<{
+    origin: ResolvedDuffelAirport;
+    destination: ResolvedDuffelAirport;
+    departureDate: string;
+  }> = [];
   for (let i = 0; i < slices.length; i++) {
     const s = slices[i]!;
-    if (!s.origin || !/^[A-Za-z0-9]{3}$/.test(s.origin.trim())) {
+    const rawOrigin = s.origin?.trim().toUpperCase() ?? "";
+    if (!rawOrigin || !/^[A-Z]{3}$/.test(rawOrigin)) {
       return duffelError(ctx, 422, {
         type: "validation_error",
         code: "invalid_iata_code",
         title: "Invalid origin IATA code",
-        message: `Slice ${i} origin must be a 3-character IATA airport code.`,
+        message: `Slice ${i} origin must be a 3-letter IATA airport code.`,
         field: `data.slices[${i}].origin`,
       });
     }
-    if (!s.destination || !/^[A-Za-z0-9]{3}$/.test(s.destination.trim())) {
+    const originAirport = resolveAirport(rawOrigin, false);
+    if (!originAirport) {
+      return duffelError(ctx, 422, {
+        type: "validation_error",
+        code: "invalid_iata_code",
+        title: "Unknown origin IATA airport code",
+        message: `Slice ${i} origin '${rawOrigin}' is not a recognized IATA airport code in this sandbox.`,
+        field: `data.slices[${i}].origin`,
+      });
+    }
+
+    const rawDest = s.destination?.trim().toUpperCase() ?? "";
+    if (!rawDest || !/^[A-Z0-9]{3}$/.test(rawDest)) {
       return duffelError(ctx, 422, {
         type: "validation_error",
         code: "invalid_iata_code",
@@ -287,6 +532,17 @@ async function handleCreateOfferRequest(ctx: DuffelCtx): Promise<Response> {
         field: `data.slices[${i}].destination`,
       });
     }
+    const destAirport = resolveAirport(rawDest, true);
+    if (!destAirport) {
+      return duffelError(ctx, 422, {
+        type: "validation_error",
+        code: "invalid_iata_code",
+        title: "Unknown destination IATA airport code",
+        message: `Slice ${i} destination '${rawDest}' is not a recognized IATA airport code in this sandbox.`,
+        field: `data.slices[${i}].destination`,
+      });
+    }
+
     if (!s.departure_date || !parseIsoDate(s.departure_date) || s.departure_date < todayIso) {
       return duffelError(ctx, 422, {
         type: "validation_error",
@@ -296,6 +552,11 @@ async function handleCreateOfferRequest(ctx: DuffelCtx): Promise<Response> {
         field: `data.slices[${i}].departure_date`,
       });
     }
+    resolvedSlicePairs.push({
+      origin: originAirport,
+      destination: destAirport,
+      departureDate: s.departure_date,
+    });
   }
 
   const passengers = payload.passengers;
@@ -365,10 +626,9 @@ async function handleCreateOfferRequest(ctx: DuffelCtx): Promise<Response> {
     });
   }
   if (destCodes.includes("TO1")) {
-    const targetDelay = Math.min(ctx.control.latencyMs || 3500, MAX_LATENCY_MS);
-    const extraDelay = Math.max(0, targetDelay - ctx.appliedLatencyMs);
+    const extraDelay = computeTimeoutExtraDelayMs(ctx.control, ctx.appliedLatencyMs);
     if (extraDelay > 0) {
-      await sleepMs(extraDelay);
+      await ctx.sleep(extraDelay);
     }
     return duffelError(ctx, 504, {
       type: "airline_error",
@@ -391,10 +651,10 @@ async function handleCreateOfferRequest(ctx: DuffelCtx): Promise<Response> {
           live_mode: false,
           created_at: createdAt,
           cabin_class: cabinClass,
-          slices: slices.map((s) => ({
-            origin: resolveAirport(s.origin!),
-            destination: resolveAirport(s.destination!),
-            departure_date: s.departure_date,
+          slices: resolvedSlicePairs.map((s) => ({
+            origin: s.origin,
+            destination: s.destination,
+            departure_date: s.departureDate,
           })),
           passengers: normalizedPax,
           offers: [],
@@ -444,27 +704,31 @@ async function handleCreateOfferRequest(ctx: DuffelCtx): Promise<Response> {
     const totalMinor = baseMinor + taxMinor;
     const changeFeeMinor = tier.refundable ? 0 : computePercentMinor(baseMinor, 25);
 
-    const builtSlices = slices.map((s, sIdx) => {
-      const origin = resolveAirport(s.origin!);
-      const destination = resolveAirport(s.destination!);
-      const depHour = String(tier.depHour + (sIdx % 3)).padStart(2, "0");
-      const arrHour = String((tier.depHour + 3 + (sIdx % 3)) % 24).padStart(2, "0");
+    const builtSlices = resolvedSlicePairs.map((s, sIdx) => {
+      const { origin, destination, departureDate } = s;
+      const depHourNum = tier.depHour + (sIdx % 3);
+      const depUtcMs = zonedWallClockToUtcMs(departureDate, depHourNum, 15, 0, origin.time_zone);
+      const durationMin = computeSegmentDurationMinutes(origin, destination, depUtcMs);
+      const arrUtcMs = depUtcMs + durationMin * 60_000;
+      const durationIso = formatIsoDurationMinutes(durationMin);
+      const departingAt = formatWallClockInZone(depUtcMs, origin.time_zone);
+      const arrivingAt = formatWallClockInZone(arrUtcMs, destination.time_zone);
       const flightNum = randomDigits(rng, 3);
 
       return {
         id: `sli_tk_${t}_${sIdx}`,
         origin,
         destination,
-        duration: "PT3H15M",
+        duration: durationIso,
         fare_brand_name: tier.name,
         segments: [
           {
             id: `seg_tk_${t}_${sIdx}`,
             origin,
             destination,
-            departing_at: `${s.departure_date}T${depHour}:15:00`,
-            arriving_at: `${s.departure_date}T${arrHour}:30:00`,
-            duration: "PT3H15M",
+            departing_at: departingAt,
+            arriving_at: arrivingAt,
+            duration: durationIso,
             operating_carrier: owner,
             marketing_carrier: owner,
             marketing_carrier_flight_number: flightNum,
@@ -534,10 +798,10 @@ async function handleCreateOfferRequest(ctx: DuffelCtx): Promise<Response> {
         live_mode: false,
         created_at: createdAt,
         cabin_class: cabinClass,
-        slices: slices.map((s) => ({
-          origin: resolveAirport(s.origin!),
-          destination: resolveAirport(s.destination!),
-          departure_date: s.departure_date,
+        slices: resolvedSlicePairs.map((s) => ({
+          origin: s.origin,
+          destination: s.destination,
+          departure_date: s.departureDate,
         })),
         passengers: normalizedPax,
         offers: offersOut.map(stripInternalOfferFields),
@@ -1036,6 +1300,7 @@ async function handleConfirmCancellation(ctx: DuffelCtx, cancelId: string): Prom
 export function createDuffelHandler(options: DuffelAdapterOptions) {
   const rateLimitPerMinute = options.rateLimitPerMinute ?? 300;
   const nowFn = options.now ?? (() => Date.now());
+  const sleep = options.sleep ?? sleepMs;
 
   return async function handleDuffelRequest(request: Request): Promise<Response> {
     if (request.method === "OPTIONS") {
@@ -1047,6 +1312,13 @@ export function createDuffelHandler(options: DuffelAdapterOptions) {
     const path = normalizeDuffelPath(url.pathname);
     const control = parseMockControlHeaders(request.headers);
     const requestId = randomTokenId("tk_df_req", 8);
+
+    if (control.invalidScenario) {
+      return invalidScenarioResponse(control.invalidScenario, {
+        provider: "duffel",
+        providerVersion: "v2",
+      });
+    }
 
     const auth = verifyDuffelAuth(request.headers, { authMode: control.authMode });
     if (!auth.ok) {
@@ -1084,6 +1356,7 @@ export function createDuffelHandler(options: DuffelAdapterOptions) {
       path,
       control,
       appliedLatencyMs: 0,
+      sleep,
       sessionId,
       rateLimit,
       nowMs,
@@ -1103,7 +1376,7 @@ export function createDuffelHandler(options: DuffelAdapterOptions) {
     }
 
     if (control.latencyMs > 0) {
-      await sleepMs(control.latencyMs);
+      await sleep(control.latencyMs);
       ctx.appliedLatencyMs = control.latencyMs;
     }
 
@@ -1127,6 +1400,10 @@ export function createDuffelHandler(options: DuffelAdapterOptions) {
       });
     }
     if (control.scenario === "timeout") {
+      const extraDelay = computeTimeoutExtraDelayMs(control, ctx.appliedLatencyMs);
+      if (extraDelay > 0) {
+        await sleep(extraDelay);
+      }
       return duffelError(ctx, 504, {
         type: "airline_error",
         code: "airline_timeout",
@@ -1136,13 +1413,23 @@ export function createDuffelHandler(options: DuffelAdapterOptions) {
       });
     }
 
-    if (request.method === "POST" && path === "/air/offer_requests") {
+    const methodNotAllowed = (allow: string) =>
+      duffelError(ctx, 405, {
+        type: "invalid_request_error",
+        code: "method_not_allowed",
+        title: "Method not allowed",
+        message: `HTTP method ${request.method} is not allowed for ${path}. Allowed: ${allow}.`,
+        headers: { Allow: allow },
+      });
+
+    if (path === "/air/offer_requests") {
+      if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS");
       return handleCreateOfferRequest(ctx);
     }
 
-    const getOfferMatch =
-      request.method === "GET" ? /^\/air\/offers\/([^/]+)$/.exec(path) : null;
+    const getOfferMatch = /^\/air\/offers\/([^/]+)$/.exec(path);
     if (getOfferMatch) {
+      if (request.method !== "GET") return methodNotAllowed("GET, OPTIONS");
       const offerId = safeDecodePathSegment(getOfferMatch[1]!);
       if (offerId === null) {
         return duffelError(ctx, 400, {
@@ -1155,13 +1442,14 @@ export function createDuffelHandler(options: DuffelAdapterOptions) {
       return handleGetOffer(ctx, offerId);
     }
 
-    if (request.method === "POST" && path === "/air/orders") {
+    if (path === "/air/orders") {
+      if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS");
       return handleCreateOrder(ctx);
     }
 
-    const getOrderMatch =
-      request.method === "GET" ? /^\/air\/orders\/([^/]+)$/.exec(path) : null;
+    const getOrderMatch = /^\/air\/orders\/([^/]+)$/.exec(path);
     if (getOrderMatch) {
+      if (request.method !== "GET") return methodNotAllowed("GET, OPTIONS");
       const orderId = safeDecodePathSegment(getOrderMatch[1]!);
       if (orderId === null) {
         return duffelError(ctx, 400, {
@@ -1174,15 +1462,14 @@ export function createDuffelHandler(options: DuffelAdapterOptions) {
       return handleGetOrder(ctx, orderId);
     }
 
-    if (request.method === "POST" && path === "/air/order_cancellations") {
+    if (path === "/air/order_cancellations") {
+      if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS");
       return handleCreateCancellation(ctx);
     }
 
-    const confirmCancelMatch =
-      request.method === "POST"
-        ? /^\/air\/order_cancellations\/([^/]+)\/actions\/confirm$/.exec(path)
-        : null;
+    const confirmCancelMatch = /^\/air\/order_cancellations\/([^/]+)\/actions\/confirm$/.exec(path);
     if (confirmCancelMatch) {
+      if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS");
       const cancelId = safeDecodePathSegment(confirmCancelMatch[1]!);
       if (cancelId === null) {
         return duffelError(ctx, 400, {

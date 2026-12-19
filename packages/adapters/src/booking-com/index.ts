@@ -1,12 +1,15 @@
 import {
+  COUNTRY_MAP,
   MAX_REQUEST_BODY_BYTES,
   addDays,
   applyPercentMinor,
   buildPreflightResponse,
+  computeTimeoutExtraDelayMs,
   createPrng,
   diffNights,
   formatMinorUnits,
   hashStringToSeed,
+  invalidScenarioResponse,
   isSupportedCurrency,
   jsonResponse,
   parseIsoDate,
@@ -31,16 +34,19 @@ export const BOOKING_DEMO_AFFILIATE_ID = "123456";
 const QUOTE_TTL_SECONDS = 15 * 60;
 const ORDER_TTL_SECONDS = 30 * 60;
 const MAX_ACCOMMODATIONS_PER_REQUEST = 25;
+const ALLOWED_BOOKER_PLATFORMS = new Set(["desktop", "mobile", "tablet", "android", "ios"]);
 
 export interface BookingComAdapterOptions {
   sessionStore: SessionStore;
   rateLimitPerMinute?: number;
   now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
 }
 
 interface BookingCtx {
   request: Request;
   path: string;
+  apiVersion: "v3.1" | "v3.3";
   control: MockControlHeaders;
   sessionId: string;
   affiliateId: string;
@@ -144,6 +150,7 @@ interface StoredBlock {
   checkout: string;
   nights: number;
   adults: number;
+  rooms: number;
   currency: string;
   totalMinor: number;
   totalFormatted: string;
@@ -168,6 +175,7 @@ interface StoredOrder {
   accommodation_name: string;
   checkin: string;
   checkout: string;
+  number_of_rooms: number;
   booker: { first_name: string; last_name: string; email: string };
   price: { total: number; currency: string };
   created_at: string;
@@ -232,7 +240,7 @@ function verifyBookingAuth(
 function bkMeta(ctx: BookingCtx, scenarioApplied?: string | null) {
   return {
     provider: "booking-com",
-    providerVersion: "v3.1",
+    providerVersion: ctx.apiVersion,
     sessionId: ctx.sessionId,
     rateLimit: ctx.rateLimit,
     scenarioApplied: scenarioApplied ?? ctx.control.scenario,
@@ -294,7 +302,59 @@ async function handleSearchOrAvailability(ctx: BookingCtx, isAvailability: boole
     return bkError(ctx, 400, "invalid_currency", `Unsupported ISO 4217 currency '${currency}'.`);
   }
 
-  const adults = body.guests?.number_of_adults ?? 2;
+  // Validate optional Booking.com Demand `booker` context (`country`, `platform`) when provided
+  let normalizedBooker: { country?: string; platform?: string } | undefined;
+  if (body.booker !== undefined) {
+    if (!body.booker || typeof body.booker !== "object" || Array.isArray(body.booker)) {
+      return bkError(ctx, 400, "invalid_booker", "booker must be an object with optional country and platform.");
+    }
+    normalizedBooker = {};
+    if (body.booker.country !== undefined) {
+      if (typeof body.booker.country !== "string" || !COUNTRY_MAP.has(body.booker.country.trim().toUpperCase())) {
+        return bkError(
+          ctx,
+          400,
+          "invalid_booker",
+          "booker.country must be a valid ISO 3166-1 alpha-2 country code (e.g. 'nl', 'gb', 'tr').",
+        );
+      }
+      normalizedBooker.country = body.booker.country.trim().toLowerCase();
+    }
+    if (body.booker.platform !== undefined) {
+      const platform =
+        typeof body.booker.platform === "string" ? body.booker.platform.trim().toLowerCase() : "";
+      if (!ALLOWED_BOOKER_PLATFORMS.has(platform)) {
+        return bkError(
+          ctx,
+          400,
+          "invalid_booker",
+          "booker.platform must be one of desktop, mobile, tablet, android, or ios.",
+        );
+      }
+      normalizedBooker.platform = platform;
+    }
+  }
+
+  if (body.guests !== undefined && (!body.guests || typeof body.guests !== "object" || Array.isArray(body.guests))) {
+    return bkError(ctx, 400, "invalid_guests", "guests must be an object.");
+  }
+  const rawAdults = body.guests?.number_of_adults;
+  if (
+    rawAdults !== undefined &&
+    (typeof rawAdults !== "number" || !Number.isInteger(rawAdults) || rawAdults < 1 || rawAdults > 30)
+  ) {
+    return bkError(ctx, 400, "invalid_guests", "guests.number_of_adults must be an integer between 1 and 30.");
+  }
+  const rawRooms = body.guests?.number_of_rooms;
+  if (
+    rawRooms !== undefined &&
+    (typeof rawRooms !== "number" || !Number.isInteger(rawRooms) || rawRooms < 1 || rawRooms > 30)
+  ) {
+    return bkError(ctx, 400, "invalid_guests", "guests.number_of_rooms must be an integer between 1 and 30.");
+  }
+
+  const adults = rawAdults ?? 2;
+  const rooms = rawRooms ?? 1;
   if (ctx.control.scenario === "empty-result") {
     return jsonResponse({ request_id: ctx.requestId, data: [] }, bkMeta(ctx, "empty-result"));
   }
@@ -337,7 +397,7 @@ async function handleSearchOrAvailability(ctx: BookingCtx, isAvailability: boole
     if (acc.magic === "empty-result") continue;
     const baseNightMinor = usdToMinorUnits(acc.baseNightlyUsd + Math.max(0, adults - 2) * 35, currency);
     const variance = Math.round((rng() * 10 - 3) * 10) / 10;
-    const totalMinor = applyPercentMinor(baseNightMinor * nights, variance);
+    const totalMinor = applyPercentMinor(baseNightMinor * nights * rooms, variance);
     const totalFormatted = formatMinorUnits(totalMinor, currency);
     const blockId = `${acc.id}01_${randomTokenId("tk_bk_blk", 6)}`;
     const freeUntil = `${addDays(checkin, -2)}T23:59:00Z`;
@@ -350,6 +410,7 @@ async function handleSearchOrAvailability(ctx: BookingCtx, isAvailability: boole
       checkout,
       nights,
       adults,
+      rooms,
       currency,
       totalMinor,
       totalFormatted,
@@ -364,10 +425,16 @@ async function handleSearchOrAvailability(ctx: BookingCtx, isAvailability: boole
       name: acc.name,
       currency,
       review_score: acc.rating,
+      ...(normalizedBooker && Object.keys(normalizedBooker).length > 0 ? { booker: normalizedBooker } : {}),
       products: [
         {
           id: blockId,
           name: "Deluxe Double Room — Free Cancellation",
+          number_of_rooms: rooms,
+          allocation: {
+            number_of_rooms: rooms,
+            number_of_adults: adults,
+          },
           policies: {
             cancellation: {
               type: "free_cancellation",
@@ -452,6 +519,7 @@ async function handleOrderPreview(ctx: BookingCtx): Promise<Response> {
         accommodation: block.accommodationId,
         checkin: block.checkin,
         checkout: block.checkout,
+        number_of_rooms: block.rooms,
         price: {
           book: Number(finalFormatted),
           total: Number(finalFormatted),
@@ -564,6 +632,7 @@ async function handleOrderCreate(ctx: BookingCtx): Promise<Response> {
     accommodation_name: preview.block.accommodationName,
     checkin: preview.block.checkin,
     checkout: preview.block.checkout,
+    number_of_rooms: preview.block.rooms,
     booker: {
       first_name: firstName,
       last_name: lastName,
@@ -629,6 +698,7 @@ async function handleOrderDetailsOrCancel(ctx: BookingCtx, isCancel: boolean): P
 export function createBookingComHandler(options: BookingComAdapterOptions) {
   const rateLimitPerMinute = options.rateLimitPerMinute ?? 300;
   const nowFn = options.now ?? (() => Date.now());
+  const sleep = options.sleep ?? sleepMs;
 
   return async function handleBookingComRequest(request: Request): Promise<Response> {
     if (request.method === "OPTIONS") return buildPreflightResponse();
@@ -636,8 +706,16 @@ export function createBookingComHandler(options: BookingComAdapterOptions) {
     const nowMs = nowFn();
     const url = new URL(request.url);
     const path = normalizeBookingPath(url.pathname);
+    const apiVersion: "v3.1" | "v3.3" = /^\/(?:demand\/v)?3\.3(?=\/|$)/.test(path) ? "v3.3" : "v3.1";
     const control = parseMockControlHeaders(request.headers);
     const requestId = randomTokenId("tk_bk_req", 8);
+
+    if (control.invalidScenario) {
+      return invalidScenarioResponse(control.invalidScenario, {
+        provider: "booking-com",
+        providerVersion: apiVersion,
+      });
+    }
 
     const auth = verifyBookingAuth(request.headers, control.authMode);
     if (!auth.ok) {
@@ -646,7 +724,7 @@ export function createBookingComHandler(options: BookingComAdapterOptions) {
         {
           status: auth.status,
           provider: "booking-com",
-          providerVersion: "v3.1",
+          providerVersion: apiVersion,
           headers: { "X-TravelKit-Auth-Hint": auth.hint },
         },
       );
@@ -658,6 +736,7 @@ export function createBookingComHandler(options: BookingComAdapterOptions) {
     const ctx: BookingCtx = {
       request,
       path,
+      apiVersion,
       control,
       sessionId,
       affiliateId: auth.affiliateId,
@@ -673,7 +752,11 @@ export function createBookingComHandler(options: BookingComAdapterOptions) {
       });
     }
 
-    if (control.latencyMs > 0) await sleepMs(control.latencyMs);
+    let appliedLatencyMs = 0;
+    if (control.latencyMs > 0) {
+      await sleep(control.latencyMs);
+      appliedLatencyMs = control.latencyMs;
+    }
     if (control.scenario === "rate-limit") {
       return bkError(ctx, 429, "rate_limit_exceeded", "Simulated Booking.com 429.", {
         headers: { "Retry-After": "15" },
@@ -686,29 +769,50 @@ export function createBookingComHandler(options: BookingComAdapterOptions) {
       });
     }
     if (control.scenario === "timeout") {
+      const extraDelay = computeTimeoutExtraDelayMs(control, appliedLatencyMs);
+      if (extraDelay > 0) {
+        await sleep(extraDelay);
+      }
       return bkError(ctx, 504, "gateway_timeout", "Simulated Booking.com 504.", {
         scenarioApplied: "timeout",
       });
     }
 
-    const canonicalPath = path.replace(/^\/demand\/v3\.1(?=\/|$)/, "/3.1");
+    const canonicalPath = path
+      .replace(/^\/demand\/v3\.[13](?=\/|$)/, "/3.1")
+      .replace(/^\/3\.3(?=\/|$)/, "/3.1");
 
-    if (request.method === "POST" && canonicalPath === "/3.1/accommodations/search") {
+    const methodNotAllowed = (allow: string) =>
+      bkError(
+        ctx,
+        405,
+        "method_not_allowed",
+        `HTTP method ${request.method} is not allowed for ${path}. Allowed: ${allow}.`,
+        { headers: { Allow: allow } },
+      );
+
+    if (canonicalPath === "/3.1/accommodations/search") {
+      if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS");
       return handleSearchOrAvailability(ctx, false);
     }
-    if (request.method === "POST" && canonicalPath === "/3.1/accommodations/availability") {
+    if (canonicalPath === "/3.1/accommodations/availability") {
+      if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS");
       return handleSearchOrAvailability(ctx, true);
     }
-    if (request.method === "POST" && canonicalPath === "/3.1/orders/preview") {
+    if (canonicalPath === "/3.1/orders/preview") {
+      if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS");
       return handleOrderPreview(ctx);
     }
-    if (request.method === "POST" && canonicalPath === "/3.1/orders/create") {
+    if (canonicalPath === "/3.1/orders/create") {
+      if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS");
       return handleOrderCreate(ctx);
     }
-    if (request.method === "POST" && canonicalPath === "/3.1/orders/details") {
+    if (canonicalPath === "/3.1/orders/details") {
+      if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS");
       return handleOrderDetailsOrCancel(ctx, false);
     }
-    if (request.method === "POST" && canonicalPath === "/3.1/orders/cancel") {
+    if (canonicalPath === "/3.1/orders/cancel") {
+      if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS");
       return handleOrderDetailsOrCancel(ctx, true);
     }
 
@@ -716,7 +820,7 @@ export function createBookingComHandler(options: BookingComAdapterOptions) {
       ctx,
       404,
       "not_found",
-      `Unsupported Booking.com Demand v3.1 endpoint: ${request.method} ${path}.`,
+      `Unsupported Booking.com Demand ${apiVersion} endpoint: ${request.method} ${path}. Supported: POST /3.1/* and /3.3/* (or /demand/v3.1/*, /demand/v3.3/*) for accommodations/search, accommodations/availability, orders/preview, orders/create, orders/details, orders/cancel.`,
     );
   };
 }

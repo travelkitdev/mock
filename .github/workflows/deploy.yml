@@ -90,3 +90,64 @@ jobs:
           else
             echo "SESSION_HASH_SECRET already configured on Worker; skipping sync."
           fi
+
+      - name: Post-deploy HTTP smoke check
+        run: |
+          set -euo pipefail
+          node --input-type=module -e '
+            const ORIGIN = "https://mock.travelkit.dev";
+            const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+            async function fetchWithRetry(url, init = {}, attempts = 4) {
+              let lastErr;
+              for (let i = 0; i < attempts; i++) {
+                try {
+                  const res = await fetch(url, { ...init, signal: AbortSignal.timeout(10_000) });
+                  if (res.ok) return res;
+                  lastErr = new Error(`HTTP ${res.status} for ${url}`);
+                } catch (err) {
+                  lastErr = err;
+                }
+                if (i < attempts - 1) await sleep(2_000);
+              }
+              throw lastErr;
+            }
+
+            // 1. /health
+            const healthRes = await fetchWithRetry(`${ORIGIN}/health`);
+            const health = await healthRes.json();
+            if (health?.status !== "ok" || !Array.isArray(health?.providers) || health.providers.length !== 9) {
+              throw new Error(`Unexpected /health payload: ${JSON.stringify(health)}`);
+            }
+
+            // 2. /openapi.json
+            const openapiRes = await fetchWithRetry(`${ORIGIN}/openapi.json`);
+            const openapi = await openapiRes.json();
+            if (openapi?.openapi !== "3.1.0" || !openapi?.paths?.["/duffel/air/offer_requests"]) {
+              throw new Error(`Unexpected /openapi.json payload: openapi=${openapi?.openapi}`);
+            }
+
+            // 3. /duffel/_endpoints
+            const duffelEpRes = await fetchWithRetry(`${ORIGIN}/duffel/_endpoints`);
+            const duffelEp = await duffelEpRes.json();
+            if (duffelEp?.provider !== "duffel" || !Array.isArray(duffelEp?.endpoints) || duffelEp.endpoints.length === 0) {
+              throw new Error(`Unexpected /duffel/_endpoints payload: ${JSON.stringify(duffelEp)}`);
+            }
+
+            // 4. / (JSON)
+            const rootJsonRes = await fetchWithRetry(`${ORIGIN}/`, { headers: { Accept: "application/json" } });
+            const rootJsonCt = rootJsonRes.headers.get("content-type") ?? "";
+            const rootJson = await rootJsonRes.json();
+            if (!rootJsonCt.includes("application/json") || rootJson?.providers?.length !== 9) {
+              throw new Error(`Unexpected JSON / response: ct=${rootJsonCt}`);
+            }
+
+            // 5. / (HTML)
+            const rootHtmlRes = await fetchWithRetry(`${ORIGIN}/`, { headers: { Accept: "text/html" } });
+            const rootHtmlCt = rootHtmlRes.headers.get("content-type") ?? "";
+            const rootHtml = await rootHtmlRes.text();
+            if (!rootHtmlCt.includes("text/html") || !rootHtml.includes("TravelKit Mock Platform") || !rootHtml.includes("<svg")) {
+              throw new Error(`Unexpected HTML / response: ct=${rootHtmlCt}`);
+            }
+
+            console.log("Post-deploy HTTP smoke checks passed for /health, /openapi.json, /duffel/_endpoints, and / (JSON + HTML).");
+          '

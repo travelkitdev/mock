@@ -1,12 +1,13 @@
 import {
   COUNTRY_MAP,
-  MAX_LATENCY_MS,
   MAX_REQUEST_BODY_BYTES,
   applyCorsHeaders,
   buildPreflightResponse,
+  computeTimeoutExtraDelayMs,
   createPrng,
   diffNights,
   hashStringToSeed,
+  invalidScenarioResponse,
   isSupportedCurrency,
   jsonResponse,
   parseIsoDate,
@@ -15,6 +16,7 @@ import {
   randomTokenId,
   readLimitedJsonBody,
   safeDecodePathSegment,
+  sha256Hex,
   sleepMs,
   timingSafeEqual,
   todayIsoUtc,
@@ -41,6 +43,8 @@ import {
   BOARD_RO,
   PROPERTY_AMENITIES_DEFAULT,
   PROPERTY_BY_ID,
+  RATE_AMENITY_BREAKFAST,
+  RATE_AMENITY_ROOM_ONLY,
   SYNTHETIC_PROPERTIES,
   type SyntheticPropertyFixture,
 } from "./fixtures.js";
@@ -77,6 +81,7 @@ export interface ExpediaRapidAdapterOptions {
   rateLimitPerMinute?: number;
   now?: () => number;
   baseOrigin?: string;
+  sleep?: (ms: number) => Promise<void>;
 }
 
 interface RequestCtx {
@@ -86,6 +91,7 @@ interface RequestCtx {
   baseOrigin: string;
   control: MockControlHeaders;
   appliedLatencyMs: number;
+  sleep: (ms: number) => Promise<void>;
   sessionId: string;
   rateLimit: RateLimitState;
   nowMs: number;
@@ -213,13 +219,13 @@ function formatPropertyContent(prop: SyntheticPropertyFixture, language: string,
       "201": {
         id: "201",
         amenities: {
-          "2101": { id: "2101", name: BOARD_RO.name },
+          [RATE_AMENITY_ROOM_ONLY.id]: RATE_AMENITY_ROOM_ONLY,
         },
       },
       "202": {
         id: "202",
         amenities: {
-          "2102": { id: "2102", name: BOARD_BB.name },
+          [RATE_AMENITY_BREAKFAST.id]: RATE_AMENITY_BREAKFAST,
         },
       },
     },
@@ -498,19 +504,21 @@ async function handleAvailability(ctx: RequestCtx): Promise<Response> {
 
   const todayIso = todayIsoUtc(new Date(ctx.nowMs));
 
-  if (!parseIsoDate(checkin) || checkin < todayIso) {
+  const checkinParsed = parseIsoDate(checkin);
+  if (!checkinParsed || checkin < todayIso) {
     fields.push({ name: "checkin", type: "querystring", value: checkin || undefined });
   }
-  if (!parseIsoDate(checkout)) {
+  const checkoutParsed = parseIsoDate(checkout);
+  if (!checkoutParsed) {
     fields.push({ name: "checkout", type: "querystring", value: checkout || undefined });
   }
 
   const nights = diffNights(checkin, checkout);
-  if (nights === null || nights < 1 || nights > MAX_STAY_NIGHTS) {
+  if (checkinParsed && checkoutParsed && (nights === null || nights < 1 || nights > MAX_STAY_NIGHTS)) {
     fields.push({
       name: "checkout",
       type: "querystring",
-      value: checkout ? `${checkout} (stay must be 1-${MAX_STAY_NIGHTS} nights)` : undefined,
+      value: `${checkout} (stay must be 1-${MAX_STAY_NIGHTS} nights)`,
     });
   }
 
@@ -578,10 +586,9 @@ async function handleAvailability(ctx: RequestCtx): Promise<Response> {
     return rateLimitError(15, "scenario", responseMeta(ctx, "magic:rate-limit"));
   }
   if (resolvedProps.some((p) => p.magicBehavior === "timeout")) {
-    const targetDelay = Math.min(ctx.control.latencyMs || 3500, MAX_LATENCY_MS);
-    const extraDelay = Math.max(0, targetDelay - ctx.appliedLatencyMs);
+    const extraDelay = computeTimeoutExtraDelayMs(ctx.control, ctx.appliedLatencyMs);
     if (extraDelay > 0) {
-      await sleepMs(extraDelay);
+      await ctx.sleep(extraDelay);
     }
     return gatewayTimeoutError(responseMeta(ctx, "magic:timeout"));
   }
@@ -650,7 +657,14 @@ async function handleAvailability(ctx: RequestCtx): Promise<Response> {
           todayIso,
         });
 
-        const quoteToken = randomTokenId("tk_er_pc");
+        const quoteToken =
+          ctx.control.seed !== null
+            ? `tk_er_pc_${(
+                await sha256Hex(
+                  `pc:${ctx.control.seed}:${prop.propertyId}:${room.id}:${plan.id}:${checkin}:${checkout}:${currency}:${occupancies.map((o) => o.raw).join(",")}:${salesChannel}:${salesEnvironment}`,
+                )
+              ).slice(0, 32)}`
+            : randomTokenId("tk_er_pc");
         const quote: StoredPriceCheckQuote = {
           token: quoteToken,
           sessionId: ctx.sessionId,
@@ -698,10 +712,8 @@ async function handleAvailability(ctx: RequestCtx): Promise<Response> {
           },
           merchant_of_record: plan.merchantOfRecord,
           amenities: {
-            [plan.id === "201" ? "2101" : "2102"]: {
-              id: plan.id === "201" ? "2101" : "2102",
-              name: plan.board.name,
-            },
+            [plan.id === "201" ? RATE_AMENITY_ROOM_ONLY.id : RATE_AMENITY_BREAKFAST.id]:
+              plan.id === "201" ? RATE_AMENITY_ROOM_ONLY : RATE_AMENITY_BREAKFAST,
           },
           cancel_penalties: cancelPenalties,
           bed_groups: {
@@ -827,7 +839,14 @@ async function handlePriceCheck(
     occupancyPricing: finalPricing,
   };
 
-  const bookToken = randomTokenId("tk_er_bk");
+  const bookToken =
+    ctx.control.seed !== null
+      ? `tk_er_bk_${(
+          await sha256Hex(
+            `bk:${ctx.control.seed}:${quote.propertyId}:${quote.roomId}:${quote.rateId}:${quote.checkin}:${quote.checkout}:${quote.currency}:${quote.occupancies.map((o) => o.raw).join(",")}:${token}:${isPriceChanged ? "1" : "0"}`,
+          )
+        ).slice(0, 32)}`
+      : randomTokenId("tk_er_bk");
   const storedBook: StoredBookToken = {
     token: bookToken,
     quote: updatedQuote,
@@ -991,7 +1010,13 @@ async function handleCreateItinerary(ctx: RequestCtx): Promise<Response> {
 
   const affiliateRef = body.affiliate_reference_id!.trim();
 
-  // Idempotency check by affiliate_reference_id
+  // Idempotency by (token, affiliate_reference_id):
+  // - Replaying the exact same booking token with the same `affiliate_reference_id` returns HTTP 201
+  //   with the original itinerary_id and retrieve/cancel links (safe network-retry idempotency).
+  // - Reusing an existing `affiliate_reference_id` with a different booking token returns HTTP 409
+  //   (`duplicate_affiliate_reference_id`).
+  // - Reusing an already-consumed booking token with a different `affiliate_reference_id` returns
+  //   HTTP 409 (`token_already_used`).
   const existingItineraryId = await ctx.store.get<string>(ctx.sessionId, `ref:${affiliateRef}`);
   if (existingItineraryId) {
     const existing = await ctx.store.get<StoredItinerary>(
@@ -1046,10 +1071,19 @@ async function handleCreateItinerary(ctx: RequestCtx): Promise<Response> {
   }
 
   const rng = createPrng(
-    hashStringToSeed(`${ctx.sessionId}:${affiliateRef}:${bookEntry.token}`),
+    ctx.control.seed !== null
+      ? hashStringToSeed(`itn:${ctx.control.seed}:${affiliateRef}:${bookEntry.token}`)
+      : hashStringToSeed(`${ctx.sessionId}:${affiliateRef}:${bookEntry.token}`),
   );
   const itineraryId = `9${randomDigits(rng, 12)}`;
-  const retrieveToken = randomTokenId("tk_er_it");
+  const retrieveToken =
+    ctx.control.seed !== null
+      ? `tk_er_it_${(
+          await sha256Hex(
+            `it:${ctx.control.seed}:${bookEntry.quote.propertyId}:${bookEntry.quote.roomId}:${bookEntry.quote.rateId}:${bookEntry.quote.checkin}:${bookEntry.quote.checkout}:${affiliateRef}:${bookEntry.token}`,
+          )
+        ).slice(0, 32)}`
+      : randomTokenId("tk_er_it");
   const nowIso = new Date(ctx.nowMs).toISOString();
 
   const storedRooms: StoredItineraryRoom[] = bookEntry.quote.occupancies.map((occ, idx) => {
@@ -1273,6 +1307,7 @@ async function handleCancelItinerary(
 export function createExpediaRapidHandler(options: ExpediaRapidAdapterOptions) {
   const rateLimitPerMinute = options.rateLimitPerMinute ?? 300;
   const nowFn = options.now ?? (() => Date.now());
+  const sleep = options.sleep ?? sleepMs;
 
   return async function handleExpediaRapidRequest(request: Request): Promise<Response> {
     if (request.method === "OPTIONS") {
@@ -1285,10 +1320,26 @@ export function createExpediaRapidHandler(options: ExpediaRapidAdapterOptions) {
     const baseOrigin = (options.baseOrigin ?? url.origin).replace(/\/+$/, "");
     const control = parseMockControlHeaders(request.headers);
 
+    if (control.invalidScenario) {
+      return invalidScenarioResponse(control.invalidScenario, {
+        provider: "expedia-rapid",
+        providerVersion: "v3",
+      });
+    }
+
     // Deterministic SVG placeholder assets referenced by property content image links.
-    const assetMatch =
-      request.method === "GET" ? /^\/assets\/properties\/([^/]+)\/([^/]+)$/.exec(path) : null;
+    const assetMatch = /^\/assets\/properties\/([^/]+)\/([^/]+)$/.exec(path);
     if (assetMatch) {
+      if (request.method !== "GET") {
+        return rapidErrorResponse(
+          405,
+          {
+            type: "method_not_allowed",
+            message: `HTTP method ${request.method} is not allowed for ${path}. Allowed: GET, OPTIONS.`,
+          },
+          { headers: { Allow: "GET, OPTIONS" } },
+        );
+      }
       const propId = safeDecodePathSegment(assetMatch[1]!);
       const fileName = safeDecodePathSegment(assetMatch[2]!);
       const fileMatch = fileName ? HERO_ASSET_FILE_RE.exec(fileName) : null;
@@ -1325,7 +1376,7 @@ export function createExpediaRapidHandler(options: ExpediaRapidAdapterOptions) {
       if (authResult.status === 400) {
         return invalidInputError(
           authResult.message,
-          [{ name: "Authorization", type: "header" }],
+          [{ name: authResult.headerName, type: "header" }],
           {
             headers: { "X-TravelKit-Auth-Hint": authResult.hint },
           },
@@ -1348,6 +1399,7 @@ export function createExpediaRapidHandler(options: ExpediaRapidAdapterOptions) {
       baseOrigin,
       control,
       appliedLatencyMs: 0,
+      sleep,
       sessionId,
       rateLimit,
       nowMs,
@@ -1360,7 +1412,7 @@ export function createExpediaRapidHandler(options: ExpediaRapidAdapterOptions) {
     }
 
     if (control.latencyMs > 0) {
-      await sleepMs(control.latencyMs);
+      await sleep(control.latencyMs);
       ctx.appliedLatencyMs = control.latencyMs;
     }
 
@@ -1372,17 +1424,32 @@ export function createExpediaRapidHandler(options: ExpediaRapidAdapterOptions) {
       return upstream500Error(responseMeta(ctx, "upstream-500"));
     }
     if (control.scenario === "timeout") {
+      const extraDelay = computeTimeoutExtraDelayMs(control, ctx.appliedLatencyMs);
+      if (extraDelay > 0) {
+        await sleep(extraDelay);
+      }
       return gatewayTimeoutError(responseMeta(ctx, "timeout"));
     }
 
+    const methodNotAllowed = (allow: string) =>
+      rapidErrorResponse(
+        405,
+        {
+          type: "method_not_allowed",
+          message: `HTTP method ${request.method} is not allowed for ${path}. Allowed: ${allow}.`,
+        },
+        { ...responseMeta(ctx), headers: { Allow: allow } },
+      );
+
     // Route dispatch
-    if (request.method === "GET" && path === "/v3/regions") {
+    if (path === "/v3/regions") {
+      if (request.method !== "GET") return methodNotAllowed("GET, OPTIONS");
       return handleRegions(ctx);
     }
 
-    const regionMatch =
-      request.method === "GET" ? /^\/v3\/regions\/([^/]+)$/.exec(path) : null;
+    const regionMatch = /^\/v3\/regions\/([^/]+)$/.exec(path);
     if (regionMatch) {
+      if (request.method !== "GET") return methodNotAllowed("GET, OPTIONS");
       const regionId = safeDecodePathSegment(regionMatch[1]!);
       if (regionId === null) {
         return invalidInputError("Malformed URL-encoded region_id path segment.", undefined, responseMeta(ctx));
@@ -1390,19 +1457,19 @@ export function createExpediaRapidHandler(options: ExpediaRapidAdapterOptions) {
       return handleRegions(ctx, regionId);
     }
 
-    if (request.method === "GET" && path === "/v3/properties/content") {
+    if (path === "/v3/properties/content") {
+      if (request.method !== "GET") return methodNotAllowed("GET, OPTIONS");
       return handleContent(ctx);
     }
 
-    if (request.method === "GET" && path === "/v3/properties/availability") {
+    if (path === "/v3/properties/availability") {
+      if (request.method !== "GET") return methodNotAllowed("GET, OPTIONS");
       return handleAvailability(ctx);
     }
 
-    const priceCheckMatch =
-      request.method === "GET"
-        ? /^\/v3\/properties\/([^/]+)\/rooms\/([^/]+)\/rates\/([^/]+)$/.exec(path)
-        : null;
+    const priceCheckMatch = /^\/v3\/properties\/([^/]+)\/rooms\/([^/]+)\/rates\/([^/]+)$/.exec(path);
     if (priceCheckMatch) {
+      if (request.method !== "GET") return methodNotAllowed("GET, OPTIONS");
       const propertyId = safeDecodePathSegment(priceCheckMatch[1]!);
       const roomId = safeDecodePathSegment(priceCheckMatch[2]!);
       const rateId = safeDecodePathSegment(priceCheckMatch[3]!);
@@ -1412,25 +1479,14 @@ export function createExpediaRapidHandler(options: ExpediaRapidAdapterOptions) {
       return handlePriceCheck(ctx, propertyId, roomId, rateId);
     }
 
-    if (request.method === "POST" && path === "/v3/itineraries") {
+    if (path === "/v3/itineraries") {
+      if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS");
       return handleCreateItinerary(ctx);
     }
 
-    const retrieveMatch =
-      request.method === "GET" ? /^\/v3\/itineraries\/([^/]+)$/.exec(path) : null;
-    if (retrieveMatch) {
-      const itineraryId = safeDecodePathSegment(retrieveMatch[1]!);
-      if (itineraryId === null) {
-        return invalidInputError("Malformed URL-encoded itinerary_id path segment.", undefined, responseMeta(ctx));
-      }
-      return handleRetrieveItinerary(ctx, itineraryId);
-    }
-
-    const cancelRoomMatch =
-      request.method === "DELETE"
-        ? /^\/v3\/itineraries\/([^/]+)\/rooms\/([^/]+)$/.exec(path)
-        : null;
+    const cancelRoomMatch = /^\/v3\/itineraries\/([^/]+)\/rooms\/([^/]+)$/.exec(path);
     if (cancelRoomMatch) {
+      if (request.method !== "DELETE") return methodNotAllowed("DELETE, OPTIONS");
       const itineraryId = safeDecodePathSegment(cancelRoomMatch[1]!);
       const roomConfirmationId = safeDecodePathSegment(cancelRoomMatch[2]!);
       if (itineraryId === null || roomConfirmationId === null) {
@@ -1439,12 +1495,17 @@ export function createExpediaRapidHandler(options: ExpediaRapidAdapterOptions) {
       return handleCancelItinerary(ctx, itineraryId, roomConfirmationId);
     }
 
-    const cancelMatch =
-      request.method === "DELETE" ? /^\/v3\/itineraries\/([^/]+)$/.exec(path) : null;
-    if (cancelMatch) {
-      const itineraryId = safeDecodePathSegment(cancelMatch[1]!);
+    const itineraryMatch = /^\/v3\/itineraries\/([^/]+)$/.exec(path);
+    if (itineraryMatch) {
+      if (request.method !== "GET" && request.method !== "DELETE") {
+        return methodNotAllowed("GET, DELETE, OPTIONS");
+      }
+      const itineraryId = safeDecodePathSegment(itineraryMatch[1]!);
       if (itineraryId === null) {
         return invalidInputError("Malformed URL-encoded itinerary_id path segment.", undefined, responseMeta(ctx));
+      }
+      if (request.method === "GET") {
+        return handleRetrieveItinerary(ctx, itineraryId);
       }
       return handleCancelItinerary(ctx, itineraryId);
     }

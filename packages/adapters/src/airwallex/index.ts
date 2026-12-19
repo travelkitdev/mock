@@ -1,9 +1,11 @@
 import {
   MAX_REQUEST_BODY_BYTES,
   buildPreflightResponse,
+  computeTimeoutExtraDelayMs,
   formatMinorUnits,
   getCurrencyMinorUnits,
   hashStringToSeed,
+  invalidScenarioResponse,
   isSupportedCurrency,
   jsonResponse,
   mintSignedDemoToken,
@@ -40,6 +42,7 @@ export interface AirwallexAdapterOptions {
   sessionStore: SessionStore;
   rateLimitPerMinute?: number;
   now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
 }
 
 interface AwxCtx {
@@ -214,6 +217,7 @@ async function verifyAwxBearer(
 export function createAirwallexHandler(options: AirwallexAdapterOptions) {
   const rateLimitPerMinute = options.rateLimitPerMinute ?? 300;
   const nowFn = options.now ?? (() => Date.now());
+  const sleep = options.sleep ?? sleepMs;
 
   return async function handleAirwallexRequest(request: Request): Promise<Response> {
     if (request.method === "OPTIONS") return buildPreflightResponse();
@@ -223,7 +227,28 @@ export function createAirwallexHandler(options: AirwallexAdapterOptions) {
     const path = normalizeAwxPath(url.pathname);
     const control = parseMockControlHeaders(request.headers);
 
-    if (request.method === "POST" && path === "/api/v1/authentication/login") {
+    if (control.invalidScenario) {
+      return invalidScenarioResponse(control.invalidScenario, {
+        provider: "airwallex",
+        providerVersion: "v1",
+      });
+    }
+
+    if (path === "/api/v1/authentication/login") {
+      if (request.method !== "POST") {
+        return jsonResponse(
+          {
+            code: "method_not_allowed",
+            message: `HTTP method ${request.method} is not allowed for ${path}. Allowed: POST, OPTIONS.`,
+          },
+          {
+            status: 405,
+            provider: "airwallex",
+            providerVersion: "v1",
+            headers: { Allow: "POST, OPTIONS" },
+          },
+        );
+      }
       return handleLogin(request, options.sessionStore, control, rateLimitPerMinute, nowMs);
     }
 
@@ -259,7 +284,11 @@ export function createAirwallexHandler(options: AirwallexAdapterOptions) {
       });
     }
 
-    if (control.latencyMs > 0) await sleepMs(control.latencyMs);
+    let appliedLatencyMs = 0;
+    if (control.latencyMs > 0) {
+      await sleep(control.latencyMs);
+      appliedLatencyMs = control.latencyMs;
+    }
 
     if (control.scenario === "rate-limit") {
       return awxError(ctx, 429, "too_many_requests", "Rate limit exceeded.", {
@@ -273,13 +302,27 @@ export function createAirwallexHandler(options: AirwallexAdapterOptions) {
       });
     }
     if (control.scenario === "timeout") {
+      const extraDelay = computeTimeoutExtraDelayMs(control, appliedLatencyMs);
+      if (extraDelay > 0) {
+        await sleep(extraDelay);
+      }
       return awxError(ctx, 504, "gateway_timeout", "Simulated Airwallex 504 timeout.", {
         scenarioApplied: "timeout",
       });
     }
 
+    const methodNotAllowed = (allow: string) =>
+      awxError(
+        ctx,
+        405,
+        "method_not_allowed",
+        `HTTP method ${request.method} is not allowed for ${path}. Allowed: ${allow}.`,
+        { headers: { Allow: allow } },
+      );
+
     // 1. POST /api/v1/issuing/cards/create
-    if (request.method === "POST" && path === "/api/v1/issuing/cards/create") {
+    if (path === "/api/v1/issuing/cards/create") {
+      if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS");
       const parsed = await readLimitedJsonBody<{
         request_id?: string;
         form_factor?: string;
@@ -376,9 +419,10 @@ export function createAirwallexHandler(options: AirwallexAdapterOptions) {
 
     // 2. POST /api/v1/simulation/issuing/create (sandbox-only; legacy alias /api/v1/issuing/authorizations/simulate)
     if (
-      request.method === "POST" &&
-      (path === "/api/v1/simulation/issuing/create" || path === "/api/v1/issuing/authorizations/simulate")
+      path === "/api/v1/simulation/issuing/create" ||
+      path === "/api/v1/issuing/authorizations/simulate"
     ) {
+      if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS");
       const parsed = await readLimitedJsonBody<{
         card_id?: string;
         amount?: number;
@@ -478,8 +522,9 @@ export function createAirwallexHandler(options: AirwallexAdapterOptions) {
     }
 
     // 3. GET /api/v1/issuing/cards/{card_id}
-    const getCardMatch = request.method === "GET" ? /^\/api\/v1\/issuing\/cards\/([^/]+)$/.exec(path) : null;
+    const getCardMatch = /^\/api\/v1\/issuing\/cards\/([^/]+)$/.exec(path);
     if (getCardMatch) {
+      if (request.method !== "GET") return methodNotAllowed("GET, OPTIONS");
       const cardId = safeDecodePathSegment(getCardMatch[1]!);
       if (cardId === null) {
         return awxError(ctx, 400, "invalid_argument", "Malformed URL-encoded card_id.");
@@ -494,9 +539,9 @@ export function createAirwallexHandler(options: AirwallexAdapterOptions) {
     }
 
     // 4. POST /api/v1/issuing/cards/{card_id}/update
-    const updMatch =
-      request.method === "POST" ? /^\/api\/v1\/issuing\/cards\/([^/]+)\/update$/.exec(path) : null;
+    const updMatch = /^\/api\/v1\/issuing\/cards\/([^/]+)\/update$/.exec(path);
     if (updMatch) {
+      if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS");
       const cardId = safeDecodePathSegment(updMatch[1]!);
       if (cardId === null) {
         return awxError(ctx, 400, "invalid_argument", "Malformed URL-encoded card_id.");

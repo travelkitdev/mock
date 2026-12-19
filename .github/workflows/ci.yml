@@ -33,3 +33,17 @@ jobs:
       - name: Run Cloudflare workerd runtime smoke test
         working-directory: workers/mock-api
         run: pnpm run test:workerd
+
+  # Secret scan with TruffleHog pinned to commit SHA (matching travelkit.dev/.github/workflows/pr.yml).
+  secret-scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: TruffleHog
+        uses: trufflesecurity/trufflehog@4ef51f69ca6347aaa76a5e64a87eac9c0c909f71 # v3.100.1
+        with:
+          extra_args: --results=verified,unknown

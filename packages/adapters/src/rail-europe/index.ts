@@ -3,9 +3,11 @@ import {
   RAIL_STATION_MAP,
   applyPercentMinor,
   buildPreflightResponse,
+  computeTimeoutExtraDelayMs,
   createPrng,
   formatMinorUnits,
   hashStringToSeed,
+  invalidScenarioResponse,
   jsonResponse,
   mintSignedDemoToken,
   parseMockControlHeaders,
@@ -38,6 +40,7 @@ export interface RailEuropeAdapterOptions {
   sessionStore: SessionStore;
   rateLimitPerMinute?: number;
   now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
 }
 
 interface EraCtx {
@@ -228,33 +231,47 @@ async function verifyEraAuth(
   _store: SessionStore,
   authMode: AuthMode,
   nowMs: number,
-): Promise<{ ok: true; clientId: string } | { ok: false; status: 400 | 401; message: string; hint: string }> {
+): Promise<{ ok: true; clientId: string } | { ok: false; status: 400 | 401; code: string; message: string; hint: string }> {
   if (authMode === "permissive") return { ok: true, clientId: ERA_DEMO_CLIENT_ID };
-  const pos = headers.get("x-point-of-sale")?.trim();
-  if (!pos) {
-    return {
-      ok: false,
-      status: 400,
-      message: `Header 'X-Point-Of-Sale' is required (e.g. '${ERA_DEMO_POS}').`,
-      hint: "missing-point-of-sale",
-    };
-  }
   const auth = headers.get("authorization")?.trim();
   if (!auth || !/^Bearer\s+\S+$/i.test(auth)) {
     return {
       ok: false,
       status: 401,
+      code: "unauthorized",
       message: "Missing Bearer token. Authenticate via POST /oauth20/token first.",
       hint: "missing-bearer-token",
     };
   }
   const token = auth.replace(/^Bearer\s+/i, "");
   if (!token.startsWith("tk_era_at_")) {
-    return { ok: false, status: 400, message: "Refusing non-demo Rail Europe ERA token.", hint: "non-demo-token-blocked" };
+    return {
+      ok: false,
+      status: 400,
+      code: "invalid_input",
+      message: "Refusing non-demo Rail Europe ERA token.",
+      hint: "non-demo-token-blocked",
+    };
   }
   const verified = await verifySignedDemoToken(token, "tk_era_at", "rail-europe", nowMs);
   if (!verified.ok) {
-    return { ok: false, status: 401, message: "ERA OAuth2 token expired or unknown.", hint: "token-expired" };
+    return {
+      ok: false,
+      status: 401,
+      code: "unauthorized",
+      message: "ERA OAuth2 token expired or unknown.",
+      hint: "token-expired",
+    };
+  }
+  const pos = headers.get("x-point-of-sale")?.trim();
+  if (!pos) {
+    return {
+      ok: false,
+      status: 400,
+      code: "invalid_input",
+      message: `Header 'X-Point-Of-Sale' is required (e.g. '${ERA_DEMO_POS}').`,
+      hint: "missing-point-of-sale",
+    };
   }
   return { ok: true, clientId: verified.clientId };
 }
@@ -262,6 +279,7 @@ async function verifyEraAuth(
 export function createRailEuropeHandler(options: RailEuropeAdapterOptions) {
   const rateLimitPerMinute = options.rateLimitPerMinute ?? 300;
   const nowFn = options.now ?? (() => Date.now());
+  const sleep = options.sleep ?? sleepMs;
 
   return async function handleRailEuropeRequest(request: Request): Promise<Response> {
     if (request.method === "OPTIONS") return buildPreflightResponse();
@@ -271,14 +289,35 @@ export function createRailEuropeHandler(options: RailEuropeAdapterOptions) {
     const path = normalizeEraPath(url.pathname);
     const control = parseMockControlHeaders(request.headers);
 
-    if (request.method === "POST" && (path === "/oauth20/token" || path === "/oauth2/token")) {
+    if (control.invalidScenario) {
+      return invalidScenarioResponse(control.invalidScenario, {
+        provider: "rail-europe",
+        providerVersion: "era-v1",
+      });
+    }
+
+    if (path === "/oauth20/token" || path === "/oauth2/token") {
+      if (request.method !== "POST") {
+        return jsonResponse(
+          {
+            code: "method_not_allowed",
+            label: `HTTP method ${request.method} is not allowed for ${path}. Allowed: POST, OPTIONS.`,
+          },
+          {
+            status: 405,
+            provider: "rail-europe",
+            providerVersion: "era-v1",
+            headers: { Allow: "POST, OPTIONS" },
+          },
+        );
+      }
       return handleOAuth(request, options.sessionStore, control, rateLimitPerMinute, nowMs);
     }
 
     const auth = await verifyEraAuth(request.headers, options.sessionStore, control.authMode, nowMs);
     if (!auth.ok) {
       return jsonResponse(
-        { code: "unauthorized", label: auth.message },
+        { code: auth.code, label: auth.message },
         {
           status: auth.status,
           provider: "rail-europe",
@@ -307,7 +346,11 @@ export function createRailEuropeHandler(options: RailEuropeAdapterOptions) {
       });
     }
 
-    if (control.latencyMs > 0) await sleepMs(control.latencyMs);
+    let appliedLatencyMs = 0;
+    if (control.latencyMs > 0) {
+      await sleep(control.latencyMs);
+      appliedLatencyMs = control.latencyMs;
+    }
 
     if (control.scenario === "rate-limit") {
       return eraError(ctx, 429, "rate_limit_exceeded", "Rate limit exceeded.", {
@@ -321,13 +364,27 @@ export function createRailEuropeHandler(options: RailEuropeAdapterOptions) {
       });
     }
     if (control.scenario === "timeout") {
+      const extraDelay = computeTimeoutExtraDelayMs(control, appliedLatencyMs);
+      if (extraDelay > 0) {
+        await sleep(extraDelay);
+      }
       return eraError(ctx, 504, "gateway_timeout", "Simulated Rail Europe ERA 504 timeout.", {
         scenarioApplied: "timeout",
       });
     }
 
+    const methodNotAllowed = (allow: string) =>
+      eraError(
+        ctx,
+        405,
+        "method_not_allowed",
+        `HTTP method ${request.method} is not allowed for ${path}. Allowed: ${allow}.`,
+        { headers: { Allow: allow } },
+      );
+
     // 1. POST /offers/point-to-point/searches
-    if (request.method === "POST" && path === "/offers/point-to-point/searches") {
+    if (path === "/offers/point-to-point/searches") {
+      if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS");
       const parsed = await readLimitedJsonBody<{
         legs?: Array<{
           origin?: { code?: string };
@@ -428,7 +485,8 @@ export function createRailEuropeHandler(options: RailEuropeAdapterOptions) {
     }
 
     // 2. POST /bookings (Prebook)
-    if (request.method === "POST" && path === "/bookings") {
+    if (path === "/bookings") {
+      if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS");
       const parsed = await readLimitedJsonBody<{
         items?: Array<{ offerLocations?: string[] }>;
         travelers?: Array<{ firstName?: string; lastName?: string; email?: string }>;
@@ -500,9 +558,9 @@ export function createRailEuropeHandler(options: RailEuropeAdapterOptions) {
     }
 
     // 3. POST /bookings/{id}/checkout/confirm
-    const confirmMatch =
-      request.method === "POST" ? /^\/bookings\/([^/]+)\/checkout\/confirm$/.exec(path) : null;
+    const confirmMatch = /^\/bookings\/([^/]+)\/checkout\/confirm$/.exec(path);
     if (confirmMatch) {
+      if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS");
       const id = safeDecodePathSegment(confirmMatch[1]!);
       if (id === null) {
         return eraError(ctx, 400, "invalid_input", "Malformed URL-encoded booking ID.");
@@ -539,8 +597,9 @@ export function createRailEuropeHandler(options: RailEuropeAdapterOptions) {
     }
 
     // 4. GET /bookings/{id}
-    const getMatch = request.method === "GET" ? /^\/bookings\/([^/]+)$/.exec(path) : null;
+    const getMatch = /^\/bookings\/([^/]+)$/.exec(path);
     if (getMatch) {
+      if (request.method !== "GET") return methodNotAllowed("GET, OPTIONS");
       const id = safeDecodePathSegment(getMatch[1]!);
       if (id === null) {
         return eraError(ctx, 400, "invalid_input", "Malformed URL-encoded booking ID.");
@@ -555,9 +614,9 @@ export function createRailEuropeHandler(options: RailEuropeAdapterOptions) {
     }
 
     // 5. POST /bookings/{id}/refunds
-    const refundMatch =
-      request.method === "POST" ? /^\/bookings\/([^/]+)\/refunds$/.exec(path) : null;
+    const refundMatch = /^\/bookings\/([^/]+)\/refunds$/.exec(path);
     if (refundMatch) {
+      if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS");
       const id = safeDecodePathSegment(refundMatch[1]!);
       if (id === null) {
         return eraError(ctx, 400, "invalid_input", "Malformed URL-encoded booking ID.");

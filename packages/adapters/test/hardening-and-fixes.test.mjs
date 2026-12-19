@@ -477,21 +477,33 @@ test("Adapter validation & scenario fixes: Avis secret check, GYG participants, 
   // 4. All 4 newly aligned adapters support timeout (504) and upstream-500 (500)
   const gygTo = await unified(
     new Request("https://mock.travelkit.dev/getyourguide/1/tours", {
-      headers: { "X-Access-Token": GYG_DEMO_TOKEN, "X-TravelKit-Scenario": "timeout" },
+      headers: {
+        "X-Access-Token": GYG_DEMO_TOKEN,
+        "X-TravelKit-Scenario": "timeout",
+        "X-TravelKit-Latency": "0",
+      },
     }),
   );
   assert.equal(gygTo.status, 504);
 
   const apTo = await unified(
     new Request("https://mock.travelkit.dev/apaleo/booking/v1/offers?arrival=2027-06-10&departure=2027-06-12", {
-      headers: { Authorization: `Bearer ${apTok}`, "X-TravelKit-Scenario": "timeout" },
+      headers: {
+        Authorization: `Bearer ${apTok}`,
+        "X-TravelKit-Scenario": "timeout",
+        "X-TravelKit-Latency": "0",
+      },
     }),
   );
   assert.equal(apTo.status, 504);
 
   const awxTo = await unified(
     new Request("https://mock.travelkit.dev/airwallex/api/v1/issuing/cards/test", {
-      headers: { "X-TravelKit-Auth-Mode": "permissive", "X-TravelKit-Scenario": "timeout" },
+      headers: {
+        "X-TravelKit-Auth-Mode": "permissive",
+        "X-TravelKit-Scenario": "timeout",
+        "X-TravelKit-Latency": "0",
+      },
     }),
   );
   assert.equal(awxTo.status, 504);
@@ -513,6 +525,7 @@ test("Adapter validation & scenario fixes: Avis secret check, GYG participants, 
         "X-TravelKit-Auth-Mode": "permissive",
         "X-Point-Of-Sale": ERA_DEMO_POS,
         "X-TravelKit-Scenario": "timeout",
+        "X-TravelKit-Latency": "0",
       },
     }),
   );

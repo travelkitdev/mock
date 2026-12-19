@@ -263,8 +263,11 @@ export async function handleWorkerRequest(
 
     if (rawSessionHeader) {
       store = new NamespacedSessionStore(baseStore, "u");
-    } else if (clientIp) {
-      anonIpHash = await hashIp(clientIp, env.SESSION_HASH_SECRET);
+    } else if (rateLimitIp) {
+      // Hash the /64-normalized IP (IPv4 unchanged, IPv4-mapped collapsed to IPv4, IPv6 -> /64)
+      // so rotating IPv6 interface identifiers within a /64 cannot evade anonymous session
+      // isolation or per-session rate limits.
+      anonIpHash = await hashIp(rateLimitIp, env.SESSION_HASH_SECRET);
       store = new NamespacedSessionStore(baseStore, "ip", anonIpHash);
     }
 

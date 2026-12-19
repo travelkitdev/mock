@@ -16,6 +16,7 @@ export interface FailedEanAuth {
   readonly type: "invalid_input" | "unauthorized";
   readonly message: string;
   readonly hint: string;
+  readonly headerName: "Accept" | "Authorization" | "Customer-Ip";
 }
 
 export type EanAuthResult = VerifiedEanAuth | FailedEanAuth;
@@ -112,6 +113,7 @@ export async function verifyExpediaRapidAuth(
       type: "invalid_input",
       message: "Accept header must include 'application/json'.",
       hint: "invalid-accept-header",
+      headerName: "Accept",
     };
   }
 
@@ -121,8 +123,9 @@ export async function verifyExpediaRapidAuth(
       ok: false,
       status: 401,
       type: "unauthorized",
-      message: "Authorization header is required.",
+      message: `Authorization header is required. Expected: 'EAN apikey=<KEY>,signature=SHA512(apiKey+secret+timestamp),timestamp=<UNIX_SEC>'. Demo credentials: apikey='${DEMO_API_KEY}', secret='${DEMO_SHARED_SECRET}' (or any 'tk_<name>' key with secret 'tk_<name>_secret').`,
       hint: "missing-authorization-header",
+      headerName: "Authorization",
     };
   }
 
@@ -135,6 +138,7 @@ export async function verifyExpediaRapidAuth(
       message:
         "Malformed EAN Authorization header. Expected: 'EAN apikey=<KEY>,signature=<SHA512_HEX>,timestamp=<UNIX_SEC>'.",
       hint: "malformed-ean-header",
+      headerName: "Authorization",
     };
   }
 
@@ -147,6 +151,7 @@ export async function verifyExpediaRapidAuth(
       message:
         "Refusing non-demo API key on mock.travelkit.dev. Use 'tk_demo_key' (secret: 'tk_demo_secret') or any 'tk_<name>' key (secret: 'tk_<name>_secret') so real provider credentials are never sent to the mock server.",
       hint: "non-demo-api-key-blocked",
+      headerName: "Authorization",
     };
   }
 
@@ -157,6 +162,7 @@ export async function verifyExpediaRapidAuth(
       type: "unauthorized",
       message: "The authentication timestamp must be a UNIX epoch in seconds.",
       hint: "invalid-timestamp-format",
+      headerName: "Authorization",
     };
   }
 
@@ -169,6 +175,7 @@ export async function verifyExpediaRapidAuth(
       type: "unauthorized",
       message: "The authentication signature is invalid or has expired.",
       hint: "timestamp-expired",
+      headerName: "Authorization",
     };
   }
 
@@ -179,6 +186,7 @@ export async function verifyExpediaRapidAuth(
       type: "unauthorized",
       message: "The authentication signature must be a 128-character hex SHA-512 digest.",
       hint: "invalid-signature-length",
+      headerName: "Authorization",
     };
   }
 
@@ -190,6 +198,7 @@ export async function verifyExpediaRapidAuth(
       type: "unauthorized",
       message: "The authentication signature is invalid or has expired.",
       hint: "signature-mismatch",
+      headerName: "Authorization",
     };
   }
 
@@ -202,6 +211,7 @@ export async function verifyExpediaRapidAuth(
         type: "invalid_input",
         message: "Header 'Customer-Ip' is required and must be a valid IPv4 or IPv6 address.",
         hint: "missing-or-invalid-customer-ip",
+        headerName: "Customer-Ip",
       };
     }
   }

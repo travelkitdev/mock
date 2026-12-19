@@ -1004,3 +1004,90 @@ test("Mock HTML landing page includes non-affiliation notice in meta and OG desc
   const html = await res.text();
   assert.match(html, /Unofficial, independent stateful travel API sandboxes \(not affiliated with listed providers\)/);
 });
+
+test("IPv6 anonymous sessions hash /64-normalized IP so interface-ID rotation shares session isolation and rate limits", async () => {
+  const store = new InMemorySessionStore();
+  const env = { SESSION_HASH_SECRET: "ipv6-anon-session-secret" };
+  const auth = await createEanAuthHeader("tk_demo_key", "tk_demo_secret", FIXED_TS_SEC);
+  const headersA = {
+    Authorization: auth,
+    Accept: "application/json",
+    "Customer-Ip": "2001:db8:abcd:ef01::1",
+    "CF-Connecting-IP": "2001:db8:abcd:ef01::1",
+  };
+  const headersB = {
+    Authorization: auth,
+    Accept: "application/json",
+    "Customer-Ip": "2001:0db8:abcd:ef01:1234:5678:9abc:def0",
+    "CF-Connecting-IP": "2001:0db8:abcd:ef01:1234:5678:9abc:def0",
+  };
+  const headersOtherSubnet = {
+    Authorization: auth,
+    Accept: "application/json",
+    "Customer-Ip": "2001:db8:abcd:ef02::1",
+    "CF-Connecting-IP": "2001:db8:abcd:ef02::1",
+  };
+
+  // 1. First IPv6 address creates a quote
+  const availA = await handleWorkerRequest(
+    new Request(
+      "https://mock.travelkit.dev/expedia-rapid/v3/properties/availability?checkin=2027-06-10&checkout=2027-06-12&currency=USD&country_code=US&language=en-US&occupancy=2&property_id=10001&sales_channel=website&sales_environment=hotel_only",
+      { headers: headersA },
+    ),
+    env,
+    { sessionStore: store, now: () => FIXED_NOW_MS },
+  );
+  assert.equal(availA.status, 200);
+  const sessA = availA.headers.get("X-TravelKit-Session") ?? "";
+  assert.match(sessA, /^ip-[a-f0-9]{24}$/);
+  const availBody = await availA.json();
+  const pcHref = Object.values(availBody[0].rooms[0].rates[0].bed_groups)[0].links.price_check.href;
+
+  // 2. Rotated interface ID in the SAME /64 gets the EXACT SAME anonymous session hash & rate-limit counter
+  const pcB = await handleWorkerRequest(
+    new Request(`https://mock.travelkit.dev/expedia-rapid${pcHref}`, { headers: headersB }),
+    env,
+    { sessionStore: store, now: () => FIXED_NOW_MS },
+  );
+  assert.equal(pcB.status, 200);
+  assert.equal(pcB.headers.get("X-TravelKit-Session"), sessA);
+  assert.equal(
+    Number(pcB.headers.get("Rate-Limit-Remaining")),
+    Number(availA.headers.get("Rate-Limit-Remaining")) - 1,
+    "rotated IPv6 interface ID in same /64 must share per-session rate-limit bucket",
+  );
+
+  // 3. Different /64 subnet gets a DIFFERENT anonymous session hash and stays isolated
+  const pcOther = await handleWorkerRequest(
+    new Request(`https://mock.travelkit.dev/expedia-rapid${pcHref}`, { headers: headersOtherSubnet }),
+    env,
+    { sessionStore: store, now: () => FIXED_NOW_MS },
+  );
+  assert.equal(pcOther.status, 410, "different IPv6 /64 must not read another /64's quote");
+  assert.notEqual(pcOther.headers.get("X-TravelKit-Session"), sessA);
+
+  // 4. IPv4-mapped IPv6 hashes identically to its canonical IPv4 form
+  const v4Res = await handleWorkerRequest(
+    new Request("https://mock.travelkit.dev/duffel/air/offers/missing", {
+      headers: {
+        Authorization: `Bearer ${DUFFEL_DEMO_TOKEN}`,
+        "Duffel-Version": "v2",
+        "CF-Connecting-IP": "203.0.113.55",
+      },
+    }),
+    env,
+    { sessionStore: store, now: () => FIXED_NOW_MS },
+  );
+  const v4MappedRes = await handleWorkerRequest(
+    new Request("https://mock.travelkit.dev/duffel/air/offers/missing", {
+      headers: {
+        Authorization: `Bearer ${DUFFEL_DEMO_TOKEN}`,
+        "Duffel-Version": "v2",
+        "CF-Connecting-IP": "::ffff:203.0.113.55",
+      },
+    }),
+    env,
+    { sessionStore: store, now: () => FIXED_NOW_MS },
+  );
+  assert.equal(v4MappedRes.headers.get("X-TravelKit-Session"), v4Res.headers.get("X-TravelKit-Session"));
+});

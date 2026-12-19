@@ -2,6 +2,7 @@ import {
   MAX_REQUEST_BODY_BYTES,
   buildPreflightResponse,
   hmacSha256Hex,
+  invalidScenarioResponse,
   jsonResponse,
   parseMockControlHeaders,
   randomTokenId,
@@ -435,10 +436,14 @@ export async function handleWebhookEndpoint(
   if (request.method === "OPTIONS") return buildPreflightResponse();
   const url = new URL(request.url);
   const path = url.pathname.replace(/\/+$/, "");
+  const control = parseMockControlHeaders(request.headers);
+
+  if (control.invalidScenario) {
+    return invalidScenarioResponse(control.invalidScenario);
+  }
 
   let rateLimit: RateLimitState | undefined;
   if (options?.sessionStore) {
-    const control = parseMockControlHeaders(request.headers);
     const sessionId = control.sessionId ?? "webhooks:default";
     rateLimit = await options.sessionStore.checkRateLimit(
       sessionId,
@@ -458,7 +463,13 @@ export async function handleWebhookEndpoint(
     }
   }
 
-  if (request.method === "GET" && path === "/_webhooks/events") {
+  if (path === "/_webhooks/events") {
+    if (request.method !== "GET") {
+      return jsonResponse(
+        { error: `HTTP method ${request.method} is not allowed for ${path}. Allowed: GET, OPTIONS.` },
+        { status: 405, rateLimit, headers: { Allow: "GET, OPTIONS" } },
+      );
+    }
     return jsonResponse(
       {
         notice:
@@ -469,7 +480,13 @@ export async function handleWebhookEndpoint(
     );
   }
 
-  if (request.method === "POST" && path === "/_webhooks/preview") {
+  if (path === "/_webhooks/preview") {
+    if (request.method !== "POST") {
+      return jsonResponse(
+        { error: `HTTP method ${request.method} is not allowed for ${path}. Allowed: POST, OPTIONS.` },
+        { status: 405, rateLimit, headers: { Allow: "POST, OPTIONS" } },
+      );
+    }
     const parsedBody = await readLimitedJsonBody<{
       provider?: unknown;
       eventType?: unknown;

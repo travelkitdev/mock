@@ -2,10 +2,12 @@ import {
   MAX_REQUEST_BODY_BYTES,
   applyPercentMinor,
   buildPreflightResponse,
+  computeTimeoutExtraDelayMs,
   createPrng,
   diffNights,
   formatMinorUnits,
   hashStringToSeed,
+  invalidScenarioResponse,
   jsonResponse,
   mintSignedDemoToken,
   parseIsoDate,
@@ -38,6 +40,7 @@ export interface ApaleoAdapterOptions {
   sessionStore: SessionStore;
   rateLimitPerMinute?: number;
   now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
 }
 
 interface ApaleoCtx {
@@ -254,6 +257,7 @@ async function verifyBearerToken(
 export function createApaleoHandler(options: ApaleoAdapterOptions) {
   const rateLimitPerMinute = options.rateLimitPerMinute ?? 300;
   const nowFn = options.now ?? (() => Date.now());
+  const sleep = options.sleep ?? sleepMs;
 
   return async function handleApaleoRequest(request: Request): Promise<Response> {
     if (request.method === "OPTIONS") return buildPreflightResponse();
@@ -263,8 +267,29 @@ export function createApaleoHandler(options: ApaleoAdapterOptions) {
     const path = normalizeApaleoPath(url.pathname);
     const control = parseMockControlHeaders(request.headers);
 
+    if (control.invalidScenario) {
+      return invalidScenarioResponse(control.invalidScenario, {
+        provider: "apaleo",
+        providerVersion: "v1",
+      });
+    }
+
     // OAuth2 Token endpoint (no Bearer required)
-    if (request.method === "POST" && path === "/connect/token") {
+    if (path === "/connect/token") {
+      if (request.method !== "POST") {
+        return jsonResponse(
+          {
+            title: "Method Not Allowed",
+            messages: [`HTTP method ${request.method} is not allowed for ${path}. Allowed: POST, OPTIONS.`],
+          },
+          {
+            status: 405,
+            provider: "apaleo",
+            providerVersion: "v1",
+            headers: { Allow: "POST, OPTIONS" },
+          },
+        );
+      }
       return handleOAuthToken(request, options.sessionStore, control, rateLimitPerMinute, nowMs);
     }
 
@@ -301,7 +326,11 @@ export function createApaleoHandler(options: ApaleoAdapterOptions) {
       });
     }
 
-    if (control.latencyMs > 0) await sleepMs(control.latencyMs);
+    let appliedLatencyMs = 0;
+    if (control.latencyMs > 0) {
+      await sleep(control.latencyMs);
+      appliedLatencyMs = control.latencyMs;
+    }
 
     if (control.scenario === "rate-limit") {
       return apError(ctx, 429, "Too Many Requests", ["Rate limit exceeded."], {
@@ -315,13 +344,27 @@ export function createApaleoHandler(options: ApaleoAdapterOptions) {
       });
     }
     if (control.scenario === "timeout") {
+      const extraDelay = computeTimeoutExtraDelayMs(control, appliedLatencyMs);
+      if (extraDelay > 0) {
+        await sleep(extraDelay);
+      }
       return apError(ctx, 504, "Gateway Timeout", ["Simulated Apaleo 504 timeout."], {
         scenarioApplied: "timeout",
       });
     }
 
+    const methodNotAllowed = (allow: string) =>
+      apError(
+        ctx,
+        405,
+        "Method Not Allowed",
+        [`HTTP method ${request.method} is not allowed for ${path}. Allowed: ${allow}.`],
+        { headers: { Allow: allow } },
+      );
+
     // 1. GET /booking/v1/offers
-    if (request.method === "GET" && path === "/booking/v1/offers") {
+    if (path === "/booking/v1/offers") {
+      if (request.method !== "GET") return methodNotAllowed("GET, OPTIONS");
       const propertyId = (url.searchParams.get("propertyId")?.trim() || "MUC").toUpperCase();
       const arrival = url.searchParams.get("arrival")?.trim() ?? "";
       const departure = url.searchParams.get("departure")?.trim() ?? "";
@@ -383,7 +426,8 @@ export function createApaleoHandler(options: ApaleoAdapterOptions) {
     }
 
     // 2. POST /booking/v1/bookings
-    if (request.method === "POST" && path === "/booking/v1/bookings") {
+    if (path === "/booking/v1/bookings") {
+      if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS");
       const parsedBody = await readLimitedJsonBody<{
         booker?: { firstName?: string; lastName?: string; email?: string };
         reservations?: Array<{
@@ -484,8 +528,9 @@ export function createApaleoHandler(options: ApaleoAdapterOptions) {
     }
 
     // 3. GET /booking/v1/reservations/{id}
-    const getResMatch = request.method === "GET" ? /^\/booking\/v1\/reservations\/([^/]+)$/.exec(path) : null;
+    const getResMatch = /^\/booking\/v1\/reservations\/([^/]+)$/.exec(path);
     if (getResMatch) {
+      if (request.method !== "GET") return methodNotAllowed("GET, OPTIONS");
       const id = safeDecodePathSegment(getResMatch[1]!);
       if (id === null) {
         return apError(ctx, 400, "Validation Error", ["Malformed URL-encoded reservation ID."]);
@@ -500,8 +545,9 @@ export function createApaleoHandler(options: ApaleoAdapterOptions) {
     }
 
     // 4. GET /finance/v1/folios/{id}
-    const folioMatch = request.method === "GET" ? /^\/finance\/v1\/folios\/([^/]+)$/.exec(path) : null;
+    const folioMatch = /^\/finance\/v1\/folios\/([^/]+)$/.exec(path);
     if (folioMatch) {
+      if (request.method !== "GET") return methodNotAllowed("GET, OPTIONS");
       const folioId = safeDecodePathSegment(folioMatch[1]!);
       if (folioId === null) {
         return apError(ctx, 400, "Validation Error", ["Malformed URL-encoded folio ID."]);
@@ -536,9 +582,9 @@ export function createApaleoHandler(options: ApaleoAdapterOptions) {
     }
 
     // 5. PUT /booking/v1/reservation-actions/{id}/cancel
-    const cancelMatch =
-      request.method === "PUT" ? /^\/booking\/v1\/reservation-actions\/([^/]+)\/cancel$/.exec(path) : null;
+    const cancelMatch = /^\/booking\/v1\/reservation-actions\/([^/]+)\/cancel$/.exec(path);
     if (cancelMatch) {
+      if (request.method !== "PUT") return methodNotAllowed("PUT, OPTIONS");
       const id = safeDecodePathSegment(cancelMatch[1]!);
       if (id === null) {
         return apError(ctx, 400, "Validation Error", ["Malformed URL-encoded reservation ID."]);

@@ -1,13 +1,14 @@
 import {
-  MAX_LATENCY_MS,
   MAX_REQUEST_BODY_BYTES,
   addDays,
   applyPercentMinor,
   buildPreflightResponse,
+  computeTimeoutExtraDelayMs,
   createPrng,
   diffNights,
   formatMinorUnits,
   hashStringToSeed,
+  invalidScenarioResponse,
   jsonResponse,
   parseIsoDate,
   parseMockControlHeaders,
@@ -33,6 +34,7 @@ export interface HotelbedsAdapterOptions {
   sessionStore: SessionStore;
   rateLimitPerMinute?: number;
   now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
 }
 
 interface HotelbedsCtx {
@@ -41,6 +43,7 @@ interface HotelbedsCtx {
   path: string;
   control: MockControlHeaders;
   appliedLatencyMs: number;
+  sleep: (ms: number) => Promise<void>;
   sessionId: string;
   rateLimit: RateLimitState;
   nowMs: number;
@@ -365,10 +368,9 @@ async function handleAvailability(ctx: HotelbedsCtx): Promise<Response> {
     });
   }
   if (selected.some((h) => h.magic === "timeout")) {
-    const targetDelay = Math.min(ctx.control.latencyMs || 3500, MAX_LATENCY_MS);
-    const extraDelay = Math.max(0, targetDelay - ctx.appliedLatencyMs);
+    const extraDelay = computeTimeoutExtraDelayMs(ctx.control, ctx.appliedLatencyMs);
     if (extraDelay > 0) {
-      await sleepMs(extraDelay);
+      await ctx.sleep(extraDelay);
     }
     return hbError(ctx, 504, "TIMEOUT", "Simulated Hotelbeds upstream timeout.", {
       scenarioApplied: "magic:timeout",
@@ -784,6 +786,7 @@ async function handleCancelBooking(ctx: HotelbedsCtx, reference: string): Promis
 export function createHotelbedsHandler(options: HotelbedsAdapterOptions) {
   const rateLimitPerMinute = options.rateLimitPerMinute ?? 300;
   const nowFn = options.now ?? (() => Date.now());
+  const sleep = options.sleep ?? sleepMs;
 
   return async function handleHotelbedsRequest(request: Request): Promise<Response> {
     if (request.method === "OPTIONS") {
@@ -794,6 +797,13 @@ export function createHotelbedsHandler(options: HotelbedsAdapterOptions) {
     const url = new URL(request.url);
     const path = normalizeHbPath(url.pathname);
     const control = parseMockControlHeaders(request.headers);
+
+    if (control.invalidScenario) {
+      return invalidScenarioResponse(control.invalidScenario, {
+        provider: "hotelbeds",
+        providerVersion: "1.0",
+      });
+    }
 
     const auth = await verifyHotelbedsAuth(request.headers, {
       authMode: control.authMode,
@@ -830,6 +840,7 @@ export function createHotelbedsHandler(options: HotelbedsAdapterOptions) {
       path,
       control,
       appliedLatencyMs: 0,
+      sleep,
       sessionId,
       rateLimit,
       nowMs,
@@ -844,7 +855,7 @@ export function createHotelbedsHandler(options: HotelbedsAdapterOptions) {
     }
 
     if (control.latencyMs > 0) {
-      await sleepMs(control.latencyMs);
+      await sleep(control.latencyMs);
       ctx.appliedLatencyMs = control.latencyMs;
     }
 
@@ -860,23 +871,42 @@ export function createHotelbedsHandler(options: HotelbedsAdapterOptions) {
       });
     }
     if (control.scenario === "timeout") {
+      const extraDelay = computeTimeoutExtraDelayMs(control, ctx.appliedLatencyMs);
+      if (extraDelay > 0) {
+        await sleep(extraDelay);
+      }
       return hbError(ctx, 504, "TIMEOUT", "Simulated Hotelbeds 504 timeout.", {
         scenarioApplied: "timeout",
       });
     }
 
-    if (request.method === "POST" && path === "/hotel-api/1.0/hotels") {
+    const methodNotAllowed = (allow: string) =>
+      hbError(
+        ctx,
+        405,
+        "METHOD_NOT_ALLOWED",
+        `HTTP method ${request.method} is not allowed for ${path}. Allowed: ${allow}.`,
+        { headers: { Allow: allow } },
+      );
+
+    if (path === "/hotel-api/1.0/hotels") {
+      if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS");
       return handleAvailability(ctx);
     }
-    if (request.method === "POST" && path === "/hotel-api/1.0/checkrates") {
+    if (path === "/hotel-api/1.0/checkrates") {
+      if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS");
       return handleCheckRates(ctx);
     }
-    if (request.method === "POST" && path === "/hotel-api/1.0/bookings") {
+    if (path === "/hotel-api/1.0/bookings") {
+      if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS");
       return handleCreateBooking(ctx);
     }
 
     const bookingMatch = /^\/hotel-api\/1\.0\/bookings\/([^/]+)$/.exec(path);
-    if (bookingMatch && (request.method === "GET" || request.method === "DELETE")) {
+    if (bookingMatch) {
+      if (request.method !== "GET" && request.method !== "DELETE") {
+        return methodNotAllowed("GET, DELETE, OPTIONS");
+      }
       const reference = safeDecodePathSegment(bookingMatch[1]!);
       if (reference === null) {
         return hbError(ctx, 400, "INVALID_DATA", "Malformed URL-encoded booking reference.");

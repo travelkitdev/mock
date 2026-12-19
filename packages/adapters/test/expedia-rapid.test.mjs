@@ -510,4 +510,112 @@ test("Expedia Rapid content emits Rapid amenity IDs (not OTA HAC codes) and mock
     (a) => `${a.otaTable}:${a.otaCode}`,
   );
   assert.equal(new Set(compositeKeys).size, compositeKeys.length);
+
+  // Rate-level meal-plan amenities use tk_synthetic_* IDs (not unverified numeric "2101"/"2102")
+  const rates = body["10001"].rates;
+  assert.equal(rates["201"].amenities.tk_synthetic_room_only?.name, "Room Only");
+  assert.equal(rates["202"].amenities.tk_synthetic_breakfast?.name, "Bed and Breakfast");
+  assert.equal(rates["201"].amenities["2101"], undefined);
+  assert.equal(rates["202"].amenities["2102"], undefined);
+
+  const availRes = await handler(
+    new Request(makeAvailabilityUrl(), { headers: await signedHeaders() }),
+  );
+  const availBody = await availRes.json();
+  const availRates = availBody[0].rooms[0].rates;
+  assert.equal(availRates[0].amenities.tk_synthetic_room_only?.name, "Room Only");
+  assert.equal(availRates[1].amenities.tk_synthetic_breakfast?.name, "Bed and Breakfast");
+  assert.equal(availRates[0].amenities["2101"], undefined);
+  assert.equal(availRates[1].amenities["2102"], undefined);
+});
+
+test("Expedia Rapid contract fixes: offending header fields, helpful 401 hint, deduplicated checkout field, and deterministic seeded tokens", async () => {
+  const handler = createExpediaRapidHandler({
+    sessionStore: new InMemorySessionStore(),
+    now: () => FIXED_NOW_MS,
+  });
+
+  // 1. Missing Authorization 401 includes EAN scheme and demo credential hints
+  const rUnauth = await handler(new Request(makeAvailabilityUrl(), { headers: { Accept: "application/json" } }));
+  assert.equal(rUnauth.status, 401);
+  const unauthBody = await rUnauth.json();
+  assert.match(unauthBody.message, /EAN apikey=/);
+  assert.match(unauthBody.message, /tk_demo_key/);
+  assert.match(unauthBody.message, /tk_demo_secret/);
+
+  // 2. Missing Customer-Ip reports Customer-Ip (NOT Authorization) in fields
+  const hNoIp = await signedHeaders();
+  delete hNoIp["Customer-Ip"];
+  const rNoIp = await handler(new Request(makeAvailabilityUrl(), { headers: hNoIp }));
+  assert.equal(rNoIp.status, 400);
+  const noIpBody = await rNoIp.json();
+  assert.deepEqual(noIpBody.fields, [{ name: "Customer-Ip", type: "header" }]);
+
+  // 3. Invalid Accept header reports Accept (NOT Authorization) in fields
+  const rBadAccept = await handler(
+    new Request(makeAvailabilityUrl(), { headers: await signedHeaders({ Accept: "text/plain" }) }),
+  );
+  assert.equal(rBadAccept.status, 400);
+  const badAcceptBody = await rBadAccept.json();
+  assert.deepEqual(badAcceptBody.fields, [{ name: "Accept", type: "header" }]);
+
+  // 4. Missing query params do NOT duplicate 'checkout' in validation fields
+  const rMissingParams = await handler(
+    new Request(`${BASE}/v3/properties/availability`, { headers: await signedHeaders() }),
+  );
+  assert.equal(rMissingParams.status, 400);
+  const missingBody = await rMissingParams.json();
+  const checkoutEntries = missingBody.fields.filter((f) => f.name === "checkout");
+  assert.equal(checkoutEntries.length, 1, `expected checkout once, got: ${JSON.stringify(missingBody.fields)}`);
+
+  // 5. X-TravelKit-Seed derives deterministic price_check, book, and retrieve tokens across runs
+  const seededFlow = async (sessionName) => {
+    const seededHeaders = await signedHeaders({
+      "X-TravelKit-Seed": "777",
+      "X-TravelKit-Session": sessionName,
+      "Content-Type": "application/json",
+    });
+    const aRes = await handler(new Request(makeAvailabilityUrl(), { headers: seededHeaders }));
+    assert.equal(aRes.status, 200);
+    const aJson = await aRes.json();
+    const pcHref = Object.values(aJson[0].rooms[0].rates[0].bed_groups)[0].links.price_check.href;
+
+    const pcRes = await handler(new Request(`${BASE}${pcHref}`, { headers: seededHeaders }));
+    assert.equal(pcRes.status, 200);
+    const pcJson = await pcRes.json();
+    const bookHref = pcJson.links.book.href;
+
+    const bkRes = await handler(
+      new Request(`${BASE}${bookHref}`, {
+        method: "POST",
+        headers: seededHeaders,
+        body: JSON.stringify({
+          affiliate_reference_id: "SEED-REF-1",
+          email: "ada@example.com",
+          rooms: [{ given_name: "Ada", family_name: "Lovelace" }],
+          payments: [{ type: "affiliate_collect" }],
+        }),
+      }),
+    );
+    assert.equal(bkRes.status, 201);
+    const bkJson = await bkRes.json();
+    return { aJson, pcJson, bkJson };
+  };
+
+  const run1 = await seededFlow("seed-session-a");
+  const run2 = await seededFlow("seed-session-b");
+  assert.deepEqual(run1.aJson, run2.aJson, "seeded availability must be byte-identical including price_check tokens");
+  assert.deepEqual(run1.pcJson, run2.pcJson, "seeded price check must be byte-identical including book token");
+  assert.deepEqual(run1.bkJson, run2.bkJson, "seeded itinerary create must be byte-identical including retrieve token");
+
+  // 6. Without X-TravelKit-Seed, tokens remain random across requests
+  const unseeded1 = await (
+    await handler(new Request(makeAvailabilityUrl(), { headers: await signedHeaders() }))
+  ).json();
+  const unseeded2 = await (
+    await handler(new Request(makeAvailabilityUrl(), { headers: await signedHeaders() }))
+  ).json();
+  const tok1 = Object.values(unseeded1[0].rooms[0].rates[0].bed_groups)[0].links.price_check.href;
+  const tok2 = Object.values(unseeded2[0].rooms[0].rates[0].bed_groups)[0].links.price_check.href;
+  assert.notEqual(tok1, tok2, "unseeded availability should continue generating random tokens");
 });

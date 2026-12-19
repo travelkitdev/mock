@@ -5,10 +5,12 @@ import {
   MAX_REQUEST_BODY_BYTES,
   applyPercentMinor,
   buildPreflightResponse,
+  computeTimeoutExtraDelayMs,
   createPrng,
   diffNights,
   formatMinorUnits,
   hashStringToSeed,
+  invalidScenarioResponse,
   isSupportedCurrency,
   jsonResponse,
   mintSignedDemoToken,
@@ -43,6 +45,7 @@ export interface AvisBudgetAdapterOptions {
   sessionStore: SessionStore;
   rateLimitPerMinute?: number;
   now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
 }
 
 interface AbgCtx {
@@ -720,6 +723,7 @@ async function handleCancelReservation(ctx: AbgCtx, confirmationNumber: string):
 export function createAvisBudgetHandler(options: AvisBudgetAdapterOptions) {
   const rateLimitPerMinute = options.rateLimitPerMinute ?? 300;
   const nowFn = options.now ?? (() => Date.now());
+  const sleep = options.sleep ?? sleepMs;
 
   return async function handleAvisBudgetRequest(request: Request): Promise<Response> {
     if (request.method === "OPTIONS") return buildPreflightResponse();
@@ -729,7 +733,34 @@ export function createAvisBudgetHandler(options: AvisBudgetAdapterOptions) {
     const path = normalizeAbgPath(url.pathname);
     const control = parseMockControlHeaders(request.headers);
 
-    if (request.method === "POST" && path === "/oauth/token/v2") {
+    if (control.invalidScenario) {
+      return invalidScenarioResponse(control.invalidScenario, {
+        provider: "avis-budget",
+        providerVersion: "v2",
+      });
+    }
+
+    if (path === "/oauth/token/v2") {
+      if (request.method !== "POST") {
+        return jsonResponse(
+          {
+            status: {
+              errors: [
+                {
+                  code: "METHOD_NOT_ALLOWED",
+                  message: `HTTP method ${request.method} is not allowed for ${path}. Allowed: POST, OPTIONS.`,
+                },
+              ],
+            },
+          },
+          {
+            status: 405,
+            provider: "avis-budget",
+            providerVersion: "v2",
+            headers: { Allow: "POST, OPTIONS" },
+          },
+        );
+      }
       return handleOAuth(request, options.sessionStore, control, rateLimitPerMinute, nowMs);
     }
 
@@ -766,7 +797,11 @@ export function createAvisBudgetHandler(options: AvisBudgetAdapterOptions) {
       });
     }
 
-    if (control.latencyMs > 0) await sleepMs(control.latencyMs);
+    let appliedLatencyMs = 0;
+    if (control.latencyMs > 0) {
+      await sleep(control.latencyMs);
+      appliedLatencyMs = control.latencyMs;
+    }
 
     if (control.scenario === "rate-limit") {
       return abgError(ctx, 429, "RATE_LIMIT_EXCEEDED", "Rate limit exceeded.", {
@@ -780,29 +815,48 @@ export function createAvisBudgetHandler(options: AvisBudgetAdapterOptions) {
       });
     }
     if (control.scenario === "timeout") {
+      const extraDelay = computeTimeoutExtraDelayMs(control, appliedLatencyMs);
+      if (extraDelay > 0) {
+        await sleep(extraDelay);
+      }
       return abgError(ctx, 504, "GATEWAY_TIMEOUT", "Simulated Avis Budget gateway timeout.", {
         scenarioApplied: "timeout",
       });
     }
 
-    if (request.method === "GET" && path === "/cars/locations/v2/keyword") {
+    const methodNotAllowed = (allow: string) =>
+      abgError(
+        ctx,
+        405,
+        "METHOD_NOT_ALLOWED",
+        `HTTP method ${request.method} is not allowed for ${path}. Allowed: ${allow}.`,
+        { headers: { Allow: allow } },
+      );
+
+    if (path === "/cars/locations/v2/keyword") {
+      if (request.method !== "GET") return methodNotAllowed("GET, OPTIONS");
       return handleLocations(ctx);
     }
-    if (request.method === "GET" && path === "/cars/catalog/v2/vehicles") {
+    if (path === "/cars/catalog/v2/vehicles") {
+      if (request.method !== "GET") return methodNotAllowed("GET, OPTIONS");
       return handleVehicleSearch(ctx);
     }
-    if (request.method === "POST" && path === "/cars/reservation/v2") {
+    if (path === "/cars/reservation/v2") {
+      if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS");
       return handleCreateReservation(ctx);
     }
 
     const resMatch = /^\/cars\/reservation\/v2\/([^/]+)$/.exec(path);
     if (resMatch) {
+      if (request.method !== "GET" && request.method !== "DELETE") {
+        return methodNotAllowed("GET, DELETE, OPTIONS");
+      }
       const confirmationNumber = safeDecodePathSegment(resMatch[1]!);
       if (confirmationNumber === null) {
         return abgError(ctx, 400, "INVALID_INPUT", "Malformed URL-encoded confirmation number.");
       }
       if (request.method === "GET") return handleGetReservation(ctx, confirmationNumber);
-      if (request.method === "DELETE") return handleCancelReservation(ctx, confirmationNumber);
+      return handleCancelReservation(ctx, confirmationNumber);
     }
 
     return abgError(

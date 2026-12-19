@@ -5,8 +5,9 @@ Build and CI-test your integration before commercial contracts close — then ce
 
 > **Independent developer sandboxes:** These unofficial simulations are built independently by TravelKit from publicly accessible documentation and general travel-industry API specifications (without redistributing partner-gated or NDA-protected materials) and are **not affiliated with, sponsored by, or endorsed by** Expedia Group, Duffel, Hotelbeds, Booking.com, GetYourGuide, Apaleo, Airwallex, Rail Europe, or Avis Budget Group. Provider names and trademarks belong to their respective owners. Always verify against each provider's official certification environment before production launch.
 
+- **Runtime Requirement:** **Node.js >= 22.12.0** (for `@travelkit/mock-cli`, local development, and offline tests)
 - Interactive playgrounds & documentation: [travelkit.dev/mock](https://travelkit.dev/mock)
-- Live headless endpoint: [mock.travelkit.dev](https://mock.travelkit.dev) ([`llms.txt`](https://mock.travelkit.dev/llms.txt))
+- Live headless endpoint: [mock.travelkit.dev](https://mock.travelkit.dev) ([`openapi.json`](https://mock.travelkit.dev/openapi.json) · [`index.json`](https://mock.travelkit.dev/index.json) · [`llms.txt`](https://mock.travelkit.dev/llms.txt))
 - Travel API directory: [travelkit.dev/apis](https://travelkit.dev/apis)
 - Sibling repos: [`travelkitdev/mcp`](https://github.com/travelkitdev/mcp) · [`travelkitdev/skills`](https://github.com/travelkitdev/skills) · [`travelkitdev/examples`](https://github.com/travelkitdev/examples) · [`travelkitdev/community`](https://github.com/travelkitdev/community)
 
@@ -24,7 +25,7 @@ Build and CI-test your integration before commercial contracts close — then ce
 | **Expedia Rapid v3** | Lodging OTA | `https://mock.travelkit.dev/expedia-rapid` | `Authorization: EAN apikey=tk_demo_key,signature=SHA512(...),timestamp=...` |
 | **Duffel Air v2** | Flights NDC | `https://mock.travelkit.dev/duffel` | `Authorization: Bearer duffel_test_tk_demo` + `Duffel-Version: v2` |
 | **Hotelbeds 1.0** | Bedbank B2B | `https://mock.travelkit.dev/hotelbeds` | `Api-key: tk_hb_demo_key` + `X-Signature: SHA256(...)` |
-| **Booking.com Demand v3.1 (legacy contract-shaped)** (live API is v3.3; official sandbox docs reference 3.2/3.3) | Lodging Affiliate | `https://mock.travelkit.dev/booking-com` (`/3.1/*`) | `Authorization: Bearer tk_bk_demo_token` + `X-Affiliate-Id: 123456` |
+| **Booking.com Demand v3.1 / v3.3** | Lodging Affiliate | `https://mock.travelkit.dev/booking-com` (`/3.1/*`, `/3.3/*`, `/demand/v3.{1,3}/*`) | `Authorization: Bearer tk_bk_demo_token` + `X-Affiliate-Id: 123456` |
 | **GetYourGuide Partner v1** | Tours & Activities | `https://mock.travelkit.dev/getyourguide` | `X-Access-Token: tk_gyg_demo_token` |
 | **Apaleo PMS v1** | Hospitality PMS | `https://mock.travelkit.dev/apaleo` | OAuth2 `client_credentials` (`POST /connect/token`; live uses `identity.apaleo.com`) → Bearer token |
 | **Airwallex Issuing v1** | Travel VCC Payments | `https://mock.travelkit.dev/airwallex` | `POST /api/v1/authentication/login` → Bearer token |
@@ -32,6 +33,15 @@ Build and CI-test your integration before commercial contracts close — then ce
 | **Avis Budget Cars v2** | Car Rental (ACRISS) | `https://mock.travelkit.dev/avis-budget` | OAuth2 `POST /oauth/token/v2` → Bearer + `client_id: tk_abg_demo_client` |
 
 Plus **Signed Webhook Simulator** (`GET /_webhooks/events`, `POST /_webhooks/preview`) with HMAC-SHA256 verification, duplicate-delivery idempotency testing (`--duplicate` across all 6 webhook providers), and 300-second cryptographic timestamp replay checks for timestamped signing schemes (`expedia-rapid`, `duffel`, `airwallex`; `hotelbeds`, `apaleo`, and `avis-budget` sign the raw body without a timestamp header). **Never send real production webhook secrets to `POST /_webhooks/preview`** — use synthetic demo secrets only.
+
+### Static Discovery & OpenAPI 3.1.0 (Unauthenticated)
+
+Every deployed instance (`https://mock.travelkit.dev` and local `@travelkit/mock-cli`) exposes unauthenticated machine-readable discovery endpoints:
+
+- **`GET /openapi.json`**: Full OpenAPI 3.1.0 specification covering all 9 mock providers, paths, methods, auth schemes, control headers, and status codes.
+- **`GET /{provider}/_endpoints`** (for example `/duffel/_endpoints`, `/expedia-rapid/_endpoints`, `/booking-com/_endpoints`): Unauthenticated per-provider discovery returning supported version(s), auth scheme, demo credentials, supported endpoints, magic fixtures, control headers, and coverage/limitations notes.
+- **`GET /index.json`** (and `GET /` with `Accept: application/json`): Enriched catalog manifest including `openapiUrl`, session TTL/isolation metadata, rate limits, `controlHeaders`, `validScenarios`, and per-provider `docsUrl`, `playgroundUrl`, `endpointsUrl`, `authScheme`, `demoAuthHint`, and `supportedOperations`.
+- **`GET /llms.txt`**: Concise Markdown discovery summary for LLM agents.
 
 ### Offline Unit / CI Testing (Zero Network)
 
@@ -43,6 +53,8 @@ const res = await mockFetch("https://mock.travelkit.dev/expedia-rapid/v3/propert
 ```
 
 ### Local CLI (`@travelkit/mock-cli`)
+
+Requires **Node.js >= 22.12.0**.
 
 ```bash
 # Start all 9 contract-shaped sandboxes locally on http://127.0.0.1:4010
@@ -62,6 +74,9 @@ npx @travelkit/mock-cli webhook \
 - **Mock Base URL:** `https://mock.travelkit.dev/expedia-rapid`
 - **Production Base URL:** `https://api.ean.com`
 - **Demo Credentials:** `apikey=tk_demo_key`, `secret=tk_demo_secret` (or any `tk_<name>` with secret `tk_<name>_secret`). In the default `strict` auth mode, non-demo keys are refused by design (`X-TravelKit-Auth-Mode: permissive` bypasses credential checks for local/CI convenience — never send real provider keys in either mode).
+- **Idempotent Booking Replay:** Replaying `POST /v3/itineraries` with the exact same booking `token` and the same `affiliate_reference_id` returns HTTP `201` with the original `itinerary_id` and `retrieve`/`cancel` links (safe network-retry idempotency). Reusing an existing `affiliate_reference_id` with a different booking token returns `409 duplicate_affiliate_reference_id`; reusing a consumed booking token with a different `affiliate_reference_id` returns `409 token_already_used`.
+- **Deterministic Seeded Tokens:** Passing `X-TravelKit-Seed: <int>` derives `price_check`, `book`, and `retrieve` tokens deterministically from the seed and shopping/booking parameters so repeated runs produce identical payloads and links. Omit `X-TravelKit-Seed` for random per-call tokens.
+- **Booking.com v3.1 & v3.3 Compatibility:** Booking.com routes accept `/3.1/*`, `/3.3/*`, `/demand/v3.1/*`, and `/demand/v3.3/*` and validate optional `booker` (`country`, `platform`) and `guests.number_of_rooms` fields when provided, scaling synthetic availability/order pricing by room count.
 
 ```bash
 TS=$(date +%s)
@@ -97,12 +112,13 @@ curl -G "https://mock.travelkit.dev/expedia-rapid/v3/properties/availability" \
 ### Control Headers (CI/CD)
 
 - `X-TravelKit-Scenario`:
-  - **All 9 providers (global short-circuits):** `rate-limit` (`429`), `timeout` (`504`), `upstream-500` (`500`)
+  - **All 9 providers (global short-circuits):** `rate-limit` (`429`), `timeout` (`504`, applies a realistic `3500`ms default delay unless `X-TravelKit-Latency` is explicitly set — pass `X-TravelKit-Latency: 0` for instant CI tests), `upstream-500` (`500`)
   - **Flow-specific scenarios:** `happy-path`, `empty-result` (search/availability), `price-changed` & `sold-out` (reprice/book), `token-expired` (quote/cart/offer lookup), `payment-failed` (checkout/authorization)
-- `X-TravelKit-Seed`: deterministic integer seed
-- `X-TravelKit-Latency`: simulated delay in ms (`0–5000`, applied after authentication and rate-limit checks; total artificial delay per request is capped at `5000` ms)
-- `X-TravelKit-Session`: stateful session ID (`1–64` chars matching `[a-zA-Z0-9._-]`, cannot start with reserved prefix `ip-`; defaults to an HMAC-scoped anonymous session per IP on `mock.travelkit.dev`). **Session IDs are not authentication and never carry real PII or production credentials.** Sessions are keyed by the exact ID string — callers reusing common names such as `test` share both the same Durable Object state and the 120 req/min per-session rate-limit bucket, so generate a unique random UUID or CI run prefix (for example `ci-run-8421-<uuid>`) per test run. Note that omitted headers fall back to an HMAC-scoped per-IP session, which may be shared by callers behind the same corporate NAT.
-- `X-TravelKit-Auth-Mode`: `strict` (default; refuses non-demo credentials) | `permissive` (bypasses auth signature/token checks for local/CI convenience; never send real provider keys)
+  - **Validation:** Unrecognized `X-TravelKit-Scenario` values are rejected with HTTP `400` (`type: "invalid_scenario"`) listing `validScenarios`.
+- `X-TravelKit-Seed`: deterministic integer seed (produces repeatable pricing and deterministic Expedia `price_check`/`book`/`retrieve` tokens)
+- `X-TravelKit-Latency`: simulated delay in ms (`0–5000`, applied after authentication and rate-limit checks; total artificial delay per request is capped at `5000` ms; pass `0` to skip the default 3500ms timeout delay)
+- `X-TravelKit-Session`: stateful session ID (`1–64` chars matching `[a-zA-Z0-9._-]`, cannot start with reserved prefix `ip-`; defaults to an HMAC-scoped anonymous session per IP on `mock.travelkit.dev`, with IPv6 normalized to `/64`). **Session IDs are not authentication and never carry real PII or production credentials.** Sessions are keyed by the exact ID string — callers reusing common names such as `test` share both the same Durable Object state and the 120 req/min per-session rate-limit bucket, so generate a unique random UUID or CI run prefix (for example `ci-run-8421-<uuid>`) per test run. Note that omitted headers fall back to an HMAC-scoped per-IP session, which may be shared by callers behind the same corporate NAT.
+- `X-TravelKit-Auth-Mode`: `strict` (default; enforces provider cryptographic signatures/tokens and refuses non-demo credentials) | `permissive` (bypasses auth signature/token checks for quick local/CI prototyping without constructing provider signatures — never send real provider keys in either mode)
 
 ### Rate Limits on `mock.travelkit.dev`
 
@@ -117,7 +133,7 @@ For high-throughput CI test suites, run all 9 sandboxes locally with `npx @trave
 
 ## Local Development
 
-`packages/core/src/datasets.generated.ts` is pre-committed, so a clean clone builds and tests with zero sibling repositories:
+Requires **Node.js >= 22.12.0** and `pnpm`. `packages/core/src/datasets.generated.ts` is pre-committed, so a clean clone builds and tests with zero sibling repositories:
 
 ```bash
 pnpm install

@@ -27,6 +27,7 @@ export const CORS_ALLOW_HEADERS = [
 ].join(", ");
 
 export const CORS_EXPOSE_HEADERS = [
+  "Allow",
   "Link",
   "Rate-Limit-Limit",
   "Rate-Limit-Remaining",

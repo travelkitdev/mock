@@ -524,3 +524,18 @@ export const BOARD_BB = BOARD_TYPES.find((b) => b.code === "BB") ?? {
   name: "Bed and Breakfast",
   mealsIncluded: ["breakfast"],
 };
+
+/**
+ * Rate-level meal-plan amenities in Expedia Rapid also use Expedia's proprietary numeric
+ * reference IDs (fetched from Rapid Content References). Rather than emitting unverified numeric
+ * IDs, use explicitly prefixed TravelKit synthetic demo IDs consistent with PROPERTY_AMENITIES_DEFAULT.
+ */
+export const RATE_AMENITY_ROOM_ONLY: RapidAmenityFixture = {
+  id: "tk_synthetic_room_only",
+  name: BOARD_RO.name,
+};
+
+export const RATE_AMENITY_BREAKFAST: RapidAmenityFixture = {
+  id: "tk_synthetic_breakfast",
+  name: BOARD_BB.name,
+};

@@ -3,17 +3,25 @@ import test from "node:test";
 import {
   COUNTRIES,
   CURRENCIES,
+  DEFAULT_TIMEOUT_SCENARIO_DELAY_MS,
   InMemorySessionStore,
+  KNOWN_SCENARIOS,
   MAX_IDEMPOTENCY_KEY_LENGTH,
   MAX_STORAGE_KEY_BYTES,
   MAX_STORAGE_VALUE_BYTES,
   StorageValueTooLargeError,
+  computeTimeoutExtraDelayMs,
   createPrng,
   diffNights,
+  formatIsoDurationMinutes,
   formatMinorUnits,
+  formatWallClockInZone,
+  getTimeZoneOffsetMinutes,
   hashStringToSeed,
   jsonResponse,
   normalizeIpForRateLimit,
+  parseIsoDurationMinutes,
+  parseMockControlHeaders,
   readLimitedBody,
   readLimitedJsonBody,
   safeDecodePathSegment,
@@ -22,6 +30,7 @@ import {
   usdToMinorUnits,
   validateOptionalStorageKeyPart,
   validateStorageKeyPart,
+  zonedWallClockToUtcMs,
 } from "../dist/index.js";
 
 test("synced TravelKit reference datasets are populated", () => {
@@ -244,4 +253,50 @@ test("normalizeIpForRateLimit collapses IPv6 addresses to /64 and IPv4-mapped IP
   assert.equal(normalizeIpForRateLimit("::1"), "0:0:0:0::/64");
   assert.equal(normalizeIpForRateLimit("::ffff:198.51.100.42"), "198.51.100.42");
   assert.equal(normalizeIpForRateLimit("::ffff:c633:642a"), "198.51.100.42");
+});
+
+test("parseMockControlHeaders tracks invalidScenario and latencyExplicit, and computeTimeoutExtraDelayMs avoids double-sleep", () => {
+  const valid = parseMockControlHeaders(new Headers({ "X-TravelKit-Scenario": "timeout" }));
+  assert.equal(valid.scenario, "timeout");
+  assert.equal(valid.invalidScenario, null);
+  assert.equal(valid.latencyExplicit, false);
+  assert.equal(computeTimeoutExtraDelayMs(valid, 0), DEFAULT_TIMEOUT_SCENARIO_DELAY_MS);
+
+  const instant = parseMockControlHeaders(
+    new Headers({ "X-TravelKit-Scenario": "timeout", "X-TravelKit-Latency": "0" }),
+  );
+  assert.equal(instant.latencyExplicit, true);
+  assert.equal(instant.latencyMs, 0);
+  assert.equal(computeTimeoutExtraDelayMs(instant, 0), 0);
+
+  const custom = parseMockControlHeaders(
+    new Headers({ "X-TravelKit-Scenario": "timeout", "X-TravelKit-Latency": "60" }),
+  );
+  assert.equal(computeTimeoutExtraDelayMs(custom, 60), 0);
+
+  const bad = parseMockControlHeaders(new Headers({ "X-TravelKit-Scenario": "banana" }));
+  assert.equal(bad.scenario, null);
+  assert.equal(bad.invalidScenario, "banana");
+  assert.ok(KNOWN_SCENARIOS.includes("timeout"));
+});
+
+test("IANA timezone wall-clock conversion handles DST and overnight rollovers cleanly", () => {
+  // Winter IST (+03) -> LHR (+00): 2027-01-15 08:15 IST = 05:15Z, +245m = 09:20Z = 09:20 LHR
+  const depWinter = zonedWallClockToUtcMs("2027-01-15", 8, 15, 0, "Europe/Istanbul");
+  assert.equal(new Date(depWinter).toISOString(), "2027-01-15T05:15:00.000Z");
+  assert.equal(formatWallClockInZone(depWinter + 245 * 60_000, "Europe/London"), "2027-01-15T09:20:00");
+  assert.equal(getTimeZoneOffsetMinutes(depWinter, "Europe/London"), 0);
+
+  // Summer IST (+03) -> LHR (+01 BST): 2027-06-15 08:15 IST = 05:15Z, +245m = 09:20Z = 10:20 LHR
+  const depSummer = zonedWallClockToUtcMs("2027-06-15", 8, 15, 0, "Europe/Istanbul");
+  assert.equal(new Date(depSummer).toISOString(), "2027-06-15T05:15:00.000Z");
+  assert.equal(formatWallClockInZone(depSummer + 245 * 60_000, "Europe/London"), "2027-06-15T10:20:00");
+  assert.equal(getTimeZoneOffsetMinutes(depSummer, "Europe/London"), 60);
+
+  // Duration helpers round-trip
+  assert.equal(formatIsoDurationMinutes(245), "PT4H5M");
+  assert.equal(formatIsoDurationMinutes(120), "PT2H");
+  assert.equal(formatIsoDurationMinutes(45), "PT45M");
+  assert.equal(parseIsoDurationMinutes("PT4H5M"), 245);
+  assert.equal(parseIsoDurationMinutes("PT7H10M"), 430);
 });

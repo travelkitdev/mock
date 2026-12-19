@@ -4,7 +4,7 @@ This repository follows the organization-wide [TravelKit Security Policy](https:
 
 ## Reporting a Vulnerability
 
-Please do **not** open a public GitHub issue for suspected security vulnerabilities (such as rate-limit bypasses, Durable Object exhaustion, signature validation flaws, or XSS on hosted endpoints). Report them privately to **hello@travelkit.dev** or via GitHub Security Advisories on this repository.
+Please do **not** open a public GitHub issue for suspected security vulnerabilities (such as rate-limit bypasses, Durable Object exhaustion, signature validation flaws, or XSS on hosted endpoints). Report them privately to **security@travelkit.dev** (general fallback: **hello@travelkit.dev**) or via GitHub Security Advisories on this repository.
 
 ## Safety Notice
 

@@ -28,6 +28,21 @@ import {
   BOOKING_DEMO_TOKEN,
   createBookingComHandler,
 } from "./booking-com/index.js";
+import {
+  ALL_PROVIDER_IDS,
+  API_PAGE_SLUGS,
+  CONTROL_HEADERS,
+  CONTROL_HEADER_DOCS,
+  PROVIDER_DISCOVERY_SPECS,
+  buildOpenApiDocument,
+  buildProviderCatalogIndex,
+  buildProviderEndpointsDoc,
+  getProviderDiscoverySpec,
+  isMockProviderId,
+  type MockProviderId,
+  type ProviderDiscoverySpec,
+  type ProviderEndpointSpec,
+} from "./discovery.js";
 import { DUFFEL_DEMO_TOKEN, createDuffelHandler } from "./duffel/index.js";
 import {
   DEMO_API_KEY as EXPEDIA_DEMO_API_KEY,
@@ -79,10 +94,14 @@ export {
   AIRWALLEX_DEMO_CLIENT_ID,
   AIRWALLEX_DEMO_TEST_CVV,
   AIRWALLEX_DEMO_TEST_PANS,
+  ALL_PROVIDER_IDS,
   APALEO_DEMO_CLIENT_ID,
   APALEO_DEMO_CLIENT_SECRET,
+  API_PAGE_SLUGS,
   BOOKING_DEMO_AFFILIATE_ID,
   BOOKING_DEMO_TOKEN,
+  CONTROL_HEADERS,
+  CONTROL_HEADER_DOCS,
   DUFFEL_DEMO_TOKEN,
   ERA_DEMO_CLIENT_ID,
   ERA_DEMO_CLIENT_SECRET,
@@ -92,8 +111,12 @@ export {
   GYG_DEMO_TOKEN,
   HOTELBEDS_DEMO_API_KEY,
   HOTELBEDS_DEMO_SECRET,
+  PROVIDER_DISCOVERY_SPECS,
   WEBHOOK_EVENT_SPECS,
   WEBHOOK_PROVIDERS,
+  buildOpenApiDocument,
+  buildProviderCatalogIndex,
+  buildProviderEndpointsDoc,
   createAirwallexHandler,
   createApaleoHandler,
   createAvisBudgetHandler,
@@ -106,139 +129,28 @@ export {
   createHotelbedsSignature,
   createRailEuropeHandler,
   generateSignedWebhookEvent,
+  getProviderDiscoverySpec,
   getSupportedWebhookEventTypes,
+  isMockProviderId,
   isSupportedWebhookEventType,
   isWebhookProvider,
   verifyWebhookSignature,
 };
 
-export type { WebhookProvider, WebhookProviderId };
-
-export type MockProviderId =
-  | "expedia-rapid"
-  | "duffel"
-  | "hotelbeds"
-  | "booking-com"
-  | "getyourguide"
-  | "apaleo"
-  | "airwallex"
-  | "rail-europe"
-  | "avis-budget";
-
-export const ALL_PROVIDER_IDS: readonly MockProviderId[] = [
-  "expedia-rapid",
-  "duffel",
-  "hotelbeds",
-  "booking-com",
-  "getyourguide",
-  "apaleo",
-  "airwallex",
-  "rail-europe",
-  "avis-budget",
-];
-
-export function buildProviderCatalogIndex(baseOrigin = "https://mock.travelkit.dev") {
-  const cleanOrigin = baseOrigin.replace(/\/+$/, "");
-  return {
-    service: "TravelKit Mock Platform",
-    domain: "mock.travelkit.dev",
-    docs: "https://travelkit.dev/mock",
-    webhooks: {
-      events: `${cleanOrigin}/_webhooks/events`,
-      preview: `${cleanOrigin}/_webhooks/preview`,
-    },
-    notice:
-      "All responses are synthetic mock data for travel API integration and CI/CD testing. Never send real provider credentials.",
-    disclaimer:
-      "Independent, unofficial contract-shaped developer sandboxes built by TravelKit (Bobin Technology) — not affiliated with, sponsored by, or endorsed by Expedia Group, Duffel, Hotelbeds, Booking.com, GetYourGuide, Apaleo, Airwallex, Rail Europe, or Avis Budget Group.",
-    providers: [
-      {
-        id: "expedia-rapid",
-        name: "Expedia Group Rapid API",
-        vertical: "lodging",
-        tier: "contract-shaped",
-        providerVersion: "v3",
-        baseUrl: `${cleanOrigin}/expedia-rapid`,
-      },
-      {
-        id: "duffel",
-        name: "Duffel Air API",
-        vertical: "flights",
-        tier: "contract-shaped",
-        providerVersion: "v2",
-        baseUrl: `${cleanOrigin}/duffel`,
-      },
-      {
-        id: "hotelbeds",
-        name: "Hotelbeds Hotel API",
-        vertical: "bedbank",
-        tier: "contract-shaped",
-        providerVersion: "1.0",
-        baseUrl: `${cleanOrigin}/hotelbeds`,
-      },
-      {
-        id: "booking-com",
-        name: "Booking.com Demand API",
-        vertical: "lodging-demand",
-        tier: "contract-shaped",
-        providerVersion: "v3.1",
-        baseUrl: `${cleanOrigin}/booking-com`,
-      },
-      {
-        id: "getyourguide",
-        name: "GetYourGuide Partner API",
-        vertical: "activities",
-        tier: "contract-shaped",
-        providerVersion: "v1",
-        baseUrl: `${cleanOrigin}/getyourguide`,
-      },
-      {
-        id: "apaleo",
-        name: "Apaleo PMS API",
-        vertical: "pms",
-        tier: "contract-shaped",
-        providerVersion: "v1",
-        baseUrl: `${cleanOrigin}/apaleo`,
-      },
-      {
-        id: "airwallex",
-        name: "Airwallex Issuing API",
-        vertical: "payments-vcc",
-        tier: "contract-shaped",
-        providerVersion: "v1",
-        baseUrl: `${cleanOrigin}/airwallex`,
-      },
-      {
-        id: "rail-europe",
-        name: "Rail Europe ERA API",
-        vertical: "rail",
-        tier: "contract-shaped",
-        providerVersion: "era-v1",
-        baseUrl: `${cleanOrigin}/rail-europe`,
-      },
-      {
-        id: "avis-budget",
-        name: "Avis Budget Group Cars API",
-        vertical: "car-rental",
-        tier: "contract-shaped",
-        providerVersion: "v2",
-        baseUrl: `${cleanOrigin}/avis-budget`,
-      },
-    ],
-  };
-}
-
-const API_PAGE_SLUGS: Record<MockProviderId, string> = {
-  "expedia-rapid": "expedia-group-rapid-api",
-  duffel: "duffel-api",
-  hotelbeds: "hotelbeds-api-suite",
-  "booking-com": "booking-com-demand-api",
-  getyourguide: "getyourguide-partner-api",
-  apaleo: "apaleo-pms-api",
-  airwallex: "airwallex-api",
-  "rail-europe": "rail-europe-era-api",
-  "avis-budget": "avis-budget-api",
+export type {
+  MockProviderId,
+  ProviderDiscoverySpec,
+  ProviderEndpointSpec,
+  WebhookProvider,
+  WebhookProviderId,
 };
+
+// Official 271-byte TravelKit SVG logo mark (docs/brand/logo-icon.svg)
+const TRAVELKIT_LOGO_SVG_RAW =
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none"><rect width="64" height="64" rx="14" fill="#0f766e" /><path d="M15 20h34v6H35v22h-6V26H15v-6z" fill="#ffffff" /><circle cx="46" cy="43" r="5" fill="#5eead4" /></svg>';
+const TRAVELKIT_LOGO_DATA_URI = `data:image/svg+xml,${encodeURIComponent(TRAVELKIT_LOGO_SVG_RAW)}`;
+const TRAVELKIT_INLINE_LOGO_MARK =
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="28" height="28" fill="none" aria-hidden="true" class="brand-mark"><rect width="64" height="64" rx="14" fill="#0f766e" /><path d="M15 20h34v6H35v22h-6V26H15v-6z" fill="#ffffff" /><circle cx="46" cy="43" r="5" fill="#5eead4" /></svg>';
 
 function escapeHtml(text: string): string {
   return text
@@ -248,24 +160,102 @@ function escapeHtml(text: string): string {
     .replaceAll('"', "&quot;");
 }
 
-function prefersHtml(request: Request): boolean {
-  const accept = (request.headers.get("Accept") ?? "").toLowerCase();
-  if (!accept.includes("text/html")) return false;
-  const htmlIdx = accept.indexOf("text/html");
-  const jsonIdx = accept.indexOf("application/json");
-  return jsonIdx === -1 || htmlIdx < jsonIdx;
+interface ParsedMediaRange {
+  readonly type: string;
+  readonly q: number;
+  readonly order: number;
+}
+
+function parseAcceptHeader(acceptHeader: string): ParsedMediaRange[] {
+  const ranges: ParsedMediaRange[] = [];
+  const entries = acceptHeader.split(",");
+  for (let i = 0; i < entries.length; i++) {
+    const raw = entries[i]!.trim();
+    if (!raw) continue;
+    const segments = raw.split(";");
+    const type = segments[0]!.trim().toLowerCase();
+    if (!type || !type.includes("/")) continue;
+
+    let q = 1.0;
+    let validQ = true;
+    for (let j = 1; j < segments.length; j++) {
+      const param = segments[j]!.trim();
+      const eq = param.indexOf("=");
+      if (eq <= 0) continue;
+      const key = param.slice(0, eq).trim().toLowerCase();
+      if (key === "q") {
+        const val = param.slice(eq + 1).trim();
+        if (!/^(?:0(?:\.\d{0,3})?|1(?:\.0{0,3})?)$/.test(val)) {
+          validQ = false;
+        } else {
+          q = Number.parseFloat(val);
+        }
+        break;
+      }
+    }
+    if (!validQ) continue;
+    ranges.push({ type, q, order: i });
+  }
+  return ranges;
+}
+
+// RFC 9110 content negotiation helper for GET /.
+// Returns true only when the client explicitly requests text/html with q > 0
+// and prefers it over application/json (honoring q= weights and specificity).
+// API clients sending */*, application/json, or omitting Accept receive JSON.
+export function prefersHtml(request: Request): boolean {
+  const accept = request.headers.get("Accept")?.trim() ?? "";
+  if (!accept) return false;
+  const ranges = parseAcceptHeader(accept);
+  if (ranges.length === 0) return false;
+
+  let htmlBest: { q: number; order: number } | null = null;
+  let jsonBest: { q: number; specificity: number; order: number } | null = null;
+
+  for (const r of ranges) {
+    if (r.type === "text/html") {
+      if (!htmlBest || r.q > htmlBest.q) {
+        htmlBest = { q: r.q, order: r.order };
+      }
+    }
+
+    let specificity = 0;
+    if (r.type === "application/json") specificity = 3;
+    else if (r.type === "application/*") specificity = 2;
+    else if (r.type === "*/*") specificity = 1;
+
+    if (specificity > 0) {
+      if (
+        !jsonBest ||
+        specificity > jsonBest.specificity ||
+        (specificity === jsonBest.specificity && r.q > jsonBest.q)
+      ) {
+        jsonBest = { q: r.q, specificity, order: r.order };
+      }
+    }
+  }
+
+  if (!htmlBest || htmlBest.q <= 0) return false;
+  if (!jsonBest || htmlBest.q > jsonBest.q) return true;
+  if (htmlBest.q < jsonBest.q) return false;
+
+  // Equal q: explicit text/html beats wildcard */* or application/*; two explicit types use order.
+  if (jsonBest.specificity < 3) return true;
+  return htmlBest.order < jsonBest.order;
 }
 
 function renderMockRobotsTxt(origin: string): string {
-  return `User-agent: *\nAllow: /\n\n# Machine-readable discovery\n# ${origin}/llms.txt\n# ${origin}/index.json\n`;
+  const cleanOrigin = origin.replace(/\/+$/, "");
+  return `User-agent: *\nAllow: /\n\n# Machine-readable discovery\n# ${cleanOrigin}/llms.txt\n# ${cleanOrigin}/index.json\n# ${cleanOrigin}/openapi.json\n`;
 }
 
 function renderMockLlmsTxt(origin: string): string {
-  const idx = buildProviderCatalogIndex(origin);
+  const cleanOrigin = origin.replace(/\/+$/, "");
+  const idx = buildProviderCatalogIndex(cleanOrigin);
   const lines = [
     "# TravelKit Mock Platform (mock.travelkit.dev)",
     "",
-    `> Independent, contract-shaped stateful travel API sandboxes for ${idx.providers.length} travel providers at ${origin}, maintained by TravelKit (https://travelkit.dev/mock). Build and CI-test with strict auth signing, deterministic failure scenarios and HMAC-SHA256 webhooks before certifying against live provider environments.`,
+    `> Independent, contract-shaped stateful travel API sandboxes for ${idx.providers.length} travel providers at ${cleanOrigin}, maintained by TravelKit (https://travelkit.dev/mock). Build and CI-test with strict auth signing, deterministic failure scenarios and HMAC-SHA256 webhooks before certifying against live provider environments.`,
     "",
     "> **Disclaimer:** Unofficial synthetic developer simulations — not affiliated with, sponsored by, or endorsed by Expedia Group, Duffel, Hotelbeds, Booking.com, GetYourGuide, Apaleo, Airwallex, Rail Europe, or Avis Budget Group. Never send real provider credentials.",
     "",
@@ -273,13 +263,14 @@ function renderMockLlmsTxt(origin: string): string {
     "",
     ...idx.providers.map(
       (p) =>
-        `- [${p.name} (${p.providerVersion})](${p.baseUrl}): ${p.vertical} sandbox — API reference at https://travelkit.dev/apis/${API_PAGE_SLUGS[p.id as MockProviderId]}`,
+        `- [${p.name} (${p.providerVersion})](${p.baseUrl}): ${p.vertical} sandbox — [Endpoints](${p.endpointsUrl}) · [API reference](${p.docsUrl})`,
     ),
     "",
-    "## Webhooks, Docs & CLI",
+    "## Discovery, Webhooks, Docs & CLI",
     "",
+    `- [OpenAPI 3.1.0 Specification](${idx.openapiUrl}): Complete machine-readable schema for all ${idx.providers.length} providers and control headers`,
+    `- [JSON Discovery Index](${cleanOrigin}/index.json): Enriched provider catalog, rate limits, sessions, and demo auth hints`,
     `- [Interactive Mock Hub & Docs](https://travelkit.dev/mock): Browser playgrounds, magic fixtures and control headers`,
-    `- [JSON Discovery Index](${origin}/index.json): Machine-readable provider list and base URLs`,
     `- [Webhook Events Catalog](${idx.webhooks.events}): Signed webhook event templates`,
     `- [Local Offline CLI (@travelkit/mock-cli)](https://github.com/travelkitdev/mock): Run all ${idx.providers.length} sandboxes locally with \`npx @travelkit/mock-cli --port 4010\``,
   ];
@@ -288,7 +279,8 @@ function renderMockLlmsTxt(origin: string): string {
 
 function renderMockLandingHtml(origin: string): string {
   const canonicalOrigin = "https://mock.travelkit.dev";
-  const idx = buildProviderCatalogIndex(origin);
+  const cleanOrigin = origin.replace(/\/+$/, "");
+  const idx = buildProviderCatalogIndex(cleanOrigin);
   const pageTitle = "TravelKit Mock Platform — 9 Contract-Shaped Stateful Travel API Sandboxes";
   const pageDesc =
     "Unofficial, independent stateful travel API sandboxes (not affiliated with listed providers) for Expedia Rapid, Duffel, Hotelbeds, Booking.com, GetYourGuide, Apaleo, Airwallex, Rail Europe and Avis Budget — strict auth, failure scenarios and signed webhooks.";
@@ -310,17 +302,24 @@ function renderMockLandingHtml(origin: string): string {
 
   const cards = idx.providers
     .map((p) => {
-      const apiSlug = API_PAGE_SLUGS[p.id as MockProviderId];
       return `<article class="card">
         <div class="card-head">
-          <h2>${escapeHtml(p.name)}</h2>
+          <h3>${escapeHtml(p.name)}</h3>
           <span class="badge">${escapeHtml(p.vertical)} · ${escapeHtml(p.providerVersion)}</span>
         </div>
-        <p class="url-line">Base URL: <code>${escapeHtml(p.baseUrl)}</code></p>
-        <p class="card-links"><a href="https://travelkit.dev/apis/${escapeHtml(apiSlug)}">API reference &amp; playground →</a></p>
+        <p class="url-line">Mount: <code class="mount-chip" title="${escapeHtml(p.baseUrl)}">/${escapeHtml(p.id)}</code> · <span class="auth-label">${escapeHtml(p.authScheme)}</span></p>
+        <p class="card-links"><a href="${escapeHtml(p.docsUrl)}">API reference</a><span aria-hidden="true"> · </span><a href="${escapeHtml(p.playgroundUrl)}">Run sample →</a><span aria-hidden="true"> · </span><a href="/${escapeHtml(p.id)}/_endpoints">Endpoints</a></p>
       </article>`;
     })
     .join("\n");
+
+  const quickStartCurl = [
+    `curl -sS -X POST "${cleanOrigin}/duffel/air/offer_requests" \\`,
+    `  -H "Authorization: Bearer ${DUFFEL_DEMO_TOKEN}" \\`,
+    `  -H "Duffel-Version: v2" \\`,
+    `  -H "Content-Type: application/json" \\`,
+    `  -d '{"data":{"slices":[{"origin":"IST","destination":"LHR","departure_date":"2027-06-15"}],"passengers":[{"type":"adult"}]}}'`,
+  ].join("\n");
 
   return `<!doctype html>
 <html lang="en">
@@ -329,43 +328,96 @@ function renderMockLandingHtml(origin: string): string {
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>${pageTitle}</title>
   <meta name="description" content="${pageDesc}" />
+  <link rel="icon" type="image/svg+xml" href="${TRAVELKIT_LOGO_DATA_URI}" />
   <link rel="canonical" href="${canonicalOrigin}" />
   <link rel="alternate" type="text/plain" href="${canonicalOrigin}/llms.txt" title="llms.txt" />
+  <link rel="alternate" type="application/json" href="${canonicalOrigin}/openapi.json" title="OpenAPI 3.1.0" />
   <meta property="og:type" content="website" />
   <meta property="og:site_name" content="TravelKit" />
   <meta property="og:title" content="${pageTitle}" />
   <meta property="og:description" content="${pageDesc}" />
   <meta property="og:url" content="${canonicalOrigin}" />
+  <meta property="og:image" content="https://travelkit.dev/opengraph-image" />
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="${pageTitle}" />
   <meta name="twitter:description" content="${pageDesc}" />
+  <meta name="twitter:image" content="https://travelkit.dev/opengraph-image" />
   <script type="application/ld+json">${jsonLd}</script>
   <style>
-    :root { color-scheme: light dark; --bg:#fff; --fg:#0f172a; --muted:#475569; --card:#f8fafc; --border:#e2e8f0; --accent:#0f766e; --code:#f1f5f9; }
+    :root {
+      color-scheme: light dark;
+      --bg: #ffffff;
+      --fg: #0f172a;
+      --muted: #475569;
+      --card: #f8fafc;
+      --border: #e2e8f0;
+      --accent: #0f766e;
+      --code: #f1f5f9;
+      --nav-bg: #ffffff;
+    }
     @media (prefers-color-scheme: dark) {
-      :root { --bg:#0b1120; --fg:#f1f5f9; --muted:#94a3b8; --card:#111827; --border:#1f2937; --accent:#2dd4bf; --code:#0f172a; }
+      :root {
+        --bg: #0b1220;
+        --fg: #f8fafc;
+        --muted: #cbd5e1;
+        --card: #0f172a;
+        --border: #1e293b;
+        --accent: #5eead4;
+        --code: #080e1a;
+        --nav-bg: #0f172a;
+      }
     }
     * { box-sizing: border-box; }
-    body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--fg); line-height: 1.55; }
-    main { max-width: 980px; margin: 0 auto; padding: 2.5rem 1.25rem 4rem; }
-    .eyebrow { font-family: ui-monospace, SFMono-Regular, monospace; font-size: .78rem; text-transform: uppercase; letter-spacing: .06em; color: var(--accent); margin: 0 0 .5rem; }
+    body { margin: 0; font-family: Geist, Inter, ui-sans-serif, system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--fg); line-height: 1.55; }
+    .topbar { background: var(--nav-bg); border-bottom: 1px solid var(--border); }
+    .topbar-inner { max-width: 980px; margin: 0 auto; padding: .75rem 1.25rem; display: flex; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap; }
+    .brand { display: inline-flex; align-items: center; gap: .6rem; text-decoration: none; color: var(--fg); font-weight: 600; font-size: .95rem; letter-spacing: -.01em; }
+    .brand-mark { display: block; flex-shrink: 0; }
+    .brand-dev { font-family: 'Geist Mono', ui-monospace, SFMono-Regular, monospace; color: var(--accent); font-weight: 500; }
+    .brand-sep { color: var(--muted); font-weight: 400; }
+    .brand-sub { font-family: 'Geist Mono', ui-monospace, SFMono-Regular, monospace; font-size: .84rem; color: var(--muted); font-weight: 500; }
+    .topnav { display: flex; flex-wrap: wrap; align-items: center; gap: .95rem; font-size: .86rem; }
+    .topnav a { color: var(--muted); text-decoration: none; }
+    .topnav a:hover, .topnav a:focus-visible { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }
+    main { max-width: 980px; margin: 0 auto; padding: 2.25rem 1.25rem 4rem; }
+    .eyebrow { font-family: 'Geist Mono', ui-monospace, SFMono-Regular, monospace; font-size: .78rem; text-transform: uppercase; letter-spacing: .06em; color: var(--accent); margin: 0 0 .5rem; }
     h1 { font-size: clamp(1.75rem, 3vw, 2.35rem); margin: 0 0 .75rem; line-height: 1.2; }
-    .lead { color: var(--muted); max-width: 68ch; margin: 0 0 1.25rem; }
-    .links { display: flex; flex-wrap: wrap; gap: .75rem; font-size: .9rem; }
-    .links a, .card-links a, footer a { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }
-    .grid { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); margin: 1.5rem 0 2.5rem; }
-    .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 1.1rem; display: flex; flex-direction: column; gap: .5rem; }
+    h2 { font-size: 1.2rem; margin: 2rem 0 .65rem; }
+    .lead { color: var(--muted); max-width: 68ch; margin: 0 0 1.1rem; }
+    .links { display: flex; flex-wrap: wrap; gap: .85rem; font-size: .9rem; }
+    .links a, .card-links a, .origin-bar a, footer a { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }
+    .origin-bar { font-size: .86rem; color: var(--muted); margin: 0 0 1rem; overflow-wrap: break-word; }
+    .origin-chip, .mount-chip { background: var(--code); border: 1px solid var(--border); border-radius: 5px; padding: .12rem .4rem; font-size: .82rem; color: var(--fg); white-space: nowrap; }
+    .grid { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(285px, 1fr)); margin: 1rem 0 2.25rem; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 1.1rem; display: flex; flex-direction: column; gap: .55rem; }
     .card-head { display: flex; justify-content: space-between; align-items: baseline; gap: .5rem; flex-wrap: wrap; }
-    .card h2 { margin: 0; font-size: 1rem; }
-    .badge { font-family: ui-monospace, SFMono-Regular, monospace; font-size: .72rem; color: var(--muted); }
-    .url-line { font-size: .8rem; color: var(--muted); word-break: break-all; margin: 0; }
-    .card-links { margin: .25rem 0 0; font-size: .85rem; }
-    pre { background: var(--code); border: 1px solid var(--border); border-radius: 8px; padding: 1rem; overflow-x: auto; font-size: .82rem; font-family: ui-monospace, SFMono-Regular, monospace; }
-    code { font-family: ui-monospace, SFMono-Regular, monospace; }
+    .card h3 { margin: 0; font-size: 1rem; }
+    .badge { font-family: 'Geist Mono', ui-monospace, SFMono-Regular, monospace; font-size: .72rem; color: var(--muted); }
+    .url-line { font-size: .8rem; color: var(--muted); overflow-wrap: break-word; word-break: normal; margin: 0; line-height: 1.65; }
+    .auth-label { color: var(--muted); }
+    .card-links { margin: .25rem 0 0; font-size: .84rem; display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; }
+    pre { background: var(--code); border: 1px solid var(--border); border-radius: 8px; padding: 1rem; overflow-x: auto; font-size: .82rem; font-family: 'Geist Mono', ui-monospace, SFMono-Regular, monospace; line-height: 1.5; }
+    code { font-family: 'Geist Mono', ui-monospace, SFMono-Regular, monospace; }
     footer { margin-top: 3rem; padding-top: 1.25rem; border-top: 1px solid var(--border); font-size: .82rem; color: var(--muted); display: flex; justify-content: space-between; flex-wrap: wrap; gap: .5rem; }
   </style>
 </head>
 <body>
+  <div class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="https://travelkit.dev">
+        ${TRAVELKIT_INLINE_LOGO_MARK}
+        <span>TravelKit<span class="brand-dev">.dev</span> <span class="brand-sep">/</span> <span class="brand-sub">mock</span></span>
+      </a>
+      <nav class="topnav" aria-label="TravelKit navigation">
+        <a href="https://travelkit.dev">Home</a>
+        <a href="https://travelkit.dev/mcp">MCP</a>
+        <a href="https://travelkit.dev/apis">APIs</a>
+        <a href="https://travelkit.dev/mock">Mock Hub</a>
+        <a href="https://travelkit.dev/status">Status</a>
+        <a href="https://github.com/travelkitdev/mock">GitHub</a>
+      </nav>
+    </div>
+  </div>
   <main>
     <header>
       <p class="eyebrow">TravelKit.dev · Contract-Shaped Stateful Sandboxes · Zero Partner Keys</p>
@@ -375,22 +427,28 @@ function renderMockLandingHtml(origin: string): string {
       <div class="links">
         <a href="https://travelkit.dev/mock">Interactive Playgrounds &amp; Docs</a>
         <a href="https://travelkit.dev/apis">Browse Travel APIs</a>
-        <a href="https://github.com/travelkitdev/mock">GitHub (MIT)</a>
+        <a href="/openapi.json">OpenAPI 3.1.0</a>
         <a href="/index.json">JSON Discovery Index</a>
         <a href="/llms.txt">llms.txt</a>
+        <a href="https://github.com/travelkitdev/mock">GitHub (MIT)</a>
       </div>
     </header>
     <section aria-label="Active Sandboxes">
       <h2>Active Provider Sandboxes (${idx.providers.length})</h2>
+      <p class="origin-bar">Base origin: <code class="origin-chip">${escapeHtml(cleanOrigin)}</code> — append any provider mount path below or inspect <code>/{provider}/_endpoints</code> without auth.</p>
       <div class="grid">${cards}</div>
     </section>
-    <section>
-      <h2>Run All ${idx.providers.length} Sandboxes Offline</h2>
+    <section aria-label="Quick Start">
+      <h2>Quick Start — Synthetic Flight Search (cURL)</h2>
+      <pre><code>${escapeHtml(quickStartCurl)}</code></pre>
+    </section>
+    <section aria-label="Offline CLI">
+      <h2>Run All ${idx.providers.length} Sandboxes Offline (Node.js &ge; 22.12.0)</h2>
       <pre><code>npx @travelkit/mock-cli --port 4010</code></pre>
     </section>
     <footer>
       <span>Synthetic mock data only — never send real provider credentials. Powered by <a href="https://bobin.tech">bobin.tech</a>.</span>
-      <span><a href="/health">/health</a> · <a href="/_webhooks/events">/_webhooks/events</a> · <a href="https://travelkit.dev">travelkit.dev</a></span>
+      <span><a href="/health">/health</a> · <a href="/openapi.json">/openapi.json</a> · <a href="/_webhooks/events">/_webhooks/events</a> · <a href="https://travelkit.dev">travelkit.dev</a></span>
     </footer>
   </main>
 </body>
@@ -402,17 +460,29 @@ function headAware(response: Response, isHead: boolean): Response {
   return new Response(null, { status: response.status, headers: response.headers });
 }
 
+function rootMethodNotAllowed(method: string, pathname: string, allow = "GET, HEAD, OPTIONS"): Response {
+  return jsonResponse(
+    {
+      type: "method_not_allowed",
+      message: `HTTP method ${method} is not allowed for '${pathname}'. Allowed: ${allow}.`,
+    },
+    { status: 405, headers: { Allow: allow } },
+  );
+}
+
 export function createUnifiedMockHandler(options?: {
   sessionStore?: SessionStore;
   rateLimitPerMinute?: number;
   now?: () => number;
   baseOrigin?: string;
+  sleep?: (ms: number) => Promise<void>;
 }) {
   const sessionStore = options?.sessionStore ?? new InMemorySessionStore();
   const common = {
     sessionStore,
     rateLimitPerMinute: options?.rateLimitPerMinute,
     now: options?.now,
+    sleep: options?.sleep,
   };
 
   const expedia = createExpediaRapidHandler({ ...common, baseOrigin: options?.baseOrigin });
@@ -435,7 +505,8 @@ export function createUnifiedMockHandler(options?: {
     const isReadMethod = request.method === "GET" || request.method === "HEAD";
     const isHead = request.method === "HEAD";
 
-    if (isReadMethod && pathname === "/robots.txt") {
+    if (pathname === "/robots.txt") {
+      if (!isReadMethod) return rootMethodNotAllowed(request.method, pathname);
       return new Response(isHead ? null : renderMockRobotsTxt(origin), {
         status: 200,
         headers: {
@@ -446,7 +517,8 @@ export function createUnifiedMockHandler(options?: {
       });
     }
 
-    if (isReadMethod && pathname === "/llms.txt") {
+    if (pathname === "/llms.txt") {
+      if (!isReadMethod) return rootMethodNotAllowed(request.method, pathname);
       return new Response(isHead ? null : renderMockLlmsTxt(origin), {
         status: 200,
         headers: {
@@ -457,18 +529,25 @@ export function createUnifiedMockHandler(options?: {
       });
     }
 
-    if (isReadMethod && pathname === "/index.json") {
+    if (pathname === "/index.json") {
+      if (!isReadMethod) return rootMethodNotAllowed(request.method, pathname);
       return headAware(jsonResponse(buildProviderCatalogIndex(origin)), isHead);
     }
 
-    if (isReadMethod && pathname === "/") {
+    if (pathname === "/openapi.json") {
+      if (!isReadMethod) return rootMethodNotAllowed(request.method, pathname);
+      return headAware(jsonResponse(buildOpenApiDocument(origin)), isHead);
+    }
+
+    if (pathname === "/") {
+      if (!isReadMethod) return rootMethodNotAllowed(request.method, pathname);
       if (prefersHtml(request)) {
         return new Response(isHead ? null : renderMockLandingHtml(origin), {
           status: 200,
           headers: {
             "Content-Type": "text/html; charset=utf-8",
             "Content-Security-Policy":
-              "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+              "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
             "X-Frame-Options": "DENY",
             "Referrer-Policy": "strict-origin-when-cross-origin",
             "X-Content-Type-Options": "nosniff",
@@ -484,7 +563,8 @@ export function createUnifiedMockHandler(options?: {
       );
     }
 
-    if (isReadMethod && pathname === "/health") {
+    if (pathname === "/health") {
+      if (!isReadMethod) return rootMethodNotAllowed(request.method, pathname);
       return headAware(
         jsonResponse({
           status: "ok",
@@ -492,6 +572,20 @@ export function createUnifiedMockHandler(options?: {
           providers: ALL_PROVIDER_IDS,
           webhooks: true,
           timestamp: new Date(options?.now?.() ?? Date.now()).toISOString(),
+        }),
+        isHead,
+      );
+    }
+
+    // Unauthenticated static per-provider endpoint discovery: GET /{provider}/_endpoints
+    const endpointsMatch = /^\/([a-z0-9-]+)\/_endpoints$/.exec(pathname);
+    if (endpointsMatch && isMockProviderId(endpointsMatch[1]!)) {
+      if (!isReadMethod) return rootMethodNotAllowed(request.method, pathname);
+      const providerId = endpointsMatch[1]!;
+      return headAware(
+        jsonResponse(buildProviderEndpointsDoc(providerId, origin), {
+          provider: providerId,
+          providerVersion: getProviderDiscoverySpec(providerId).providerVersion,
         }),
         isHead,
       );
@@ -532,7 +626,9 @@ export function createUnifiedMockHandler(options?: {
       pathname === "/booking-com" ||
       pathname.startsWith("/booking-com/") ||
       pathname.startsWith("/3.1/") ||
-      pathname.startsWith("/demand/v3.1/")
+      pathname.startsWith("/3.3/") ||
+      pathname.startsWith("/demand/v3.1/") ||
+      pathname.startsWith("/demand/v3.3/")
     ) {
       return bookingCom(request);
     }
@@ -591,7 +687,7 @@ export function createUnifiedMockHandler(options?: {
     return jsonResponse(
       {
         type: "not_found",
-        message: `No mock provider mounted at '${pathname}'. See GET / for active providers.`,
+        message: `No mock provider mounted at '${pathname}'. See GET / or GET /openapi.json for active providers.`,
         providers: ALL_PROVIDER_IDS.map((p) => `/${p}`),
       },
       { status: 404 },
@@ -642,13 +738,19 @@ export function createUnifiedMockHandler(options?: {
 
 export function createMockFetch(
   provider: MockProviderId,
-  options?: { sessionStore?: SessionStore; rateLimitPerMinute?: number; now?: () => number },
+  options?: {
+    sessionStore?: SessionStore;
+    rateLimitPerMinute?: number;
+    now?: () => number;
+    sleep?: (ms: number) => Promise<void>;
+  },
 ): (input: RequestInfo | URL, init?: RequestInit) => Promise<Response> {
   const sessionStore = options?.sessionStore ?? new InMemorySessionStore();
   const baseOpts = {
     sessionStore,
     rateLimitPerMinute: options?.rateLimitPerMinute,
     now: options?.now,
+    sleep: options?.sleep,
   };
 
   const map: Record<MockProviderId, (req: Request) => Promise<Response>> = {
@@ -664,8 +766,23 @@ export function createMockFetch(
   };
 
   const handler = map[provider];
-  return (input: RequestInfo | URL, init?: RequestInit) => {
+  return async (input: RequestInfo | URL, init?: RequestInit) => {
     const req = input instanceof Request ? input : new Request(input, init);
+    const url = new URL(req.url);
+    const pathname = url.pathname.replace(/\/+$/, "") || "/";
+    if (pathname === "/_endpoints" || pathname === `/${provider}/_endpoints`) {
+      if (req.method === "OPTIONS") return buildPreflightResponse();
+      if (req.method !== "GET" && req.method !== "HEAD") {
+        return rootMethodNotAllowed(req.method, pathname);
+      }
+      return headAware(
+        jsonResponse(buildProviderEndpointsDoc(provider, url.origin), {
+          provider,
+          providerVersion: getProviderDiscoverySpec(provider).providerVersion,
+        }),
+        req.method === "HEAD",
+      );
+    }
     return handler(req);
   };
 }
