@@ -601,7 +601,7 @@ test("HEAD requests on /, /health, /index.json, /llms.txt, and /robots.txt retur
         headRes.headers.get("Content-Security-Policy"),
         getRes.headers.get("Content-Security-Policy"),
       );
-      assert.equal(headRes.headers.get("Vary"), "Accept");
+      assert.equal(headRes.headers.get("Vary"), "Accept, User-Agent");
     }
   }
 });

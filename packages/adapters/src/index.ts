@@ -310,15 +310,24 @@ function parseAcceptHeader(acceptHeader: string): ParsedMediaRange[] {
   return ranges;
 }
 
+const SOCIAL_PREVIEW_BOT_RE =
+  /\b(?:linkedinbot|slackbot|slack-imgproxy|twitterbot|facebookexternalhit|facebot|discordbot|whatsapp|telegrambot|embedly|iframely|pinterestbot|skypeuripreview|vkshare|redditbot|bluesky|mastodon|applebot|teamsbot|mattermost|opengraph|meta-externalagent)\b/i;
+
+function isSocialPreviewBot(request: Request): boolean {
+  const ua = request.headers.get("User-Agent") ?? "";
+  return SOCIAL_PREVIEW_BOT_RE.test(ua);
+}
+
 // RFC 9110 content negotiation helper for GET /.
-// Returns true only when the client explicitly requests text/html with q > 0
-// and prefers it over application/json (honoring q= weights and specificity).
-// API clients sending */*, application/json, or omitting Accept receive JSON.
+// Returns true when the client explicitly prefers text/html over application/json, OR when a
+// known social/link-preview unfurler bot (LinkedInBot, Slackbot, Twitterbot, Discordbot, etc.)
+// omits Accept or sends a wildcard */* without explicitly requesting application/json.
+// Programmatic API clients sending */*, application/json, or omitting Accept receive JSON.
 export function prefersHtml(request: Request): boolean {
   const accept = request.headers.get("Accept")?.trim() ?? "";
-  if (!accept) return false;
+  if (!accept) return isSocialPreviewBot(request);
   const ranges = parseAcceptHeader(accept);
-  if (ranges.length === 0) return false;
+  if (ranges.length === 0) return isSocialPreviewBot(request);
 
   let htmlBest: { q: number; order: number } | null = null;
   let jsonBest: { q: number; specificity: number; order: number } | null = null;
@@ -346,7 +355,12 @@ export function prefersHtml(request: Request): boolean {
     }
   }
 
-  if (!htmlBest || htmlBest.q <= 0) return false;
+  if (htmlBest && htmlBest.q <= 0) return false;
+  if (!htmlBest) {
+    // Social preview unfurlers often send Accept: */* (no explicit application/json).
+    const explicitJson = jsonBest && jsonBest.specificity === 3 && jsonBest.q > 0;
+    return !explicitJson && isSocialPreviewBot(request);
+  }
   if (!jsonBest || htmlBest.q > jsonBest.q) return true;
   if (htmlBest.q < jsonBest.q) return false;
 
@@ -722,13 +736,15 @@ export function createUnifiedMockHandler(options?: {
             "Referrer-Policy": "strict-origin-when-cross-origin",
             "X-Content-Type-Options": "nosniff",
             Link: '<https://mock.travelkit.dev/llms.txt>; rel="alternate"; type="text/plain"',
-            Vary: "Accept",
+            Vary: "Accept, User-Agent",
             "Access-Control-Allow-Origin": "*",
           },
         });
       }
       return headAware(
-        jsonResponse(buildProviderCatalogIndex(origin), { headers: { Vary: "Accept" } }),
+        jsonResponse(buildProviderCatalogIndex(origin), {
+          headers: { Vary: "Accept, User-Agent" },
+        }),
         isHead,
       );
     }

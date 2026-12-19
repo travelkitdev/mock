@@ -379,3 +379,41 @@ test("GET/HEAD /copy.js and GET / HTML landing page wire one-click copy buttons 
   const codeCopyMatches = html.match(/data-copy-code/g) ?? [];
   assert.equal(codeCopyMatches.length, 2);
 });
+
+test("GET / serves HTML with OG metadata to social preview bots even with Accept: */* or no Accept", async () => {
+  const unified = createUnifiedMockHandler({
+    baseOrigin: "https://mock.travelkit.dev",
+    now: () => FIXED_NOW_MS,
+  });
+
+  for (const [ua, accept] of [
+    ["LinkedInBot/1.0 (compatible; Mozilla/5.0; Apache-HttpClient +http://www.linkedin.com)", "*/*"],
+    ["LinkedInBot/1.0 (compatible; Mozilla/5.0; Apache-HttpClient +http://www.linkedin.com)", null],
+    ["Slackbot-LinkExpanding 1.0 (+https://api.slack.com/robots)", "*/*"],
+    ["Twitterbot/1.0", null],
+  ]) {
+    const headers = { "User-Agent": ua };
+    if (accept !== null) headers.Accept = accept;
+    const res = await unified(new Request("https://mock.travelkit.dev/", { headers }));
+    assert.equal(res.status, 200);
+    assert.ok(res.headers.get("Content-Type")?.includes("text/html"), `Expected HTML for ${ua}`);
+    assert.equal(res.headers.get("Vary"), "Accept, User-Agent");
+    const html = await res.text();
+    assert.match(html, /property="og:image" content="https:\/\/mock\.travelkit\.dev\/og\.png"/);
+  }
+
+  // Explicit application/json still wins even for a social bot UA, and curl (*/*) still gets JSON.
+  const botJson = await unified(
+    new Request("https://mock.travelkit.dev/", {
+      headers: { Accept: "application/json", "User-Agent": "LinkedInBot/1.0" },
+    }),
+  );
+  assert.ok(botJson.headers.get("Content-Type")?.includes("application/json"));
+
+  const curlWildcard = await unified(
+    new Request("https://mock.travelkit.dev/", {
+      headers: { Accept: "*/*", "User-Agent": "curl/8.7.1" },
+    }),
+  );
+  assert.ok(curlWildcard.headers.get("Content-Type")?.includes("application/json"));
+});
