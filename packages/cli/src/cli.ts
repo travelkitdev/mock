@@ -177,7 +177,10 @@ async function main() {
     process.stdout.write(`  - ${running.url}/${p}\n`);
   }
   process.stdout.write(`Signed Webhooks: ${running.url}/_webhooks/events\n`);
-  process.stdout.write(`Health check:    ${running.url}/health\n\n`);
+  process.stdout.write(`Health check:    ${running.url}/health\n`);
+  process.stdout.write(
+    `Docs: https://travelkit.dev/mock · Repo: https://github.com/travelkitdev/mock\n\n`,
+  );
 
   const shutdown = () => {
     void running.close().then(() => process.exit(0));

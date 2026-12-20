@@ -1,7 +1,26 @@
-# TravelKit Mock Platform (`mock.travelkit.dev`)
+# TravelKit.dev Mock Platform (`mock.travelkit.dev`)
 
-Contract-shaped, stateful, travel-aware mock API sandboxes for Traveltech engineers, built and maintained independently by [TravelKit](https://travelkit.dev) (Bobin Technology).
+[![License: MIT](https://img.shields.io/badge/License-MIT-0f766e.svg)](./LICENSE)
+[![Node.js >= 22.12](https://img.shields.io/badge/Node.js-%3E%3D22.12-339933.svg)](https://nodejs.org/)
+[![OpenAPI 3.1](https://img.shields.io/badge/OpenAPI-3.1-0f766e.svg)](https://mock.travelkit.dev/openapi.json)
+
+Open-source travel integration hub & contract-shaped, stateful travel API mock sandboxes maintained independently by **[TravelKit.dev](https://travelkit.dev)** (Bobin Technology) — **not a booking broker or OTA**.
 Build and CI-test your integration before commercial contracts close — then certify against each provider's live/sandbox environment (adjusting base URLs, separate OAuth identity hosts where applicable, and full production payloads).
+
+### 10-Second Quick Start (Zero API Key)
+
+```bash
+# 1) Test Duffel Air v2 live right now (no NDA, no signup):
+curl -s -X POST "https://mock.travelkit.dev/duffel/air/offer_requests" \
+  -H "Authorization: Bearer duffel_test_tk_demo" -H "Duffel-Version: v2" -H "Content-Type: application/json" \
+  -d '{"data":{"slices":[{"origin":"LHR","destination":"IST","departure_date":"2026-12-28"}],"passengers":[{"type":"adult"}]}}'
+# -> 201 Created { "data": { "id": "orq_tk_...", "offers": [ ... ] } }
+
+# 2) Or run all 9 sandboxes offline locally (Node.js >= 22.12.0):
+npx @travelkit/mock-cli --port 4010
+```
+
+> **Also available:** [Postman v2.1 Collection (all 9 sandboxes + auto-signing scripts)](https://travelkit.dev/postman/travelkit-catalog-and-mocks.postman_collection.json) · [Browser Signature Debugger](https://travelkit.dev/tools/webhook-signature) · [9 Per-Provider Sandbox Guides](https://travelkit.dev/mock)
 
 > **Independent developer sandboxes:** These unofficial simulations are built independently by TravelKit from publicly accessible documentation and general travel-industry API specifications (without redistributing partner-gated or NDA-protected materials) and are **not affiliated with, sponsored by, or endorsed by** Expedia Group, Duffel, Hotelbeds, Booking.com, GetYourGuide, Apaleo, Airwallex, Rail Europe, or Avis Budget Group. Provider names and trademarks belong to their respective owners. Always verify against each provider's official certification environment before production launch.
 
