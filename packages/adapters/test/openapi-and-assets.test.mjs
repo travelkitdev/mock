@@ -417,3 +417,32 @@ test("GET / serves HTML with OG metadata to social preview bots even with Accept
   );
   assert.ok(curlWildcard.headers.get("Content-Type")?.includes("application/json"));
 });
+
+test("GET/HEAD /favicon.ico and /favicon.svg serve TravelKit brand favicons and reject POST", async () => {
+  const unified = createUnifiedMockHandler({
+    baseOrigin: "https://mock.travelkit.dev",
+    now: () => FIXED_NOW_MS,
+  });
+
+  const icoRes = await unified(new Request("https://mock.travelkit.dev/favicon.ico"));
+  assert.equal(icoRes.status, 200);
+  assert.equal(icoRes.headers.get("Content-Type"), "image/x-icon");
+  assert.equal(icoRes.headers.get("Cache-Control"), "public, max-age=86400");
+  assert.equal(icoRes.headers.get("X-Content-Type-Options"), "nosniff");
+  const icoBytes = new Uint8Array(await icoRes.arrayBuffer());
+  assert.ok(icoBytes.byteLength > 1000);
+  assert.deepEqual(Array.from(icoBytes.slice(0, 4)), [0x00, 0x00, 0x01, 0x00]);
+
+  const icoHead = await unified(new Request("https://mock.travelkit.dev/favicon.ico", { method: "HEAD" }));
+  assert.equal(icoHead.status, 200);
+  assert.equal(icoHead.body, null);
+
+  const icoPost = await unified(new Request("https://mock.travelkit.dev/favicon.ico", { method: "POST" }));
+  assert.equal(icoPost.status, 405);
+
+  const svgRes = await unified(new Request("https://mock.travelkit.dev/favicon.svg"));
+  assert.equal(svgRes.status, 200);
+  assert.equal(svgRes.headers.get("Content-Type"), "image/svg+xml; charset=utf-8");
+  const svgText = await svgRes.text();
+  assert.ok(svgText.includes("#0f766e"));
+});

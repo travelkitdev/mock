@@ -57,6 +57,7 @@ import {
   createHotelbedsHandler,
   createHotelbedsSignature,
 } from "./hotelbeds/index.js";
+import { FAVICON_SVG, getFaviconIcoBytes } from "./favicon.generated.js";
 import { getOgImagePngBytes } from "./og-image.generated.js";
 import {
   ERA_DEMO_CLIENT_ID,
@@ -453,6 +454,7 @@ function renderMockLandingHtml(origin: string): string {
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>${pageTitle}</title>
   <meta name="description" content="${pageDesc}" />
+  <link rel="icon" href="/favicon.ico" sizes="any" />
   <link rel="icon" type="image/svg+xml" href="${TRAVELKIT_LOGO_DATA_URI}" />
   <link rel="canonical" href="${canonicalOrigin}" />
   <link rel="alternate" type="text/plain" href="${canonicalOrigin}/llms.txt" title="llms.txt" />
@@ -669,6 +671,35 @@ export function createUnifiedMockHandler(options?: {
         headers: {
           "Content-Type": "image/png",
           "Content-Length": String(bytes.byteLength),
+          "Cache-Control": "public, max-age=86400",
+          "X-Content-Type-Options": "nosniff",
+          "Access-Control-Allow-Origin": "*",
+        },
+      });
+    }
+
+    if (pathname === "/favicon.ico") {
+      if (!isReadMethod) return rootMethodNotAllowed(request.method, pathname);
+      const bytes = getFaviconIcoBytes();
+      const body = isHead ? null : new Uint8Array(bytes);
+      return new Response(body, {
+        status: 200,
+        headers: {
+          "Content-Type": "image/x-icon",
+          "Content-Length": String(bytes.byteLength),
+          "Cache-Control": "public, max-age=86400",
+          "X-Content-Type-Options": "nosniff",
+          "Access-Control-Allow-Origin": "*",
+        },
+      });
+    }
+
+    if (pathname === "/favicon.svg") {
+      if (!isReadMethod) return rootMethodNotAllowed(request.method, pathname);
+      return new Response(isHead ? null : FAVICON_SVG, {
+        status: 200,
+        headers: {
+          "Content-Type": "image/svg+xml; charset=utf-8",
           "Cache-Control": "public, max-age=86400",
           "X-Content-Type-Options": "nosniff",
           "Access-Control-Allow-Origin": "*",

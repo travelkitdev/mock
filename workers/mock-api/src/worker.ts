@@ -64,6 +64,8 @@ const DISCOVERY_ROOT_SEGMENTS: ReadonlySet<string> = new Set([
   "llms.txt",
   "robots.txt",
   "og.png",
+  "favicon.ico",
+  "favicon.svg",
   "copy.js",
 ]);
 
@@ -98,6 +100,8 @@ const KNOWN_STATIC_SEGMENTS: ReadonlySet<string> = new Set([
   "llms.txt",
   "robots.txt",
   "og.png",
+  "favicon.ico",
+  "favicon.svg",
   "copy.js",
   "_endpoints",
   "_webhooks",
