@@ -16,13 +16,13 @@ curl -s -X POST "https://mock.travelkit.dev/duffel/air/offer_requests" \
   -d '{"data":{"slices":[{"origin":"LHR","destination":"IST","departure_date":"2026-12-28"}],"passengers":[{"type":"adult"}]}}'
 # -> 201 Created { "data": { "id": "orq_tk_...", "offers": [ ... ] } }
 
-# 2) Or run all 9 sandboxes offline locally (Node.js >= 22.12.0):
+# 2) Or run all 13 sandboxes offline locally (Node.js >= 22.12.0):
 npx @travelkit/mock-cli --port 4010
 ```
 
-> **Also available:** [Postman v2.1 Collection (all 9 sandboxes + auto-signing scripts)](https://travelkit.dev/postman/travelkit-catalog-and-mocks.postman_collection.json) · [Browser Signature Debugger](https://travelkit.dev/tools/webhook-signature) · [9 Per-Provider Sandbox Guides](https://travelkit.dev/mock)
+> **Also available:** [Postman v2.1 Collection (all 13 sandboxes + auto-signing scripts)](https://travelkit.dev/postman/travelkit-catalog-and-mocks.postman_collection.json) · [Browser Signature Debugger](https://travelkit.dev/tools/webhook-signature) · [13 Per-Provider Sandbox Guides](https://travelkit.dev/mock)
 
-> **Independent developer sandboxes:** These unofficial simulations are built independently by TravelKit from publicly accessible documentation and general travel-industry API specifications (without redistributing partner-gated or NDA-protected materials) and are **not affiliated with, sponsored by, or endorsed by** Expedia Group, Duffel, Hotelbeds, Booking.com, GetYourGuide, Apaleo, Airwallex, Rail Europe, or Avis Budget Group. Provider names and trademarks belong to their respective owners. Always verify against each provider's official certification environment before production launch.
+> **Independent developer sandboxes:** These unofficial simulations are built independently by TravelKit from publicly accessible documentation and general travel-industry API specifications (without redistributing partner-gated or NDA-protected materials) and are **not affiliated with, sponsored by, or endorsed by** Expedia Group, Duffel, Hotelbeds, Booking.com, GetYourGuide, Apaleo, Airwallex, Rail Europe, Avis Budget Group, Amadeus IT Group, OCTO, Emerging Travel Group (RateHawk), or Airalo. Provider names and trademarks belong to their respective owners. Always verify against each provider's official certification environment before production launch.
 
 - **Runtime Requirement:** **Node.js >= 22.12.0** (for `@travelkit/mock-cli`, local development, and offline tests)
 - Interactive playgrounds & documentation: [travelkit.dev/mock](https://travelkit.dev/mock)
@@ -33,11 +33,11 @@ npx @travelkit/mock-cli --port 4010
 ## Architecture
 
 - **`packages/core` (`@travelkit/mock-core`)**: Zero-dependency Web-Standard primitives (seeded PRNG, ISO 4217 integer minor-unit pricing, Web Crypto SHA-512/SHA-256/HMAC-SHA256, TravelKit reference datasets, session store abstraction).
-- **`packages/adapters` (`@travelkit/mock-adapters`)**: 9 contract-shaped provider sandboxes with cryptographic auth verification, stateless HMAC demo OAuth tokens, HATEOAS link chains, stateful booking lifecycles, signed webhook simulator (`/_webhooks/*`), and contract tests.
+- **`packages/adapters` (`@travelkit/mock-adapters`)**: 13 contract-shaped provider sandboxes with cryptographic auth verification, stateless HMAC demo OAuth tokens, HATEOAS link chains, stateful booking lifecycles, signed webhook simulator (`/_webhooks/*`), and contract tests.
 - **`packages/cli` (`@travelkit/mock-cli`)**: Zero-config local HTTP mock server (`travelkit-mock --port 4010`) and signed localhost webhook delivery CLI (`travelkit-mock webhook`).
 - **`workers/mock-api`**: Headless Cloudflare Worker + Durable Objects (`BookingSessionDO`, ~25–30 minute inactivity TTL) + Cloudflare Rate Limiting bindings serving `https://mock.travelkit.dev`.
 
-## Active Provider Sandboxes (9 Providers)
+## Active Provider Sandboxes (13 Providers)
 
 | Provider | Category | Mock Base URL | Strict Auth |
 |---|---|---|---|
@@ -50,6 +50,10 @@ npx @travelkit/mock-cli --port 4010
 | **Airwallex Issuing v1** | Travel VCC Payments | `https://mock.travelkit.dev/airwallex` | `POST /api/v1/authentication/login` → Bearer token |
 | **Rail Europe ERA v1** | Rail Distribution | `https://mock.travelkit.dev/rail-europe` | OAuth2 `POST /oauth20/token` (live uses `auth.era.raileurope.com`) → Bearer + `X-Point-Of-Sale: tk_pos_demo` |
 | **Avis Budget Cars v2** | Car Rental (ACRISS) | `https://mock.travelkit.dev/avis-budget` | OAuth2 `POST /oauth/token/v2` → Bearer + `client_id: tk_abg_demo_client` |
+| **Amadeus Self-Service Compatibility (v2/v1)** | Flights (Migration) | `https://mock.travelkit.dev/amadeus-self-service` | OAuth2 `POST /v1/security/oauth2/token` → Bearer token |
+| **OCTO Standard Core v1** | Tours & Activities | `https://mock.travelkit.dev/octo` | `Authorization: Bearer tk_octo_demo_token` + `Octo-Capabilities: octo/pricing` |
+| **RateHawk / ETG B2B Hotel v3** | Bedbank B2B | `https://mock.travelkit.dev/ratehawk` | HTTP Basic (`tk_etg_key_id:tk_etg_demo_secret`) |
+| **Airalo Partner eSIM v2** | Travel eSIM | `https://mock.travelkit.dev/airalo` | OAuth2 `POST /v2/token` → Bearer token |
 
 Plus **Signed Webhook Simulator** (`GET /_webhooks/events`, `POST /_webhooks/preview`) with HMAC-SHA256 verification, duplicate-delivery idempotency testing (`--duplicate` across all 6 webhook providers), and 300-second cryptographic timestamp replay checks for timestamped signing schemes (`expedia-rapid`, `duffel`, `airwallex`; `hotelbeds`, `apaleo`, and `avis-budget` sign the raw body without a timestamp header). **Never send real production webhook secrets to `POST /_webhooks/preview`** — use synthetic demo secrets only.
 
@@ -57,7 +61,7 @@ Plus **Signed Webhook Simulator** (`GET /_webhooks/events`, `POST /_webhooks/pre
 
 Every deployed instance (`https://mock.travelkit.dev` and local `@travelkit/mock-cli`) exposes unauthenticated machine-readable discovery endpoints:
 
-- **`GET /openapi.json`**: Full OpenAPI 3.1.0 specification covering all 9 mock providers, paths, methods, auth schemes, control headers, and status codes.
+- **`GET /openapi.json`**: Full OpenAPI 3.1.0 specification covering all 13 mock providers, paths, methods, auth schemes, control headers, and status codes.
 - **`GET /{provider}/_endpoints`** (for example `/duffel/_endpoints`, `/expedia-rapid/_endpoints`, `/booking-com/_endpoints`): Unauthenticated per-provider discovery returning supported version(s), auth scheme, demo credentials, supported endpoints, magic fixtures, control headers, and coverage/limitations notes.
 - **`GET /index.json`** (and `GET /` with `Accept: application/json`): Enriched catalog manifest including `openapiUrl`, session TTL/isolation metadata, rate limits, `controlHeaders`, `validScenarios`, and per-provider `docsUrl`, `playgroundUrl`, `endpointsUrl`, `authScheme`, `demoAuthHint`, and `supportedOperations`.
 - **`GET /llms.txt`**: Concise Markdown discovery summary for LLM agents.
@@ -76,7 +80,7 @@ const res = await mockFetch("https://mock.travelkit.dev/expedia-rapid/v3/propert
 Requires **Node.js >= 22.12.0**.
 
 ```bash
-# Start all 9 contract-shaped sandboxes locally on http://127.0.0.1:4010
+# Start all 13 contract-shaped sandboxes locally on http://127.0.0.1:4010
 # Optional flags: --host 127.0.0.1, --rate-limit <n> (default: 1000 req/min per session/credential), --quiet
 npx @travelkit/mock-cli --port 4010
 

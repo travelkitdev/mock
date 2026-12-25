@@ -7,12 +7,22 @@ import {
   type SessionStore,
 } from "@travelkit/mock-core";
 import {
+  AIRALO_DEMO_CLIENT_ID,
+  AIRALO_DEMO_CLIENT_SECRET,
+  createAiraloHandler,
+} from "./airalo/index.js";
+import {
   AIRWALLEX_DEMO_API_KEY,
   AIRWALLEX_DEMO_CLIENT_ID,
   AIRWALLEX_DEMO_TEST_CVV,
   AIRWALLEX_DEMO_TEST_PANS,
   createAirwallexHandler,
 } from "./airwallex/index.js";
+import {
+  AMADEUS_DEMO_CLIENT_ID,
+  AMADEUS_DEMO_CLIENT_SECRET,
+  createAmadeusSelfServiceHandler,
+} from "./amadeus-self-service/index.js";
 import {
   APALEO_DEMO_CLIENT_ID,
   APALEO_DEMO_CLIENT_SECRET,
@@ -59,12 +69,18 @@ import {
 } from "./hotelbeds/index.js";
 import { FAVICON_SVG, getFaviconIcoBytes } from "./favicon.generated.js";
 import { getOgImagePngBytes } from "./og-image.generated.js";
+import { OCTO_DEMO_TOKEN, createOctoHandler } from "./octo/index.js";
 import {
   ERA_DEMO_CLIENT_ID,
   ERA_DEMO_CLIENT_SECRET,
   ERA_DEMO_POS,
   createRailEuropeHandler,
 } from "./rail-europe/index.js";
+import {
+  RATEHAWK_DEMO_API_KEY,
+  RATEHAWK_DEMO_KEY_ID,
+  createRateHawkHandler,
+} from "./ratehawk/index.js";
 import {
   WEBHOOK_EVENT_SPECS,
   WEBHOOK_PROVIDERS,
@@ -78,7 +94,9 @@ import {
   type WebhookProviderId,
 } from "./webhooks/index.js";
 
+export * as airalo from "./airalo/index.js";
 export * as airwallex from "./airwallex/index.js";
+export * as amadeusSelfService from "./amadeus-self-service/index.js";
 export * as apaleo from "./apaleo/index.js";
 export * as avisBudget from "./avis-budget/index.js";
 export * as bookingCom from "./booking-com/index.js";
@@ -86,17 +104,23 @@ export * as duffel from "./duffel/index.js";
 export * as expediaRapid from "./expedia-rapid/index.js";
 export * as getyourguide from "./getyourguide/index.js";
 export * as hotelbeds from "./hotelbeds/index.js";
+export * as octo from "./octo/index.js";
 export * as railEurope from "./rail-europe/index.js";
+export * as ratehawk from "./ratehawk/index.js";
 export * as webhooks from "./webhooks/index.js";
 
 export {
   ABG_DEMO_CLIENT_ID,
   ABG_DEMO_CLIENT_SECRET,
+  AIRALO_DEMO_CLIENT_ID,
+  AIRALO_DEMO_CLIENT_SECRET,
   AIRWALLEX_DEMO_API_KEY,
   AIRWALLEX_DEMO_CLIENT_ID,
   AIRWALLEX_DEMO_TEST_CVV,
   AIRWALLEX_DEMO_TEST_PANS,
   ALL_PROVIDER_IDS,
+  AMADEUS_DEMO_CLIENT_ID,
+  AMADEUS_DEMO_CLIENT_SECRET,
   APALEO_DEMO_CLIENT_ID,
   APALEO_DEMO_CLIENT_SECRET,
   API_PAGE_SLUGS,
@@ -113,13 +137,18 @@ export {
   GYG_DEMO_TOKEN,
   HOTELBEDS_DEMO_API_KEY,
   HOTELBEDS_DEMO_SECRET,
+  OCTO_DEMO_TOKEN,
   PROVIDER_DISCOVERY_SPECS,
+  RATEHAWK_DEMO_API_KEY,
+  RATEHAWK_DEMO_KEY_ID,
   WEBHOOK_EVENT_SPECS,
   WEBHOOK_PROVIDERS,
   buildOpenApiDocument,
   buildProviderCatalogIndex,
   buildProviderEndpointsDoc,
+  createAiraloHandler,
   createAirwallexHandler,
+  createAmadeusSelfServiceHandler,
   createApaleoHandler,
   createAvisBudgetHandler,
   createBookingComHandler,
@@ -129,7 +158,9 @@ export {
   createGetYourGuideHandler,
   createHotelbedsHandler,
   createHotelbedsSignature,
+  createOctoHandler,
   createRailEuropeHandler,
+  createRateHawkHandler,
   generateSignedWebhookEvent,
   getProviderDiscoverySpec,
   getSupportedWebhookEventTypes,
@@ -156,7 +187,7 @@ const TRAVELKIT_INLINE_LOGO_MARK =
 
 const OG_IMAGE_URL = "https://mock.travelkit.dev/og.png";
 const OG_IMAGE_ALT =
-  "TravelKit Mock Platform — 9 contract-shaped stateful travel API sandboxes on mock.travelkit.dev";
+  "TravelKit Mock Platform — 13 contract-shaped stateful travel API sandboxes on mock.travelkit.dev";
 
 const COPY_CLIENT_JS = `(function () {
   "use strict";
@@ -383,7 +414,7 @@ function renderMockLlmsTxt(origin: string): string {
     "",
     `> Independent, contract-shaped stateful travel API sandboxes for ${idx.providers.length} travel providers at ${cleanOrigin}, maintained by TravelKit (https://travelkit.dev/mock). Build and CI-test with strict auth signing, deterministic failure scenarios and HMAC-SHA256 webhooks before certifying against live provider environments.`,
     "",
-    "> **Disclaimer:** Unofficial synthetic developer simulations — not affiliated with, sponsored by, or endorsed by Expedia Group, Duffel, Hotelbeds, Booking.com, GetYourGuide, Apaleo, Airwallex, Rail Europe, or Avis Budget Group. Never send real provider credentials.",
+    "> **Disclaimer:** Unofficial synthetic developer simulations — not affiliated with, sponsored by, or endorsed by Expedia Group, Duffel, Hotelbeds, Booking.com, GetYourGuide, Apaleo, Airwallex, Rail Europe, Avis Budget Group, Amadeus IT Group, OCTO, Emerging Travel Group (RateHawk), or Airalo. Never send real provider credentials.",
     "",
     "## Contract-Shaped Provider Sandboxes",
     "",
@@ -407,9 +438,9 @@ function renderMockLandingHtml(origin: string): string {
   const canonicalOrigin = "https://mock.travelkit.dev";
   const cleanOrigin = origin.replace(/\/+$/, "");
   const idx = buildProviderCatalogIndex(cleanOrigin);
-  const pageTitle = "TravelKit Mock Platform — 9 Contract-Shaped Stateful Travel API Sandboxes";
+  const pageTitle = `TravelKit Mock Platform — ${idx.providers.length} Contract-Shaped Stateful Travel API Sandboxes`;
   const pageDesc =
-    "Unofficial, independent stateful travel API sandboxes (not affiliated with listed providers) for Expedia Rapid, Duffel, Hotelbeds, Booking.com, GetYourGuide, Apaleo, Airwallex, Rail Europe and Avis Budget — strict auth, failure scenarios and signed webhooks.";
+    "Unofficial, independent stateful travel API sandboxes (not affiliated with listed providers) for Expedia Rapid, Duffel, Hotelbeds, Booking.com, GetYourGuide, Apaleo, Airwallex, Rail Europe, Avis Budget, Amadeus Self-Service, OCTO, RateHawk and Airalo eSIM — strict auth, failure scenarios and signed webhooks.";
   const jsonLd = JSON.stringify({
     "@context": "https://schema.org",
     "@type": "WebAPI",
@@ -572,7 +603,7 @@ function renderMockLandingHtml(origin: string): string {
     <header>
       <p class="eyebrow">TravelKit.dev · Contract-Shaped Stateful Sandboxes · Zero Partner Keys</p>
       <h1>TravelKit Mock Platform</h1>
-      <p class="lead">Nine independent, contract-shaped travel API sandboxes with cryptographic auth validation, HATEOAS token chains, deterministic failure fixtures and signed webhooks. Build and CI-test locally or against <code>mock.travelkit.dev</code> before certifying with live providers.</p>
+      <p class="lead">Thirteen independent, contract-shaped travel API sandboxes with cryptographic auth validation, HATEOAS token chains, deterministic failure fixtures and signed webhooks. Build and CI-test locally or against <code>mock.travelkit.dev</code> before certifying with live providers.</p>
       <p class="lead" style="font-size:.82rem"><strong>Independent developer sandboxes:</strong> Built independently by TravelKit (Bobin Technology) from publicly accessible documentation and general travel API specifications; not affiliated with, sponsored by, or endorsed by any listed travel provider.</p>
       <div class="links">
         <a href="https://travelkit.dev/mock">Interactive Playgrounds &amp; Docs</a>
@@ -651,6 +682,10 @@ export function createUnifiedMockHandler(options?: {
   const airwallex = createAirwallexHandler(common);
   const railEurope = createRailEuropeHandler(common);
   const avisBudget = createAvisBudgetHandler(common);
+  const amadeusSelfService = createAmadeusSelfServiceHandler(common);
+  const octo = createOctoHandler(common);
+  const ratehawk = createRateHawkHandler(common);
+  const airalo = createAiraloHandler(common);
 
   async function dispatchUnified(request: Request): Promise<Response> {
     if (request.method === "OPTIONS") return buildPreflightResponse();
@@ -901,6 +936,47 @@ export function createUnifiedMockHandler(options?: {
       return avisBudget(request);
     }
 
+    if (
+      pathname === "/amadeus-self-service" ||
+      pathname.startsWith("/amadeus-self-service/") ||
+      pathname === "/v1/security/oauth2/token" ||
+      pathname === "/v2/shopping/flight-offers" ||
+      pathname === "/v1/shopping/flight-offers/pricing" ||
+      pathname === "/v1/booking/flight-orders" ||
+      pathname.startsWith("/v1/booking/flight-orders/")
+    ) {
+      return amadeusSelfService(request);
+    }
+
+    if (
+      pathname === "/octo" ||
+      pathname.startsWith("/octo/") ||
+      pathname === "/capabilities" ||
+      pathname === "/products"
+    ) {
+      return octo(request);
+    }
+
+    if (
+      pathname === "/ratehawk" ||
+      pathname.startsWith("/ratehawk/") ||
+      pathname.startsWith("/api/b2b/v3/")
+    ) {
+      return ratehawk(request);
+    }
+
+    if (
+      pathname === "/airalo" ||
+      pathname.startsWith("/airalo/") ||
+      pathname === "/v2/token" ||
+      pathname === "/v2/packages" ||
+      pathname === "/v2/orders" ||
+      pathname === "/v2/orders/topups" ||
+      pathname.startsWith("/v2/sims/")
+    ) {
+      return airalo(request);
+    }
+
     return jsonResponse(
       {
         type: "not_found",
@@ -980,6 +1056,10 @@ export function createMockFetch(
     airwallex: createAirwallexHandler(baseOpts),
     "rail-europe": createRailEuropeHandler(baseOpts),
     "avis-budget": createAvisBudgetHandler(baseOpts),
+    "amadeus-self-service": createAmadeusSelfServiceHandler(baseOpts),
+    octo: createOctoHandler(baseOpts),
+    ratehawk: createRateHawkHandler(baseOpts),
+    airalo: createAiraloHandler(baseOpts),
   };
 
   const handler = map[provider];

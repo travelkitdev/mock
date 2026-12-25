@@ -11,14 +11,14 @@ import { formatHostForUrl, startMockServer } from "../dist/server.js";
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-test("CLI unified handler serves all 9 contract-shaped providers and health endpoint", async () => {
+test("CLI unified handler serves all 13 contract-shaped providers and health endpoint", async () => {
   const handler = createUnifiedMockHandler({ baseOrigin: "http://127.0.0.1:4010" });
 
   const health = await handler(new Request("http://127.0.0.1:4010/health"));
   assert.equal(health.status, 200);
   const body = await health.json();
   assert.equal(body.status, "ok");
-  assert.equal(body.providers.length, 9);
+  assert.equal(body.providers.length, 13);
   assert.equal(body.webhooks, true);
 
   const index = await handler(new Request("http://127.0.0.1:4010/"));

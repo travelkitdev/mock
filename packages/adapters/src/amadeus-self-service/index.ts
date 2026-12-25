@@ -1,0 +1,677 @@
+import {
+  MAX_REQUEST_BODY_BYTES,
+  applyPercentMinor,
+  buildPreflightResponse,
+  computeTimeoutExtraDelayMs,
+  createPrng,
+  formatMinorUnits,
+  hashStringToSeed,
+  invalidScenarioResponse,
+  jsonResponse,
+  mintSignedDemoToken,
+  parseIsoDate,
+  parseMockControlHeaders,
+  randomDigits,
+  randomTokenId,
+  readLimitedBody,
+  readLimitedJsonBody,
+  safeDecodePathSegment,
+  sleepMs,
+  timingSafeEqual,
+  todayIsoUtc,
+  usdToMinorUnits,
+  validateOptionalStorageKeyPart,
+  validateStorageKeyPart,
+  verifySignedDemoToken,
+  type AuthMode,
+  type MockControlHeaders,
+  type RateLimitState,
+  type SessionStore,
+} from "@travelkit/mock-core";
+
+export const AMADEUS_DEMO_CLIENT_ID = "tk_ama_demo_key";
+export const AMADEUS_DEMO_CLIENT_SECRET = "tk_ama_demo_secret";
+
+const TOKEN_TTL_SECONDS = 30 * 60;
+const ORDER_TTL_SECONDS = 30 * 60;
+
+export interface AmadeusSelfServiceAdapterOptions {
+  sessionStore: SessionStore;
+  rateLimitPerMinute?: number;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+interface AmadeusCtx {
+  request: Request;
+  url: URL;
+  path: string;
+  control: MockControlHeaders;
+  sessionId: string;
+  rateLimit: RateLimitState;
+  nowMs: number;
+  store: SessionStore;
+}
+
+interface SyntheticFlightOffer {
+  type: "flight-offer";
+  id: string;
+  source: "GDS";
+  instantTicketingRequired: false;
+  nonHomogeneous: false;
+  oneWay: boolean;
+  lastTicketingDate: string;
+  numberOfBookableSeats: number;
+  itineraries: Array<{
+    duration: string;
+    segments: Array<{
+      departure: { iataCode: string; terminal?: string; at: string };
+      arrival: { iataCode: string; terminal?: string; at: string };
+      carrierCode: string;
+      number: string;
+      aircraft: { code: string };
+      duration: string;
+      id: string;
+      numberOfStops: number;
+    }>;
+  }>;
+  price: {
+    currency: string;
+    total: string;
+    base: string;
+    grandTotal: string;
+  };
+  validatingAirlineCodes: string[];
+}
+
+interface StoredFlightOrder {
+  type: "flight-order";
+  id: string;
+  queuingOfficeId: string;
+  status: "CONFIRMED" | "CANCELLED";
+  associatedRecords: Array<{
+    reference: string;
+    creationDate: string;
+    originSystemCode: "GDS";
+    flightOfferId: string;
+  }>;
+  flightOffers: SyntheticFlightOffer[];
+  travelers: Array<{
+    id: string;
+    name: { firstName: string; lastName: string };
+    contact?: { emailAddress?: string };
+  }>;
+  createdAt: string;
+}
+
+function amaMeta(ctx: AmadeusCtx, scenarioApplied?: string | null) {
+  return {
+    provider: "amadeus-self-service",
+    providerVersion: "v2",
+    sessionId: ctx.sessionId,
+    rateLimit: ctx.rateLimit,
+    scenarioApplied: scenarioApplied ?? ctx.control.scenario,
+  };
+}
+
+function amaError(
+  ctx: AmadeusCtx,
+  status: number,
+  code: number,
+  title: string,
+  detail: string,
+  extra?: { headers?: Record<string, string>; scenarioApplied?: string | null },
+): Response {
+  return jsonResponse(
+    { errors: [{ status, code, title, detail }] },
+    { ...amaMeta(ctx, extra?.scenarioApplied), status, headers: extra?.headers },
+  );
+}
+
+function normalizePath(pathname: string): string {
+  const stripped = pathname.replace(/^\/amadeus-self-service(?=\/|$)/i, "");
+  return stripped.replace(/\/+$/, "") || "/";
+}
+
+async function handleOAuthToken(
+  request: Request,
+  store: SessionStore,
+  control: MockControlHeaders,
+  rateLimitPerMinute: number,
+  nowMs: number,
+  sleep: (ms: number) => Promise<void>,
+): Promise<Response> {
+  const rateLimitSession = control.sessionId ?? "ama:oauth";
+  const rateLimit = await store.checkRateLimit(rateLimitSession, rateLimitPerMinute, nowMs);
+  if (rateLimit.exceeded) {
+    return jsonResponse(
+      { error: "rate_limit_exceeded", error_description: "Mock token endpoint rate limit exceeded." },
+      {
+        status: 429,
+        provider: "amadeus-self-service",
+        providerVersion: "v2",
+        rateLimit,
+        headers: { "Retry-After": "15", "X-TravelKit-RateLimit-Reason": "mock-quota" },
+      },
+    );
+  }
+
+  const bodyRes = await readLimitedBody(request, MAX_REQUEST_BODY_BYTES);
+  if (!bodyRes.ok) {
+    return jsonResponse(
+      { error: "invalid_request", error_description: bodyRes.error },
+      { status: 413, provider: "amadeus-self-service", providerVersion: "v2", rateLimit },
+    );
+  }
+
+  const contentType = request.headers.get("content-type") ?? "";
+  let grantType = "";
+  let clientId = "";
+  let clientSecret = "";
+
+  if (contentType.includes("application/json")) {
+    try {
+      const parsed: unknown = JSON.parse(bodyRes.text);
+      const j =
+        parsed && typeof parsed === "object" && !Array.isArray(parsed)
+          ? (parsed as Record<string, unknown>)
+          : {};
+      grantType = typeof j.grant_type === "string" ? j.grant_type : "";
+      clientId = typeof j.client_id === "string" ? j.client_id : "";
+      clientSecret = typeof j.client_secret === "string" ? j.client_secret : "";
+    } catch {
+      return jsonResponse(
+        { error: "invalid_request", error_description: "Invalid JSON body." },
+        { status: 400, provider: "amadeus-self-service", providerVersion: "v2", rateLimit },
+      );
+    }
+  } else {
+    const params = new URLSearchParams(bodyRes.text);
+    grantType = params.get("grant_type") ?? "";
+    clientId = params.get("client_id") ?? "";
+    clientSecret = params.get("client_secret") ?? "";
+  }
+
+  if (grantType !== "client_credentials") {
+    return jsonResponse(
+      { error: "unsupported_grant_type", error_description: "Use grant_type=client_credentials." },
+      { status: 400, provider: "amadeus-self-service", providerVersion: "v2", rateLimit },
+    );
+  }
+
+  const expectedSecret =
+    clientId === AMADEUS_DEMO_CLIENT_ID
+      ? AMADEUS_DEMO_CLIENT_SECRET
+      : /^tk_[a-zA-Z0-9_-]{2,64}$/.test(clientId)
+        ? `${clientId}_secret`
+        : null;
+
+  if (!expectedSecret) {
+    return jsonResponse(
+      {
+        error: "invalid_client",
+        error_description: `Refusing non-demo client_id. Use '${AMADEUS_DEMO_CLIENT_ID}' / '${AMADEUS_DEMO_CLIENT_SECRET}'.`,
+      },
+      { status: 400, provider: "amadeus-self-service", providerVersion: "v2", rateLimit },
+    );
+  }
+  if (!timingSafeEqual(clientSecret, expectedSecret)) {
+    return jsonResponse(
+      { error: "invalid_client", error_description: "Invalid client_secret." },
+      { status: 401, provider: "amadeus-self-service", providerVersion: "v2", rateLimit },
+    );
+  }
+
+  if (control.latencyMs > 0) await sleep(control.latencyMs);
+
+  const accessToken = await mintSignedDemoToken("tk_ama_at", {
+    provider: "amadeus-self-service",
+    clientId,
+    expMs: nowMs + TOKEN_TTL_SECONDS * 1000,
+  });
+
+  return jsonResponse(
+    {
+      type: "amadeusOAuth2Token",
+      username: "travelkit-demo@mock.travelkit.dev",
+      application_name: "TravelKit Synthetic Compatibility App",
+      client_id: clientId,
+      token_type: "Bearer",
+      access_token: accessToken,
+      expires_in: TOKEN_TTL_SECONDS,
+      state: "approved",
+      scope: "",
+    },
+    {
+      provider: "amadeus-self-service",
+      providerVersion: "v2",
+      sessionId: control.sessionId ?? `ama:${clientId}`,
+      rateLimit,
+    },
+  );
+}
+
+async function verifyBearerToken(
+  headers: Headers,
+  authMode: AuthMode,
+  nowMs: number,
+): Promise<{ ok: true; clientId: string } | { ok: false; status: 400 | 401; message: string; hint: string }> {
+  if (authMode === "permissive") return { ok: true, clientId: AMADEUS_DEMO_CLIENT_ID };
+  const auth = headers.get("authorization")?.trim();
+  if (!auth || !/^Bearer\s+\S+$/i.test(auth)) {
+    return {
+      ok: false,
+      status: 401,
+      message: "Missing OAuth2 Bearer token. Obtain one from POST /v1/security/oauth2/token.",
+      hint: "missing-bearer-token",
+    };
+  }
+  const token = auth.replace(/^Bearer\s+/i, "");
+  if (!token.startsWith("tk_ama_at_")) {
+    return {
+      ok: false,
+      status: 400,
+      message: "Refusing non-demo Amadeus Bearer token. Mint a demo token via POST /v1/security/oauth2/token.",
+      hint: "non-demo-token-blocked",
+    };
+  }
+  const verified = await verifySignedDemoToken(token, "tk_ama_at", "amadeus-self-service", nowMs);
+  if (!verified.ok) {
+    return {
+      ok: false,
+      status: 401,
+      message: "OAuth2 access token is invalid or expired.",
+      hint: "token-expired",
+    };
+  }
+  return { ok: true, clientId: verified.clientId };
+}
+
+function buildSyntheticOffers(
+  origin: string,
+  destination: string,
+  departureDate: string,
+  returnDate: string | null,
+  adults: number,
+  currency: string,
+  seed: number,
+  max: number,
+): SyntheticFlightOffer[] {
+  const rng = createPrng(seed);
+  const carriers = ["TK", "LH", "BA", "AF"];
+  const count = Math.min(Math.max(1, max), 4);
+  const offers: SyntheticFlightOffer[] = [];
+
+  for (let i = 0; i < count; i++) {
+    const carrier = carriers[i % carriers.length]!;
+    const baseUsd = (180 + i * 45 + Math.floor(rng() * 35)) * adults * (returnDate ? 1.85 : 1);
+    const totalMinor = usdToMinorUnits(Math.round(baseUsd), currency);
+    const baseMinor = Math.round(totalMinor * 0.78);
+    const depHour = String(8 + i * 3).padStart(2, "0");
+    const arrHour = String(11 + i * 3).padStart(2, "0");
+    const itineraries: SyntheticFlightOffer["itineraries"] = [
+      {
+        duration: "PT3H45M",
+        segments: [
+          {
+            departure: { iataCode: origin, terminal: "1", at: `${departureDate}T${depHour}:15:00` },
+            arrival: { iataCode: destination, terminal: "2", at: `${departureDate}T${arrHour}:00:00` },
+            carrierCode: carrier,
+            number: String(1900 + i * 11),
+            aircraft: { code: "321" },
+            duration: "PT3H45M",
+            id: "1",
+            numberOfStops: 0,
+          },
+        ],
+      },
+    ];
+    if (returnDate) {
+      itineraries.push({
+        duration: "PT3H50M",
+        segments: [
+          {
+            departure: { iataCode: destination, terminal: "2", at: `${returnDate}T14:20:00` },
+            arrival: { iataCode: origin, terminal: "1", at: `${returnDate}T18:10:00` },
+            carrierCode: carrier,
+            number: String(1901 + i * 11),
+            aircraft: { code: "321" },
+            duration: "PT3H50M",
+            id: "2",
+            numberOfStops: 0,
+          },
+        ],
+      });
+    }
+    const totalStr = formatMinorUnits(totalMinor, currency);
+    offers.push({
+      type: "flight-offer",
+      id: String(i + 1),
+      source: "GDS",
+      instantTicketingRequired: false,
+      nonHomogeneous: false,
+      oneWay: !returnDate,
+      lastTicketingDate: departureDate,
+      numberOfBookableSeats: 7 - i,
+      itineraries,
+      price: {
+        currency,
+        total: totalStr,
+        base: formatMinorUnits(baseMinor, currency),
+        grandTotal: totalStr,
+      },
+      validatingAirlineCodes: [carrier],
+    });
+  }
+  return offers;
+}
+
+export function createAmadeusSelfServiceHandler(options: AmadeusSelfServiceAdapterOptions) {
+  const rateLimitPerMinute = options.rateLimitPerMinute ?? 300;
+  const nowFn = options.now ?? (() => Date.now());
+  const sleep = options.sleep ?? sleepMs;
+
+  return async function handleAmadeusSelfServiceRequest(request: Request): Promise<Response> {
+    if (request.method === "OPTIONS") return buildPreflightResponse();
+
+    const nowMs = nowFn();
+    const url = new URL(request.url);
+    const path = normalizePath(url.pathname);
+    const control = parseMockControlHeaders(request.headers);
+
+    if (control.invalidScenario) {
+      return invalidScenarioResponse(control.invalidScenario, {
+        provider: "amadeus-self-service",
+        providerVersion: "v2",
+      });
+    }
+
+    if (path === "/v1/security/oauth2/token") {
+      if (request.method !== "POST") {
+        return jsonResponse(
+          { errors: [{ status: 405, code: 405, title: "METHOD NOT ALLOWED", detail: "Allowed: POST, OPTIONS." }] },
+          { status: 405, provider: "amadeus-self-service", providerVersion: "v2", headers: { Allow: "POST, OPTIONS" } },
+        );
+      }
+      return handleOAuthToken(request, options.sessionStore, control, rateLimitPerMinute, nowMs, sleep);
+    }
+
+    const auth = await verifyBearerToken(request.headers, control.authMode, nowMs);
+    if (!auth.ok) {
+      return jsonResponse(
+        { errors: [{ status: auth.status, code: 38192, title: "INVALID ACCESS TOKEN", detail: auth.message }] },
+        {
+          status: auth.status,
+          provider: "amadeus-self-service",
+          providerVersion: "v2",
+          headers: { "X-TravelKit-Auth-Hint": auth.hint },
+        },
+      );
+    }
+
+    const sessionId = control.sessionId ?? `ama:${auth.clientId}`;
+    const rateLimit = await options.sessionStore.checkRateLimit(sessionId, rateLimitPerMinute, nowMs);
+    const ctx: AmadeusCtx = {
+      request,
+      url,
+      path,
+      control,
+      sessionId,
+      rateLimit,
+      nowMs,
+      store: options.sessionStore,
+    };
+
+    if (rateLimit.exceeded) {
+      return amaError(ctx, 429, 38194, "RATE LIMIT EXCEEDED", "Rate limit exceeded.", {
+        headers: { "Retry-After": "15", "X-TravelKit-RateLimit-Reason": "mock-quota" },
+        scenarioApplied: "mock-quota",
+      });
+    }
+
+    let appliedLatencyMs = 0;
+    if (control.latencyMs > 0) {
+      await sleep(control.latencyMs);
+      appliedLatencyMs = control.latencyMs;
+    }
+
+    if (control.scenario === "rate-limit") {
+      return amaError(ctx, 429, 38194, "RATE LIMIT EXCEEDED", "Simulated Amadeus 429 rate limit.", {
+        headers: { "Retry-After": "15" },
+        scenarioApplied: "rate-limit",
+      });
+    }
+    if (control.scenario === "upstream-500") {
+      return amaError(ctx, 500, 141, "SYSTEM ERROR HAS OCCURRED", "Simulated Amadeus 500 error.", {
+        scenarioApplied: "upstream-500",
+      });
+    }
+    if (control.scenario === "timeout") {
+      const extraDelay = computeTimeoutExtraDelayMs(control, appliedLatencyMs);
+      if (extraDelay > 0) await sleep(extraDelay);
+      return amaError(ctx, 504, 504, "GATEWAY TIMEOUT", "Simulated Amadeus 504 timeout.", {
+        scenarioApplied: "timeout",
+      });
+    }
+
+    const methodNotAllowed = (allow: string) =>
+      amaError(ctx, 405, 405, "METHOD NOT ALLOWED", `HTTP ${request.method} not allowed on ${path}. Allowed: ${allow}.`, {
+        headers: { Allow: allow },
+      });
+
+    // 1. GET /v2/shopping/flight-offers
+    if (path === "/v2/shopping/flight-offers") {
+      if (request.method !== "GET") return methodNotAllowed("GET, OPTIONS");
+      const origin = (url.searchParams.get("originLocationCode")?.trim() || "").toUpperCase();
+      const destination = (url.searchParams.get("destinationLocationCode")?.trim() || "").toUpperCase();
+      const departureDate = url.searchParams.get("departureDate")?.trim() || "";
+      const returnDate = url.searchParams.get("returnDate")?.trim() || null;
+      const currency = (url.searchParams.get("currencyCode")?.trim() || "EUR").toUpperCase();
+      const rawAdults = url.searchParams.get("adults") ?? "1";
+      const rawMax = url.searchParams.get("max") ?? "3";
+
+      if (!/^[A-Z0-9]{3}$/.test(origin) || !/^[A-Z0-9]{3}$/.test(destination)) {
+        return amaError(ctx, 400, 477, "INVALID FORMAT", "originLocationCode and destinationLocationCode must be 3-char IATA codes.");
+      }
+      const todayIso = todayIsoUtc(new Date(nowMs));
+      if (!parseIsoDate(departureDate) || departureDate < todayIso) {
+        return amaError(ctx, 400, 425, "INVALID DATE", "departureDate must be a valid future YYYY-MM-DD date.");
+      }
+      if (returnDate && (!parseIsoDate(returnDate) || returnDate < departureDate)) {
+        return amaError(ctx, 400, 425, "INVALID DATE", "returnDate must be on or after departureDate.");
+      }
+      if (!/^\d+$/.test(rawAdults) || Number(rawAdults) < 1 || Number(rawAdults) > 9) {
+        return amaError(ctx, 400, 477, "INVALID FORMAT", "adults must be an integer between 1 and 9.");
+      }
+      const max = /^\d+$/.test(rawMax) ? Math.min(10, Math.max(1, Number(rawMax))) : 3;
+
+      if (destination === "RL1") {
+        return amaError(ctx, 429, 38194, "RATE LIMIT EXCEEDED", "Magic destination RL1 rate limit.", {
+          headers: { "Retry-After": "15" },
+          scenarioApplied: "magic:rate-limit",
+        });
+      }
+      if (destination === "EM1" || control.scenario === "empty-result") {
+        return jsonResponse({ meta: { count: 0 }, data: [] }, amaMeta(ctx, control.scenario ?? "magic:empty-result"));
+      }
+
+      const seed = control.seed ?? hashStringToSeed(`${origin}:${destination}:${departureDate}:${returnDate ?? ""}:${currency}`);
+      const offers = buildSyntheticOffers(origin, destination, departureDate, returnDate, Number(rawAdults), currency, seed, max);
+      return jsonResponse(
+        {
+          meta: { count: offers.length },
+          data: offers,
+          dictionaries: {
+            carriers: { TK: "TURKISH AIRLINES", LH: "LUFTHANSA", BA: "BRITISH AIRWAYS", AF: "AIR FRANCE" },
+          },
+        },
+        amaMeta(ctx),
+      );
+    }
+
+    // 2. POST /v1/shopping/flight-offers/pricing
+    if (path === "/v1/shopping/flight-offers/pricing") {
+      if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS");
+      const parsedBody = await readLimitedJsonBody<{
+        data?: { type?: string; flightOffers?: SyntheticFlightOffer[] };
+      }>(request, MAX_REQUEST_BODY_BYTES);
+      if (!parsedBody.ok) {
+        return amaError(ctx, parsedBody.status, 477, "INVALID BODY", parsedBody.error);
+      }
+      const offers = parsedBody.data.data?.flightOffers;
+      if (!Array.isArray(offers) || offers.length === 0) {
+        return amaError(ctx, 400, 32171, "MANDATORY DATA MISSING", "data.flightOffers must contain at least one flight-offer.");
+      }
+      const firstDest = offers[0]?.itineraries?.[0]?.segments?.at(-1)?.arrival?.iataCode?.toUpperCase() ?? "";
+      if (firstDest === "SO1" || control.scenario === "sold-out") {
+        return amaError(ctx, 400, 4926, "NO FARE APPLICABLE", "No seats available for the selected flight offer.", {
+          scenarioApplied: control.scenario ?? "magic:sold-out",
+        });
+      }
+
+      const priceChanged = firstDest === "PC1" || control.scenario === "price-changed";
+      const repriced = offers.map((offer) => {
+        if (!priceChanged) return offer;
+        const curr = offer.price?.currency || "EUR";
+        const origNum = Number.parseFloat(offer.price?.total || "220.00");
+        const origMinor = Math.round((Number.isFinite(origNum) ? origNum : 220) * 100);
+        const bumpedMinor = applyPercentMinor(origMinor, 12);
+        const bumpedStr = formatMinorUnits(bumpedMinor, curr);
+        return {
+          ...offer,
+          price: {
+            ...offer.price,
+            currency: curr,
+            total: bumpedStr,
+            grandTotal: bumpedStr,
+          },
+        };
+      });
+
+      return jsonResponse(
+        {
+          data: {
+            type: "flight-offers-pricing",
+            flightOffers: repriced,
+            bookingRequirements: { emailAddressRequired: true, mobilePhoneNumberRequired: false },
+          },
+          warnings: priceChanged
+            ? [{ status: 200, code: 37200, title: "PRICE DISCREPANCY", detail: "Fare increased by 12% since shopping." }]
+            : [],
+        },
+        amaMeta(ctx, priceChanged ? (control.scenario ?? "magic:price-changed") : null),
+      );
+    }
+
+    // 3. POST /v1/booking/flight-orders
+    if (path === "/v1/booking/flight-orders") {
+      if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS");
+      const parsedBody = await readLimitedJsonBody<{
+        data?: {
+          type?: string;
+          flightOffers?: SyntheticFlightOffer[];
+          travelers?: Array<{
+            id?: string;
+            name?: { firstName?: string; lastName?: string };
+            contact?: { emailAddress?: string };
+          }>;
+        };
+      }>(request, MAX_REQUEST_BODY_BYTES);
+      if (!parsedBody.ok) {
+        return amaError(ctx, parsedBody.status, 477, "INVALID BODY", parsedBody.error);
+      }
+
+      const idemCheck = validateOptionalStorageKeyPart(request.headers.get("idempotency-key"), "Idempotency-Key");
+      if (!idemCheck.ok) return amaError(ctx, 400, 477, "INVALID HEADER", idemCheck.error);
+      const idemKey = idemCheck.value;
+      if (idemKey) {
+        const existingId = await ctx.store.get<string>(sessionId, `ama_idem:${idemKey}`);
+        if (existingId) {
+          const existing = await ctx.store.get<StoredFlightOrder>(sessionId, `ama_ord:${existingId}`);
+          if (existing) return jsonResponse({ data: existing }, { ...amaMeta(ctx), status: 201 });
+        }
+      }
+
+      const offers = parsedBody.data.data?.flightOffers;
+      const travelers = parsedBody.data.data?.travelers;
+      if (!Array.isArray(offers) || offers.length === 0 || !Array.isArray(travelers) || travelers.length === 0) {
+        return amaError(ctx, 400, 32171, "MANDATORY DATA MISSING", "data.flightOffers and data.travelers are required.");
+      }
+      const firstDest = offers[0]?.itineraries?.[0]?.segments?.at(-1)?.arrival?.iataCode?.toUpperCase() ?? "";
+      if (firstDest === "SO1" || control.scenario === "sold-out") {
+        return amaError(ctx, 400, 34651, "SEGMENT SELL FAILURE", "Could not confirm seat inventory for selected offer.", {
+          scenarioApplied: control.scenario ?? "magic:sold-out",
+        });
+      }
+      const firstEmail = travelers[0]?.contact?.emailAddress?.toLowerCase() ?? "";
+      if (control.scenario === "payment-failed" || firstEmail === "decline@mock.travelkit.dev") {
+        return amaError(ctx, 402, 34655, "PAYMENT FAILED", "Simulated ticketing payment authorization declined.", {
+          scenarioApplied: control.scenario ?? "magic:payment-failed",
+        });
+      }
+
+      const rng = createPrng(hashStringToSeed(`${sessionId}:${offers[0]?.id ?? "1"}:${travelers[0]?.name?.lastName ?? "G"}:${nowMs}`));
+      const orderId = `eJzTd9f3${randomTokenId("ama", 8)}`;
+      const pnr = `TK${randomDigits(rng, 4)}`;
+      const order: StoredFlightOrder = {
+        type: "flight-order",
+        id: orderId,
+        queuingOfficeId: "NCE1A0950",
+        status: "CONFIRMED",
+        associatedRecords: [
+          {
+            reference: pnr,
+            creationDate: new Date(nowMs).toISOString(),
+            originSystemCode: "GDS",
+            flightOfferId: offers[0]?.id ?? "1",
+          },
+        ],
+        flightOffers: offers,
+        travelers: travelers.map((t, idx) => ({
+          id: t.id ?? String(idx + 1),
+          name: {
+            firstName: t.name?.firstName ?? "JANE",
+            lastName: t.name?.lastName ?? "DOE",
+          },
+          ...(t.contact?.emailAddress ? { contact: { emailAddress: t.contact.emailAddress } } : {}),
+        })),
+        createdAt: new Date(nowMs).toISOString(),
+      };
+
+      await ctx.store.set(sessionId, `ama_ord:${orderId}`, order, ORDER_TTL_SECONDS);
+      if (idemKey) {
+        await ctx.store.set(sessionId, `ama_idem:${idemKey}`, orderId, ORDER_TTL_SECONDS);
+      }
+
+      return jsonResponse({ data: order }, { ...amaMeta(ctx), status: 201 });
+    }
+
+    // 4. GET / DELETE /v1/booking/flight-orders/{id}
+    const orderMatch = /^\/v1\/booking\/flight-orders\/([^/]+)$/.exec(path);
+    if (orderMatch) {
+      if (request.method !== "GET" && request.method !== "DELETE") {
+        return methodNotAllowed("GET, DELETE, OPTIONS");
+      }
+      const id = safeDecodePathSegment(orderMatch[1]!);
+      if (id === null) return amaError(ctx, 400, 477, "INVALID FORMAT", "Malformed URL-encoded flight order ID.");
+      const idCheck = validateStorageKeyPart(id, "flightOrderId");
+      if (!idCheck.ok) return amaError(ctx, 400, 477, "INVALID FORMAT", idCheck.error);
+
+      const order = await ctx.store.get<StoredFlightOrder>(sessionId, `ama_ord:${id}`);
+      if (!order) {
+        return amaError(ctx, 404, 1797, "NOT FOUND", `Flight order '${id}' not found in active session.`);
+      }
+      if (request.method === "GET") {
+        return jsonResponse({ data: order }, amaMeta(ctx));
+      }
+      if (order.status === "CANCELLED") {
+        return amaError(ctx, 409, 34656, "ALREADY CANCELLED", `Flight order '${id}' is already cancelled.`);
+      }
+      order.status = "CANCELLED";
+      await ctx.store.set(sessionId, `ama_ord:${id}`, order, ORDER_TTL_SECONDS);
+      return jsonResponse(null, { ...amaMeta(ctx), status: 204 });
+    }
+
+    return amaError(ctx, 404, 38196, "RESOURCE NOT FOUND", `Unsupported Amadeus Self-Service compatibility endpoint: ${request.method} ${path}.`);
+  };
+}

@@ -1,5 +1,7 @@
 import { KNOWN_SCENARIOS } from "@travelkit/mock-core";
+import { AIRALO_DEMO_CLIENT_ID, AIRALO_DEMO_CLIENT_SECRET } from "./airalo/index.js";
 import { AIRWALLEX_DEMO_API_KEY, AIRWALLEX_DEMO_CLIENT_ID } from "./airwallex/index.js";
+import { AMADEUS_DEMO_CLIENT_ID, AMADEUS_DEMO_CLIENT_SECRET } from "./amadeus-self-service/index.js";
 import { APALEO_DEMO_CLIENT_ID, APALEO_DEMO_CLIENT_SECRET } from "./apaleo/index.js";
 import { ABG_DEMO_CLIENT_ID, ABG_DEMO_CLIENT_SECRET } from "./avis-budget/index.js";
 import { ERA_DEMO_CLIENT_ID, ERA_DEMO_CLIENT_SECRET } from "./rail-europe/index.js";
@@ -3089,6 +3091,407 @@ export const OPENAPI_COMPONENTS_SCHEMAS: Readonly<Record<string, OpenApiSchemaOb
       },
     },
   },
+
+  // ─── 10. Amadeus Self-Service Compatibility Schemas ──────────────────────
+  AmadeusTokenRequest: {
+    type: "object",
+    required: ["grant_type", "client_id", "client_secret"],
+    properties: {
+      grant_type: { type: "string", enum: ["client_credentials"] },
+      client_id: { type: "string" },
+      client_secret: { type: "string" },
+    },
+    example: {
+      grant_type: "client_credentials",
+      client_id: AMADEUS_DEMO_CLIENT_ID,
+      client_secret: AMADEUS_DEMO_CLIENT_SECRET,
+    },
+  },
+  AmadeusTokenResponse: {
+    type: "object",
+    properties: {
+      type: { type: "string" },
+      token_type: { type: "string" },
+      access_token: { type: "string" },
+      expires_in: { type: "integer" },
+      state: { type: "string" },
+    },
+  },
+  AmadeusFlightOffersResponse: {
+    type: "object",
+    properties: {
+      meta: { type: "object", properties: { count: { type: "integer" } } },
+      data: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            type: { type: "string" },
+            id: { type: "string" },
+            price: {
+              type: "object",
+              properties: { currency: ISO_CURRENCY_SCHEMA, total: { type: "string" }, grandTotal: { type: "string" } },
+            },
+          },
+        },
+      },
+    },
+  },
+  AmadeusPricingRequest: {
+    type: "object",
+    required: ["data"],
+    properties: {
+      data: {
+        type: "object",
+        properties: {
+          type: { type: "string", enum: ["flight-offers-pricing"] },
+          flightOffers: { type: "array", items: { type: "object", properties: { id: { type: "string" } } } },
+        },
+      },
+    },
+    example: {
+      data: {
+        type: "flight-offers-pricing",
+        flightOffers: [{ type: "flight-offer", id: "1", price: { currency: "EUR", total: "220.00" } }],
+      },
+    },
+  },
+  AmadeusPricingResponse: {
+    type: "object",
+    properties: {
+      data: {
+        type: "object",
+        properties: {
+          type: { type: "string" },
+          flightOffers: { type: "array", items: { type: "object", properties: { id: { type: "string" } } } },
+        },
+      },
+      warnings: { type: "array", items: { type: "object", properties: { code: { type: "integer" }, title: { type: "string" } } } },
+    },
+  },
+  AmadeusCreateOrderRequest: {
+    type: "object",
+    required: ["data"],
+    properties: {
+      data: {
+        type: "object",
+        properties: {
+          type: { type: "string", enum: ["flight-order"] },
+          flightOffers: { type: "array", items: { type: "object", properties: { id: { type: "string" } } } },
+          travelers: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                id: { type: "string" },
+                name: { type: "object", properties: { firstName: { type: "string" }, lastName: { type: "string" } } },
+              },
+            },
+          },
+        },
+      },
+    },
+    example: {
+      data: {
+        type: "flight-order",
+        flightOffers: [{ type: "flight-offer", id: "1", price: { currency: "EUR", total: "220.00" } }],
+        travelers: [{ id: "1", name: { firstName: "ADA", lastName: "LOVELACE" }, contact: { emailAddress: "ada@example.test" } }],
+      },
+    },
+  },
+  AmadeusFlightOrderResponse: {
+    type: "object",
+    properties: {
+      data: {
+        type: "object",
+        properties: {
+          type: { type: "string" },
+          id: { type: "string" },
+          status: { type: "string" },
+          associatedRecords: { type: "array", items: { type: "object", properties: { reference: { type: "string" } } } },
+        },
+      },
+    },
+  },
+
+  // ─── 11. OCTO Open Connectivity Standard Schemas ─────────────────────────
+  OctoCapabilitiesResponse: {
+    type: "array",
+    items: {
+      type: "object",
+      properties: { id: { type: "string" }, revision: { type: "integer" }, required: { type: "boolean" } },
+    },
+  },
+  OctoProductsResponse: {
+    type: "array",
+    items: {
+      type: "object",
+      properties: {
+        id: { type: "string" },
+        internalName: { type: "string" },
+        timeZone: { type: "string" },
+      },
+    },
+  },
+  OctoAvailabilityRequest: {
+    type: "object",
+    required: ["productId", "localDateStart"],
+    properties: {
+      productId: { type: "string" },
+      optionId: { type: "string" },
+      localDateStart: ISO_DATE_SCHEMA,
+      localDateEnd: ISO_DATE_SCHEMA,
+      currency: ISO_CURRENCY_SCHEMA,
+    },
+    example: {
+      productId: "prod_tk_bosphorus_cruise",
+      optionId: "opt_standard",
+      localDateStart: "2027-06-15",
+      localDateEnd: "2027-06-15",
+      currency: "EUR",
+    },
+  },
+  OctoAvailabilityResponse: {
+    type: "array",
+    items: {
+      type: "object",
+      properties: {
+        id: { type: "string" },
+        status: { type: "string" },
+        vacancies: { type: "integer" },
+        localDateTimeStart: { type: "string" },
+      },
+    },
+  },
+  OctoCreateBookingRequest: {
+    type: "object",
+    required: ["productId", "optionId", "availabilityId", "unitItems"],
+    properties: {
+      productId: { type: "string" },
+      optionId: { type: "string" },
+      availabilityId: { type: "string" },
+      resellerReference: { type: "string" },
+      unitItems: { type: "array", items: { type: "object", properties: { unitId: { type: "string" } } } },
+    },
+    example: {
+      productId: "prod_tk_bosphorus_cruise",
+      optionId: "opt_standard",
+      availabilityId: "2027-06-15T10:00:00Z",
+      unitItems: [{ unitId: "unit_adult" }, { unitId: "unit_adult" }],
+    },
+  },
+  OctoConfirmBookingRequest: {
+    type: "object",
+    properties: {
+      resellerReference: { type: "string" },
+      contact: {
+        type: "object",
+        properties: { fullName: { type: "string" }, emailAddress: { type: "string", format: "email" } },
+      },
+    },
+    example: {
+      resellerReference: "RES-2027-001",
+      contact: { fullName: "Ada Lovelace", emailAddress: "ada@example.test" },
+    },
+  },
+  OctoBookingResponse: {
+    type: "object",
+    properties: {
+      id: { type: "string" },
+      uuid: { type: "string" },
+      status: { type: "string", enum: ["ON_HOLD", "CONFIRMED", "CANCELLED"] },
+      supplierReference: { type: "string" },
+      productId: { type: "string" },
+      availabilityId: { type: "string" },
+    },
+  },
+
+  // ─── 12. RateHawk / ETG B2B Hotel API v3 Schemas ─────────────────────────
+  RateHawkSerpRequest: {
+    type: "object",
+    required: ["checkin", "checkout", "region_id"],
+    properties: {
+      checkin: ISO_DATE_SCHEMA,
+      checkout: ISO_DATE_SCHEMA,
+      residency: { type: "string" },
+      region_id: { type: "integer" },
+      currency: ISO_CURRENCY_SCHEMA,
+      guests: { type: "array", items: { type: "object", properties: { adults: { type: "integer" } } } },
+    },
+    example: {
+      checkin: "2027-06-10",
+      checkout: "2027-06-12",
+      residency: "us",
+      region_id: 2395,
+      currency: "EUR",
+      guests: [{ adults: 2, children: [] }],
+    },
+  },
+  RateHawkHpRequest: {
+    type: "object",
+    required: ["id", "checkin", "checkout"],
+    properties: {
+      id: { type: "string" },
+      checkin: ISO_DATE_SCHEMA,
+      checkout: ISO_DATE_SCHEMA,
+      currency: ISO_CURRENCY_SCHEMA,
+    },
+    example: {
+      id: "tk_etg_bosphorus_grand",
+      checkin: "2027-06-10",
+      checkout: "2027-06-12",
+      currency: "EUR",
+    },
+  },
+  RateHawkPrebookRequest: {
+    type: "object",
+    required: ["hash"],
+    properties: {
+      hash: { type: "string" },
+      price_increase_percent: { type: "integer" },
+    },
+    example: { hash: "h-tk-bosphorus-2-EUR", price_increase_percent: 0 },
+  },
+  RateHawkBookingFormRequest: {
+    type: "object",
+    required: ["partner_order_id", "book_hash"],
+    properties: {
+      partner_order_id: { type: "string" },
+      book_hash: { type: "string" },
+      language: { type: "string" },
+      user_ip: { type: "string" },
+    },
+    example: {
+      partner_order_id: "tk-etg-ord-001",
+      book_hash: "p-h-tk-bosphorus-2-EUR",
+      language: "en",
+      user_ip: "203.0.113.10",
+    },
+  },
+  RateHawkBookingFinishRequest: {
+    type: "object",
+    required: ["partner"],
+    properties: {
+      partner: { type: "object", properties: { partner_order_id: { type: "string" } } },
+      user: { type: "object", properties: { email: { type: "string", format: "email" } } },
+      rooms: { type: "array", items: { type: "object", properties: { guests: { type: "array", items: { type: "object", properties: { first_name: { type: "string" }, last_name: { type: "string" } } } } } } },
+    },
+    example: {
+      partner: { partner_order_id: "tk-etg-ord-001" },
+      user: { email: "ada@example.test" },
+      rooms: [{ guests: [{ first_name: "Ada", last_name: "Lovelace" }] }],
+    },
+  },
+  RateHawkCancelRequest: {
+    type: "object",
+    required: ["partner_order_id"],
+    properties: { partner_order_id: { type: "string" } },
+    example: { partner_order_id: "tk-etg-ord-001" },
+  },
+  RateHawkEnvelopeResponse: {
+    type: "object",
+    properties: {
+      status: { type: "string", enum: ["ok", "error"] },
+      error: { type: ["string", "null"] },
+      data: {
+        type: "object",
+        properties: {
+          order_id: { type: "integer" },
+          partner_order_id: { type: "string" },
+          total_hotels: { type: "integer" },
+        },
+      },
+    },
+  },
+
+  // ─── 13. Airalo Partner eSIM API v2 Schemas ──────────────────────────────
+  AiraloTokenRequest: {
+    type: "object",
+    required: ["grant_type", "client_id", "client_secret"],
+    properties: {
+      grant_type: { type: "string", enum: ["client_credentials"] },
+      client_id: { type: "string" },
+      client_secret: { type: "string" },
+    },
+    example: {
+      grant_type: "client_credentials",
+      client_id: AIRALO_DEMO_CLIENT_ID,
+      client_secret: AIRALO_DEMO_CLIENT_SECRET,
+    },
+  },
+  AiraloTokenResponse: {
+    type: "object",
+    properties: {
+      data: {
+        type: "object",
+        properties: { token_type: { type: "string" }, expires_in: { type: "integer" }, access_token: { type: "string" } },
+      },
+      meta: { type: "object", properties: { message: { type: "string" } } },
+    },
+  },
+  AiraloPackagesResponse: {
+    type: "object",
+    properties: {
+      data: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: { slug: { type: "string" }, country_code: { type: "string" }, title: { type: "string" } },
+        },
+      },
+      meta: { type: "object", properties: { message: { type: "string" } } },
+    },
+  },
+  AiraloCreateOrderRequest: {
+    type: "object",
+    required: ["package_id"],
+    properties: {
+      package_id: { type: "string" },
+      quantity: { type: "integer", minimum: 1, maximum: 10 },
+      description: { type: "string" },
+    },
+    example: { package_id: "moshi-moshi-7days-1gb", quantity: 1, description: "Tokyo trip eSIM" },
+  },
+  AiraloTopupRequest: {
+    type: "object",
+    required: ["package_id", "iccid"],
+    properties: {
+      package_id: { type: "string" },
+      iccid: { type: "string" },
+    },
+    example: { package_id: "moshi-moshi-topup-5gb", iccid: "8901000012345678901" },
+  },
+  AiraloOrderResponse: {
+    type: "object",
+    properties: {
+      data: {
+        type: "object",
+        properties: {
+          id: { type: "integer" },
+          code: { type: "string" },
+          package_id: { type: "string" },
+          currency: ISO_CURRENCY_SCHEMA,
+          price: { type: "number" },
+        },
+      },
+      meta: { type: "object", properties: { message: { type: "string" } } },
+    },
+  },
+  AiraloSimResponse: {
+    type: "object",
+    properties: {
+      data: {
+        type: "object",
+        properties: {
+          status: { type: "string" },
+          remaining: { type: "integer" },
+          total: { type: "integer" },
+          expired_at: { type: "string" },
+        },
+      },
+      meta: { type: "object", properties: { message: { type: "string" } } },
+    },
+  },
 };
 
 const BOOKING_SEARCH_CONTRACT: OpenApiEndpointContract = {
@@ -3876,5 +4279,184 @@ export const ENDPOINT_OPENAPI_CONTRACTS: Readonly<Record<string, OpenApiEndpoint
       confirmation_number: { description: "Avis Budget confirmation number to cancel.", example: "ABG10293847TR" },
     },
     successSchemaRef: "AvisBudgetReservationResponse",
+  },
+
+  // ─── 10. Amadeus Self-Service Compatibility Mock ─────────────────────────
+  "POST /amadeus-self-service/v1/security/oauth2/token": {
+    requestBody: {
+      required: true,
+      contentTypes: ["application/x-www-form-urlencoded", "application/json"],
+      schemaRef: "AmadeusTokenRequest",
+    },
+    successSchemaRef: "AmadeusTokenResponse",
+  },
+  "GET /amadeus-self-service/v2/shopping/flight-offers": {
+    queryParameters: [
+      { name: "originLocationCode", in: "query", required: true, description: "3-letter IATA origin code.", schema: { type: "string" }, example: "IST" },
+      { name: "destinationLocationCode", in: "query", required: true, description: "3-letter IATA destination (or magic PC1/SO1/EM1/RL1).", schema: { type: "string" }, example: "LHR" },
+      { name: "departureDate", in: "query", required: true, description: "Future departure date (YYYY-MM-DD).", schema: ISO_DATE_SCHEMA, example: "2027-06-15" },
+      { name: "returnDate", in: "query", required: false, description: "Optional return date (YYYY-MM-DD).", schema: ISO_DATE_SCHEMA, example: "2027-06-20" },
+      { name: "adults", in: "query", required: false, description: "Number of adult travelers (1-9).", schema: { type: "integer", default: 1 }, example: 1 },
+      { name: "currencyCode", in: "query", required: false, description: "ISO 4217 currency code.", schema: ISO_CURRENCY_SCHEMA, example: "EUR" },
+    ],
+    successSchemaRef: "AmadeusFlightOffersResponse",
+  },
+  "POST /amadeus-self-service/v1/shopping/flight-offers/pricing": {
+    requestBody: {
+      required: true,
+      contentTypes: ["application/json"],
+      schemaRef: "AmadeusPricingRequest",
+    },
+    successSchemaRef: "AmadeusPricingResponse",
+  },
+  "POST /amadeus-self-service/v1/booking/flight-orders": {
+    headerParameters: [IDEMPOTENCY_KEY_HEADER],
+    requestBody: {
+      required: true,
+      contentTypes: ["application/json"],
+      schemaRef: "AmadeusCreateOrderRequest",
+    },
+    successSchemaRef: "AmadeusFlightOrderResponse",
+  },
+  "GET /amadeus-self-service/v1/booking/flight-orders/{id}": {
+    pathParameters: { id: { description: "Synthetic flight order ID.", example: "eJzTd9f3ama_demo01" } },
+    successSchemaRef: "AmadeusFlightOrderResponse",
+  },
+  "DELETE /amadeus-self-service/v1/booking/flight-orders/{id}": {
+    pathParameters: { id: { description: "Synthetic flight order ID to cancel.", example: "eJzTd9f3ama_demo01" } },
+  },
+
+  // ─── 11. OCTO Open Connectivity Standard ─────────────────────────────────
+  "GET /octo/capabilities": {
+    successSchemaRef: "OctoCapabilitiesResponse",
+  },
+  "GET /octo/products": {
+    successSchemaRef: "OctoProductsResponse",
+  },
+  "POST /octo/availability": {
+    requestBody: {
+      required: true,
+      contentTypes: ["application/json"],
+      schemaRef: "OctoAvailabilityRequest",
+    },
+    successSchemaRef: "OctoAvailabilityResponse",
+  },
+  "POST /octo/bookings": {
+    headerParameters: [IDEMPOTENCY_KEY_HEADER],
+    requestBody: {
+      required: true,
+      contentTypes: ["application/json"],
+      schemaRef: "OctoCreateBookingRequest",
+    },
+    successSchemaRef: "OctoBookingResponse",
+  },
+  "POST /octo/bookings/{uuid}/confirm": {
+    pathParameters: { uuid: { description: "OCTO booking UUID.", example: "octo_demo123456" } },
+    requestBody: {
+      required: true,
+      contentTypes: ["application/json"],
+      schemaRef: "OctoConfirmBookingRequest",
+    },
+    successSchemaRef: "OctoBookingResponse",
+  },
+  "GET /octo/bookings/{uuid}": {
+    pathParameters: { uuid: { description: "OCTO booking UUID.", example: "octo_demo123456" } },
+    successSchemaRef: "OctoBookingResponse",
+  },
+  "POST /octo/bookings/{uuid}/cancel": {
+    pathParameters: { uuid: { description: "OCTO booking UUID to cancel.", example: "octo_demo123456" } },
+    successSchemaRef: "OctoBookingResponse",
+  },
+
+  // ─── 12. RateHawk / ETG B2B Hotel API v3 ─────────────────────────────────
+  "POST /ratehawk/search/serp/region": {
+    requestBody: {
+      required: true,
+      contentTypes: ["application/json"],
+      schemaRef: "RateHawkSerpRequest",
+    },
+    successSchemaRef: "RateHawkEnvelopeResponse",
+  },
+  "POST /ratehawk/search/hp": {
+    requestBody: {
+      required: true,
+      contentTypes: ["application/json"],
+      schemaRef: "RateHawkHpRequest",
+    },
+    successSchemaRef: "RateHawkEnvelopeResponse",
+  },
+  "POST /ratehawk/hotel/prebook": {
+    requestBody: {
+      required: true,
+      contentTypes: ["application/json"],
+      schemaRef: "RateHawkPrebookRequest",
+    },
+    successSchemaRef: "RateHawkEnvelopeResponse",
+  },
+  "POST /ratehawk/hotel/order/booking/form": {
+    requestBody: {
+      required: true,
+      contentTypes: ["application/json"],
+      schemaRef: "RateHawkBookingFormRequest",
+    },
+    successSchemaRef: "RateHawkEnvelopeResponse",
+  },
+  "POST /ratehawk/hotel/order/booking/finish": {
+    requestBody: {
+      required: true,
+      contentTypes: ["application/json"],
+      schemaRef: "RateHawkBookingFinishRequest",
+    },
+    successSchemaRef: "RateHawkEnvelopeResponse",
+  },
+  "POST /ratehawk/hotel/order/cancel": {
+    requestBody: {
+      required: true,
+      contentTypes: ["application/json"],
+      schemaRef: "RateHawkCancelRequest",
+    },
+    successSchemaRef: "RateHawkEnvelopeResponse",
+  },
+
+  // ─── 13. Airalo Partner eSIM API v2 ──────────────────────────────────────
+  "POST /airalo/v2/token": {
+    requestBody: {
+      required: true,
+      contentTypes: ["application/x-www-form-urlencoded", "application/json"],
+      schemaRef: "AiraloTokenRequest",
+    },
+    successSchemaRef: "AiraloTokenResponse",
+  },
+  "GET /airalo/v2/packages": {
+    queryParameters: [
+      { name: "filter[country]", in: "query", required: false, description: "2-letter country code (JP, TR, EU, or magic ZZ/RL).", schema: { type: "string" }, example: "JP" },
+      { name: "filter[type]", in: "query", required: false, description: "Package scope: local, regional, or global.", schema: { type: "string", enum: ["local", "regional", "global"] }, example: "local" },
+    ],
+    successSchemaRef: "AiraloPackagesResponse",
+  },
+  "POST /airalo/v2/orders": {
+    headerParameters: [IDEMPOTENCY_KEY_HEADER],
+    requestBody: {
+      required: true,
+      contentTypes: ["application/json"],
+      schemaRef: "AiraloCreateOrderRequest",
+    },
+    successSchemaRef: "AiraloOrderResponse",
+  },
+  "POST /airalo/v2/orders/topups": {
+    requestBody: {
+      required: true,
+      contentTypes: ["application/json"],
+      schemaRef: "AiraloTopupRequest",
+    },
+    successSchemaRef: "AiraloOrderResponse",
+  },
+  "GET /airalo/v2/sims/{iccid}/instructions": {
+    pathParameters: { iccid: { description: "Synthetic eSIM ICCID.", example: "8901000012345678901" } },
+    successSchemaRef: "AiraloSimResponse",
+  },
+  "GET /airalo/v2/sims/{iccid}/usage": {
+    pathParameters: { iccid: { description: "Synthetic eSIM ICCID.", example: "8901000012345678901" } },
+    successSchemaRef: "AiraloSimResponse",
   },
 };

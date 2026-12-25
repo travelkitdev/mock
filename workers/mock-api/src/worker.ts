@@ -41,6 +41,10 @@ type AnalyticsProvider =
   | "airwallex"
   | "rail-europe"
   | "avis-budget"
+  | "amadeus-self-service"
+  | "octo"
+  | "ratehawk"
+  | "airalo"
   | "webhooks"
   | "discovery"
   | "other";
@@ -55,6 +59,10 @@ const KNOWN_PROVIDER_SEGMENTS: ReadonlySet<string> = new Set([
   "airwallex",
   "rail-europe",
   "avis-budget",
+  "amadeus-self-service",
+  "octo",
+  "ratehawk",
+  "airalo",
 ]);
 
 const DISCOVERY_ROOT_SEGMENTS: ReadonlySet<string> = new Set([
@@ -80,6 +88,8 @@ const ALWAYS_ID_PARENT_SEGMENTS: ReadonlySet<string> = new Set([
   "reservation-actions",
   "order_cancellations",
   "tours",
+  "flight-orders",
+  "sims",
 ]);
 
 const KNOWN_STATIC_SEGMENTS: ReadonlySet<string> = new Set([
@@ -93,6 +103,10 @@ const KNOWN_STATIC_SEGMENTS: ReadonlySet<string> = new Set([
   "airwallex",
   "rail-europe",
   "avis-budget",
+  "amadeus-self-service",
+  "octo",
+  "ratehawk",
+  "airalo",
   // Discovery & webhooks
   "health",
   "openapi.json",
@@ -174,6 +188,27 @@ const KNOWN_STATIC_SEGMENTS: ReadonlySet<string> = new Set([
   "catalog",
   "vehicles",
   "reservation",
+  "security",
+  "shopping",
+  "flight-offers",
+  "pricing",
+  "flight-orders",
+  "capabilities",
+  "products",
+  "b2b",
+  "serp",
+  "region",
+  "hp",
+  "hotel",
+  "prebook",
+  "order",
+  "form",
+  "finish",
+  "packages",
+  "topups",
+  "sims",
+  "instructions",
+  "usage",
 ]);
 
 const MAX_OPERATION_LENGTH = 80;
@@ -232,6 +267,21 @@ function classifyAnalyticsProvider(segments: readonly string[]): AnalyticsProvid
   }
   if ((first === "oauth" && second === "token" && segments[2] === "v2") || first === "cars") {
     return "avis-budget";
+  }
+  if (
+    (first === "v1" && (second === "security" || second === "shopping" || second === "booking")) ||
+    (first === "v2" && second === "shopping")
+  ) {
+    return "amadeus-self-service";
+  }
+  if (first === "capabilities" || first === "products") {
+    return "octo";
+  }
+  if (first === "api" && second === "b2b" && segments[2] === "v3") {
+    return "ratehawk";
+  }
+  if (first === "v2" && (second === "token" || second === "packages" || second === "orders" || second === "sims")) {
+    return "airalo";
   }
   return "other";
 }

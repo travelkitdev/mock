@@ -154,7 +154,7 @@ test("OpenAPI 3.1.0 resolves every $ref, defines rich requestBody and response s
   }
 
   assert.ok(jsonRequestBodiesChecked >= 30, `Expected >=30 JSON requestBody ops, got ${jsonRequestBodiesChecked}`);
-  assert.equal(formRequestBodiesChecked, 3, "Expected all 3 OAuth2 token endpoints to declare form-urlencoded bodies");
+  assert.equal(formRequestBodiesChecked, 5, "Expected all 5 OAuth2 token endpoints to declare form-urlencoded bodies");
   assert.ok(successResponsesChecked >= 60, `Expected >=60 success responses checked, got ${successResponsesChecked}`);
 });
 

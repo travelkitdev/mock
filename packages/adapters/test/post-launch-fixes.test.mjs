@@ -395,7 +395,7 @@ test("#20 Enriched manifest, OpenAPI 3.1.0 (/openapi.json), and unauthenticated 
     "X-TravelKit-Auth-Mode",
   ]);
   assert.deepEqual(idx.validScenarios, [...KNOWN_SCENARIOS]);
-  assert.equal(idx.providers.length, 9);
+  assert.equal(idx.providers.length, 13);
 
   for (const p of idx.providers) {
     assert.ok(p.docsUrl.startsWith("https://travelkit.dev/apis/"));

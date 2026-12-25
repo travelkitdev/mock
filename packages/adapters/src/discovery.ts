@@ -1,5 +1,7 @@
 import { KNOWN_SCENARIOS } from "@travelkit/mock-core";
+import { AIRALO_DEMO_CLIENT_ID, AIRALO_DEMO_CLIENT_SECRET } from "./airalo/index.js";
 import { AIRWALLEX_DEMO_API_KEY, AIRWALLEX_DEMO_CLIENT_ID } from "./airwallex/index.js";
+import { AMADEUS_DEMO_CLIENT_ID, AMADEUS_DEMO_CLIENT_SECRET } from "./amadeus-self-service/index.js";
 import { APALEO_DEMO_CLIENT_ID, APALEO_DEMO_CLIENT_SECRET } from "./apaleo/index.js";
 import { ABG_DEMO_CLIENT_ID, ABG_DEMO_CLIENT_SECRET } from "./avis-budget/index.js";
 import { BOOKING_DEMO_AFFILIATE_ID, BOOKING_DEMO_TOKEN } from "./booking-com/index.js";
@@ -10,6 +12,7 @@ import {
 } from "./expedia-rapid/index.js";
 import { GYG_DEMO_TOKEN } from "./getyourguide/index.js";
 import { HOTELBEDS_DEMO_API_KEY, HOTELBEDS_DEMO_SECRET } from "./hotelbeds/index.js";
+import { OCTO_DEMO_TOKEN } from "./octo/index.js";
 import {
   ENDPOINT_OPENAPI_CONTRACTS,
   OPENAPI_COMPONENTS_SCHEMAS,
@@ -19,6 +22,7 @@ import {
   ERA_DEMO_CLIENT_SECRET,
   ERA_DEMO_POS,
 } from "./rail-europe/index.js";
+import { RATEHAWK_DEMO_API_KEY, RATEHAWK_DEMO_KEY_ID } from "./ratehawk/index.js";
 
 export type MockProviderId =
   | "expedia-rapid"
@@ -29,7 +33,11 @@ export type MockProviderId =
   | "apaleo"
   | "airwallex"
   | "rail-europe"
-  | "avis-budget";
+  | "avis-budget"
+  | "amadeus-self-service"
+  | "octo"
+  | "ratehawk"
+  | "airalo";
 
 export const ALL_PROVIDER_IDS: readonly MockProviderId[] = [
   "expedia-rapid",
@@ -41,6 +49,10 @@ export const ALL_PROVIDER_IDS: readonly MockProviderId[] = [
   "airwallex",
   "rail-europe",
   "avis-budget",
+  "amadeus-self-service",
+  "octo",
+  "ratehawk",
+  "airalo",
 ] as const;
 
 export const API_PAGE_SLUGS: Readonly<Record<MockProviderId, string>> = {
@@ -53,6 +65,10 @@ export const API_PAGE_SLUGS: Readonly<Record<MockProviderId, string>> = {
   airwallex: "airwallex-api",
   "rail-europe": "rail-europe-era-api",
   "avis-budget": "avis-budget-api",
+  "amadeus-self-service": "amadeus-enterprise-apis",
+  octo: "octo-open-connectivity-api",
+  ratehawk: "ratehawk-etg-api",
+  airalo: "airalo-partner-api",
 };
 
 export const CONTROL_HEADERS = [
@@ -838,6 +854,310 @@ export const PROVIDER_DISCOVERY_SPECS: readonly ProviderDiscoverySpec[] = [
       "Covers OAuth2 token minting, keyword location search, vehicle quotes, reservation create, retrieve, and cancel.",
     ],
   },
+  {
+    id: "amadeus-self-service",
+    name: "Amadeus Self-Service Compatibility Mock",
+    vertical: "flights",
+    tier: "contract-shaped",
+    providerVersion: "v2",
+    apiSlug: API_PAGE_SLUGS["amadeus-self-service"],
+    authScheme: "OAuth2 client_credentials",
+    demoAuthHint: `POST /amadeus-self-service/v1/security/oauth2/token (client_id=${AMADEUS_DEMO_CLIENT_ID}, client_secret=${AMADEUS_DEMO_CLIENT_SECRET}) -> Authorization: Bearer <token>`,
+    requiredHeaders: ["Authorization"],
+    demoCredentials: {
+      clientId: AMADEUS_DEMO_CLIENT_ID,
+      clientSecret: AMADEUS_DEMO_CLIENT_SECRET,
+      tokenEndpoint: "/amadeus-self-service/v1/security/oauth2/token",
+    },
+    openApiSecurity: [{ AmadeusBearer: [] }],
+    endpoints: [
+      {
+        method: "POST",
+        path: "/v1/security/oauth2/token",
+        summary: "Mint a signed OAuth2 Bearer token matching the retired Amadeus Self-Service token shape",
+        authRequired: false,
+        responses: [200, 400, 401, 413, 429],
+      },
+      {
+        method: "GET",
+        path: "/v2/shopping/flight-offers",
+        summary: "Search synthetic Amadeus v2 flight offers by originLocationCode, destinationLocationCode and departureDate",
+        authRequired: true,
+        responses: [200, 400, 401, 429, 500, 504],
+      },
+      {
+        method: "POST",
+        path: "/v1/shopping/flight-offers/pricing",
+        summary: "Reprice selected flight offers (supports +12% price-changed and sold-out fixtures)",
+        authRequired: true,
+        hasJsonBody: true,
+        responses: [200, 400, 401, 413, 429, 500, 504],
+      },
+      {
+        method: "POST",
+        path: "/v1/booking/flight-orders",
+        summary: "Create a synthetic stateful flight order and PNR reference with Idempotency-Key support",
+        authRequired: true,
+        hasJsonBody: true,
+        responses: [201, 400, 401, 402, 413, 429, 500, 504],
+      },
+      {
+        method: "GET",
+        path: "/v1/booking/flight-orders/{id}",
+        summary: "Retrieve a stored synthetic flight order by ID",
+        authRequired: true,
+        responses: [200, 400, 401, 404, 429, 500, 504],
+      },
+      {
+        method: "DELETE",
+        path: "/v1/booking/flight-orders/{id}",
+        summary: "Cancel a stored synthetic flight order",
+        authRequired: true,
+        responses: [204, 400, 401, 404, 409, 429, 500, 504],
+      },
+    ],
+    magicFixtures: [
+      { trigger: "destinationLocationCode=PC1", behavior: "+12% PRICE DISCREPANCY warning on /v1/shopping/flight-offers/pricing" },
+      { trigger: "destinationLocationCode=SO1", behavior: "400 NO FARE APPLICABLE / SEGMENT SELL FAILURE" },
+      { trigger: "destinationLocationCode=EM1", behavior: "200 OK with empty data: []" },
+      { trigger: "destinationLocationCode=RL1", behavior: "429 RATE LIMIT EXCEEDED" },
+      { trigger: "travelers[0].contact.emailAddress=decline@mock.travelkit.dev", behavior: "402 PAYMENT FAILED on order creation" },
+    ],
+    coverageAndLimitations: [
+      "Independent synthetic compatibility shim for the retired July 2026 Amadeus Self-Service API — not affiliated with Amadeus IT Group.",
+      "Covers OAuth2 token minting, Flight Offers Search v2, Flight Offers Price v1, and Flight Create/Get/Delete Orders v1.",
+    ],
+  },
+  {
+    id: "octo",
+    name: "OCTO Open Connectivity Standard",
+    vertical: "activities",
+    tier: "contract-shaped",
+    providerVersion: "core-v1",
+    apiSlug: API_PAGE_SLUGS.octo,
+    authScheme: "Bearer Token + Octo-Capabilities",
+    demoAuthHint: `Authorization: Bearer ${OCTO_DEMO_TOKEN} (optional header: Octo-Capabilities: octo/pricing)`,
+    requiredHeaders: ["Authorization"],
+    demoCredentials: {
+      token: OCTO_DEMO_TOKEN,
+      capabilities: "octo/pricing",
+    },
+    openApiSecurity: [{ OctoBearer: [] }],
+    endpoints: [
+      {
+        method: "GET",
+        path: "/capabilities",
+        summary: "List supported OCTO capabilities (octo/pricing, octo/content)",
+        authRequired: true,
+        responses: [200, 400, 401, 429, 500, 504],
+      },
+      {
+        method: "GET",
+        path: "/products",
+        summary: "List synthetic OCTO tour and activity products with options, units and pricingFrom",
+        authRequired: true,
+        responses: [200, 400, 401, 429, 500, 504],
+      },
+      {
+        method: "POST",
+        path: "/availability",
+        summary: "Check real-time departure time slots, vacancies and unit pricing",
+        authRequired: true,
+        hasJsonBody: true,
+        responses: [200, 400, 401, 413, 429, 500, 504],
+      },
+      {
+        method: "POST",
+        path: "/bookings",
+        summary: "Create a temporary ON_HOLD OCTO booking reservation",
+        authRequired: true,
+        hasJsonBody: true,
+        responses: [200, 400, 401, 413, 429, 500, 504],
+      },
+      {
+        method: "POST",
+        path: "/bookings/{uuid}/confirm",
+        summary: "Confirm an ON_HOLD booking and issue digital QR voucher",
+        authRequired: true,
+        hasJsonBody: true,
+        responses: [200, 400, 401, 402, 404, 409, 413, 429, 500, 504],
+      },
+      {
+        method: "GET",
+        path: "/bookings/{uuid}",
+        summary: "Retrieve an OCTO booking by uuid",
+        authRequired: true,
+        responses: [200, 400, 401, 404, 429, 500, 504],
+      },
+      {
+        method: "POST",
+        path: "/bookings/{uuid}/cancel",
+        summary: "Cancel an OCTO booking by uuid",
+        authRequired: true,
+        responses: [200, 400, 401, 404, 409, 429, 500, 504],
+      },
+    ],
+    magicFixtures: [
+      { trigger: "productId=prod_tk_pricechange", behavior: "+12% pricing delta on availability and booking hold" },
+      { trigger: "productId=prod_tk_soldout", behavior: "SOLD_OUT availability and 400 AVAILABILITY_NOT_AVAILABLE on hold" },
+      { trigger: "productId=prod_tk_empty", behavior: "200 OK with empty availability []" },
+      { trigger: "contact.emailAddress=decline@mock.travelkit.dev", behavior: "402 PAYMENT_FAILED on confirm" },
+    ],
+    coverageAndLimitations: [
+      "Implements OCTO Core v1 + octo/pricing capability header for tours and activities connectivity.",
+      "Covers capabilities, products, availability, ON_HOLD booking, confirm with QR voucher, retrieve and cancel.",
+    ],
+  },
+  {
+    id: "ratehawk",
+    name: "RateHawk / ETG B2B Hotel API v3",
+    vertical: "lodging",
+    tier: "contract-shaped",
+    providerVersion: "v3",
+    apiSlug: API_PAGE_SLUGS.ratehawk,
+    authScheme: "HTTP Basic (KEY_ID:API_KEY)",
+    demoAuthHint: `Authorization: Basic base64(${RATEHAWK_DEMO_KEY_ID}:${RATEHAWK_DEMO_API_KEY})`,
+    requiredHeaders: ["Authorization"],
+    demoCredentials: {
+      keyId: RATEHAWK_DEMO_KEY_ID,
+      apiKey: RATEHAWK_DEMO_API_KEY,
+    },
+    openApiSecurity: [{ RateHawkBasic: [] }],
+    endpoints: [
+      {
+        method: "POST",
+        path: "/search/serp/region",
+        summary: "Search synthetic B2B hotel rates inside a region_id",
+        authRequired: true,
+        hasJsonBody: true,
+        responses: [200, 400, 401, 413, 429, 500, 504],
+      },
+      {
+        method: "POST",
+        path: "/search/hp",
+        summary: "Retrieve hotelpage room rates and book_hash values for a hotel id",
+        authRequired: true,
+        hasJsonBody: true,
+        responses: [200, 400, 401, 413, 429, 500, 504],
+      },
+      {
+        method: "POST",
+        path: "/hotel/prebook",
+        summary: "Re-check live availability and final price for a book_hash",
+        authRequired: true,
+        hasJsonBody: true,
+        responses: [200, 400, 401, 413, 422, 429, 500, 504],
+      },
+      {
+        method: "POST",
+        path: "/hotel/order/booking/form",
+        summary: "Initialize a stateful ETG booking order form by partner_order_id",
+        authRequired: true,
+        hasJsonBody: true,
+        responses: [200, 400, 401, 413, 429, 500, 504],
+      },
+      {
+        method: "POST",
+        path: "/hotel/order/booking/finish",
+        summary: "Finalize an ETG hotel booking with guest names and payment type",
+        authRequired: true,
+        hasJsonBody: true,
+        responses: [200, 400, 401, 402, 404, 413, 429, 500, 504],
+      },
+      {
+        method: "POST",
+        path: "/hotel/order/cancel",
+        summary: "Cancel a confirmed ETG booking order by partner_order_id",
+        authRequired: true,
+        hasJsonBody: true,
+        responses: [200, 400, 401, 404, 409, 413, 429, 500, 504],
+      },
+    ],
+    magicFixtures: [
+      { trigger: "hash includes 'price_changed'", behavior: "changes.price_changed: true (+12%) on /hotel/prebook" },
+      { trigger: "hash includes 'sold_out'", behavior: "422 no_available_rates on /hotel/prebook" },
+      { trigger: "region_id=99004", behavior: "200 OK with empty hotels: []" },
+      { trigger: "region_id=99005", behavior: "429 endpoint_exceeded_limit" },
+      { trigger: "user.email=decline@mock.travelkit.dev", behavior: "402 insufficient_b2b_balance on finish" },
+    ],
+    coverageAndLimitations: [
+      "Independent synthetic simulation of Emerging Travel Group / RateHawk B2B API v3 (HTTP Basic auth).",
+      "Covers SERP region search, hotelpage, prebook, booking form, finish and order cancellation.",
+    ],
+  },
+  {
+    id: "airalo",
+    name: "Airalo Partner eSIM API v2",
+    vertical: "esim",
+    tier: "contract-shaped",
+    providerVersion: "v2",
+    apiSlug: API_PAGE_SLUGS.airalo,
+    authScheme: "OAuth2 client_credentials",
+    demoAuthHint: `POST /airalo/v2/token (client_id=${AIRALO_DEMO_CLIENT_ID}, client_secret=${AIRALO_DEMO_CLIENT_SECRET}) -> Authorization: Bearer <token>`,
+    requiredHeaders: ["Authorization"],
+    demoCredentials: {
+      clientId: AIRALO_DEMO_CLIENT_ID,
+      clientSecret: AIRALO_DEMO_CLIENT_SECRET,
+      tokenEndpoint: "/airalo/v2/token",
+    },
+    openApiSecurity: [{ AiraloBearer: [] }],
+    endpoints: [
+      {
+        method: "POST",
+        path: "/v2/token",
+        summary: "Mint a signed OAuth2 Bearer access token for partner eSIM endpoints",
+        authRequired: false,
+        responses: [200, 400, 401, 413, 429],
+      },
+      {
+        method: "GET",
+        path: "/v2/packages",
+        summary: "List local, regional and global travel eSIM data packages with filter[country] and filter[type]",
+        authRequired: true,
+        responses: [200, 400, 401, 429, 500, 504],
+      },
+      {
+        method: "POST",
+        path: "/v2/orders",
+        summary: "Provision one or more synthetic travel eSIM ICCIDs and LPA QR payloads",
+        authRequired: true,
+        hasJsonBody: true,
+        responses: [201, 400, 401, 402, 413, 422, 429, 500, 504],
+      },
+      {
+        method: "POST",
+        path: "/v2/orders/topups",
+        summary: "Add a synthetic top-up data bundle to an existing provisioned ICCID",
+        authRequired: true,
+        hasJsonBody: true,
+        responses: [201, 400, 401, 404, 413, 429, 500, 504],
+      },
+      {
+        method: "GET",
+        path: "/v2/sims/{iccid}/instructions",
+        summary: "Retrieve iOS and Android QR and manual SM-DP+ installation instructions for a provisioned ICCID",
+        authRequired: true,
+        responses: [200, 400, 401, 404, 429, 500, 504],
+      },
+      {
+        method: "GET",
+        path: "/v2/sims/{iccid}/usage",
+        summary: "Check remaining and total MB data balance for a provisioned ICCID",
+        authRequired: true,
+        responses: [200, 400, 401, 404, 429, 500, 504],
+      },
+    ],
+    magicFixtures: [
+      { trigger: "filter[country]=ZZ", behavior: "200 OK with empty packages data: []" },
+      { trigger: "filter[country]=RL", behavior: "429 rate limit on packages search" },
+      { trigger: "package_id=pkg_tk_soldout", behavior: "422 out of stock on order creation" },
+      { trigger: "X-TravelKit-Scenario: payment-failed", behavior: "402 partner credit balance declined on order creation" },
+    ],
+    coverageAndLimitations: [
+      "Independent synthetic simulation of Airalo Partner API v2 — generates demo 89010000* ICCIDs and mock.smdp.travelkit.dev LPA payloads.",
+      "Covers OAuth2 token minting, package catalog filtering, instant eSIM provisioning, install instructions, usage polling and top-ups.",
+    ],
+  },
 ];
 
 const PROVIDER_SPEC_MAP: ReadonlyMap<MockProviderId, ProviderDiscoverySpec> = new Map(
@@ -1210,7 +1530,7 @@ export function buildOpenApiDocument(baseOrigin = "https://mock.travelkit.dev") 
       title: "TravelKit Mock Platform API",
       version: "0.1.0",
       description:
-        "Independent, unofficial contract-shaped stateful travel API sandboxes for 9 travel providers plus signed webhook simulation. Synthetic data only — never send real provider credentials.",
+        "Independent, unofficial contract-shaped stateful travel API sandboxes for 13 travel providers plus signed webhook simulation. Synthetic data only — never send real provider credentials.",
       license: {
         name: "MIT",
         url: "https://github.com/travelkitdev/mock/blob/main/LICENSE",
@@ -1314,6 +1634,26 @@ export function buildOpenApiDocument(baseOrigin = "https://mock.travelkit.dev") 
           in: "header",
           name: "client_id",
           description: `Demo client ID: ${ABG_DEMO_CLIENT_ID}`,
+        },
+        AmadeusBearer: {
+          type: "http",
+          scheme: "bearer",
+          description: "OAuth2 access_token minted via POST /amadeus-self-service/v1/security/oauth2/token",
+        },
+        OctoBearer: {
+          type: "http",
+          scheme: "bearer",
+          description: `Demo OCTO Bearer token: ${OCTO_DEMO_TOKEN}`,
+        },
+        RateHawkBasic: {
+          type: "http",
+          scheme: "basic",
+          description: `HTTP Basic auth with demo credentials ${RATEHAWK_DEMO_KEY_ID}:${RATEHAWK_DEMO_API_KEY}`,
+        },
+        AiraloBearer: {
+          type: "http",
+          scheme: "bearer",
+          description: "OAuth2 access_token minted via POST /airalo/v2/token",
         },
       },
       parameters: {
