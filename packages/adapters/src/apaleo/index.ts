@@ -70,6 +70,18 @@ interface StoredApaleoReservation {
   canceled?: string;
 }
 
+function roomAmount(nights: number): number {
+  return Number(formatMinorUnits(usdToMinorUnits(165, "EUR") * nights, "EUR"));
+}
+
+function hasCancellationFee(res: StoredApaleoReservation): boolean {
+  return (
+    res.propertyId === "TKCF" &&
+    res.status === "Canceled" &&
+    (diffNights(res.arrival.slice(0, 10), res.departure.slice(0, 10)) ?? 0) > 1
+  );
+}
+
 function apMeta(ctx: ApaleoCtx, scenarioApplied?: string | null) {
   return {
     provider: "apaleo",
@@ -495,7 +507,7 @@ export function createApaleoHandler(options: ApaleoAdapterOptions) {
       const bookingId = `TK${randomDigits(rng, 6)}`;
       const resId = `${bookingId}-1`;
       const folioId = `${resId}-1`;
-      const amount = Number(formatMinorUnits(usdToMinorUnits(165, "EUR") * nights, "EUR"));
+      const amount = roomAmount(nights);
 
       const reservation: StoredApaleoReservation = {
         id: resId,
@@ -559,6 +571,22 @@ export function createApaleoHandler(options: ApaleoAdapterOptions) {
       const resId = folioId.replace(/-\d+$/, "");
       const res = await ctx.store.get<StoredApaleoReservation>(sessionId, `ap_res:${resId}`);
       if (!res) return apError(ctx, 404, "Not Found", [`Folio '${folioId}' not found.`]);
+      const partial = hasCancellationFee(res);
+      const charges = [
+        { id: "chg_1", serviceType: "Accommodation", name: "Room Accommodation", amount: res.totalGrossAmount },
+      ];
+      if (partial) {
+        const { amount, currency } = res.totalGrossAmount;
+        charges.push(
+          { id: "chg_2", serviceType: "Adjustment", name: "Room Reversal", amount: { amount: -amount, currency } },
+          {
+            id: "chg_3",
+            serviceType: "CancellationFee",
+            name: "One Night Cancellation Fee",
+            amount: { amount: roomAmount(1), currency },
+          },
+        );
+      }
       return jsonResponse(
         {
           id: res.folioId,
@@ -568,16 +596,9 @@ export function createApaleoHandler(options: ApaleoAdapterOptions) {
             amount: res.status === "Canceled" ? 0 : -res.totalGrossAmount.amount,
             currency: res.totalGrossAmount.currency,
           },
-          charges: [
-            {
-              id: "chg_1",
-              serviceType: "Accommodation",
-              name: "Room Accommodation",
-              amount: res.totalGrossAmount,
-            },
-          ],
+          charges,
         },
-        apMeta(ctx),
+        apMeta(ctx, partial ? "magic:partial-cancellation" : null),
       );
     }
 
@@ -601,7 +622,10 @@ export function createApaleoHandler(options: ApaleoAdapterOptions) {
       res.status = "Canceled";
       res.canceled = new Date(nowMs).toISOString();
       await ctx.store.set(sessionId, `ap_res:${id}`, res, RESERVATION_TTL_SECONDS);
-      return jsonResponse(null, { ...apMeta(ctx), status: 204 });
+      return jsonResponse(null, {
+        ...apMeta(ctx, hasCancellationFee(res) ? "magic:partial-cancellation" : null),
+        status: 204,
+      });
     }
 
     return apError(ctx, 404, "Not Found", [`Unsupported Apaleo PMS endpoint: ${request.method} ${path}.`]);
