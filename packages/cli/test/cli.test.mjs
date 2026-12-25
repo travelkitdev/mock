@@ -313,7 +313,7 @@ async function startupOutput(args, env = {}) {
       const timer = setTimeout(() => reject(new Error(`timed out: ${out}`)), 5000);
       child.stdout.on("data", (chunk) => {
         out += chunk;
-        if (out.includes("travelkit-mock listening")) {
+        if (out.includes("TravelKit Mock Server listening at")) {
           clearTimeout(timer);
           resolve();
         }
@@ -344,7 +344,7 @@ test("startup banner prints by default", async () => {
 
 test("--no-banner suppresses the startup banner", async () => {
   const out = await startupOutput(["--no-banner"]);
-  assert.match(out, /travelkit-mock listening/);
+  assert.match(out, /TravelKit Mock Server listening at/);
   assert.doesNotMatch(out, /Disclaimer:/);
 });
 
