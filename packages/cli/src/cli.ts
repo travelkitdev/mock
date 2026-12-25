@@ -103,12 +103,14 @@ function parseServerArgs(argv: string[]) {
   let host = "127.0.0.1";
   let rateLimitPerMinute = 1000;
   let quiet = false;
+  let noBanner = false;
   let help = false;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
     if (arg === "-h" || arg === "--help") help = true;
     else if (arg === "-q" || arg === "--quiet") quiet = true;
+    else if (arg === "--no-banner") noBanner = true;
     else if (arg === "-p" || arg === "--port") {
       const val = parseStrictNonNegativeInt(argv[++i], arg);
       if (val < 0 || val > 65535) {
@@ -132,7 +134,7 @@ function parseServerArgs(argv: string[]) {
       rateLimitPerMinute = val;
     }
   }
-  return { port, host, rateLimitPerMinute, quiet, help };
+  return { port, host, rateLimitPerMinute, quiet, noBanner, help };
 }
 
 async function main() {
@@ -155,6 +157,7 @@ async function main() {
         `  --host <host>           Host interface to bind (default: 127.0.0.1)\n` +
         `  --rate-limit <n>        Max requests/minute per session or credential (default: 1000)\n` +
         `  -q, --quiet             Suppress per-request access logs\n` +
+        `  --no-banner             Suppress startup banner/disclaimer (also CI_QUIET=1 or TRAVELKIT_MOCK_QUIET=1)\n` +
         `  -h, --help              Show this help message\n\n` +
         `Webhook Options:\n` +
         `  --provider <id>         Provider (${WEBHOOK_PROVIDERS.join(", ")})\n` +
@@ -168,9 +171,14 @@ async function main() {
   }
 
   const running = await startMockServer(opts);
+  const suppressBanner =
+    opts.noBanner ||
+    process.env.CI_QUIET === "1" ||
+    process.env.TRAVELKIT_MOCK_QUIET === "1";
   process.stdout.write(`\nTravelKit Mock Server listening at ${running.url}\n`);
-  process.stdout.write(
-    `Disclaimer: Independent contract-shaped mock server — not affiliated with any listed provider.\n`,
+  if (!suppressBanner) {
+    process.stdout.write(
+      `Disclaimer: Independent contract-shaped mock server — not affiliated with any listed provider.\n`,
   );
   process.stdout.write(`Mounted contract-shaped providers (${ALL_PROVIDER_IDS.length}):\n`);
   for (const p of ALL_PROVIDER_IDS) {
@@ -180,7 +188,8 @@ async function main() {
   process.stdout.write(`Health check:    ${running.url}/health\n`);
   process.stdout.write(
     `Docs: https://travelkit.dev/mock · Repo: https://github.com/travelkitdev/mock\n\n`,
-  );
+    );
+  }
 
   const shutdown = () => {
     void running.close().then(() => process.exit(0));

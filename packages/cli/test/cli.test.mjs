@@ -300,3 +300,60 @@ test("CLI --help documents --resource-id and rejects invalid --port or --rate-li
     );
   }
 });
+
+async function startupOutput(args, env = {}) {
+  const child = spawn(
+    process.execPath,
+    [path.join(__dirname, "../dist/cli.js"), "--port", "0", "--quiet", ...args],
+    { env: { ...process.env, ...env } },
+  );
+  let out = "";
+  try {
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`timed out: ${out}`)), 5000);
+      child.stdout.on("data", (chunk) => {
+        out += chunk;
+        if (out.includes("TravelKit Mock Server listening at")) {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+      child.on("error", reject);
+    });
+    // Give any banner lines a chance to flush after the listening line.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    return out;
+  } finally {
+    child.kill("SIGTERM");
+  }
+}
+
+test("--help documents --no-banner", async () => {
+  const { stdout } = await execFileAsync(
+    process.execPath,
+    [path.join(__dirname, "../dist/cli.js"), "--help"],
+  );
+  assert.match(stdout, /--no-banner/);
+  assert.match(stdout, /CI_QUIET=1/);
+});
+
+test("startup banner prints by default", async () => {
+  const out = await startupOutput([]);
+  assert.match(out, /Disclaimer:/);
+});
+
+test("--no-banner suppresses the startup banner", async () => {
+  const out = await startupOutput(["--no-banner"]);
+  assert.match(out, /TravelKit Mock Server listening at/);
+  assert.doesNotMatch(out, /Disclaimer:/);
+});
+
+test("CI_QUIET=1 suppresses the startup banner", async () => {
+  const out = await startupOutput([], { CI_QUIET: "1" });
+  assert.doesNotMatch(out, /Disclaimer:/);
+});
+
+test("TRAVELKIT_MOCK_QUIET=1 suppresses the startup banner", async () => {
+  const out = await startupOutput([], { TRAVELKIT_MOCK_QUIET: "1" });
+  assert.doesNotMatch(out, /Disclaimer:/);
+});
