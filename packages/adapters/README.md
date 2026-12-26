@@ -1,6 +1,6 @@
 # @travelkit/mock-adapters
 
-Contract-shaped, stateful mock adapters for **9 travel API providers** plus a signed HMAC-SHA256 webhook simulator — from [TravelKit](https://travelkit.dev/mock).
+Contract-shaped, stateful mock adapters for **13 travel API providers** plus a signed HMAC-SHA256 webhook simulator — from [TravelKit](https://travelkit.dev/mock).
 
 ## Supported Sandboxes
 
@@ -13,6 +13,10 @@ Contract-shaped, stateful mock adapters for **9 travel API providers** plus a si
 - **Airwallex Issuing API v1 (Travel Virtual Cards)** (`@travelkit/mock-adapters/airwallex`)
 - **Rail Europe ERA API v1** (`@travelkit/mock-adapters/rail-europe`)
 - **Avis Budget Group Cars API v2 (ACRISS)** (`@travelkit/mock-adapters/avis-budget`)
+- **Amadeus Self-Service Flight API v2** (`@travelkit/mock-adapters/amadeus-self-service`)
+- **OCTO Open Connectivity API v1** (`@travelkit/mock-adapters/octo`)
+- **RateHawk / ETG B2B Hotel API v3** (`@travelkit/mock-adapters/ratehawk`)
+- **Airalo Partner eSIM API v2** (`@travelkit/mock-adapters/airalo`)
 - **Signed Webhook Simulator** (`@travelkit/mock-adapters/webhooks`)
 
 ## Usage (Zero-Network CI Testing)

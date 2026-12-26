@@ -135,7 +135,7 @@ curl -G "https://mock.travelkit.dev/expedia-rapid/v3/properties/availability" \
 ### Control Headers (CI/CD)
 
 - `X-TravelKit-Scenario`:
-  - **All 9 providers (global short-circuits):** `rate-limit` (`429`), `timeout` (`504`, applies a realistic `3500`ms default delay unless `X-TravelKit-Latency` is explicitly set — pass `X-TravelKit-Latency: 0` for instant CI tests), `upstream-500` (`500`)
+  - **All 13 providers (global short-circuits):** `rate-limit` (`429`), `timeout` (`504`, applies a realistic `3500`ms default delay unless `X-TravelKit-Latency` is explicitly set — pass `X-TravelKit-Latency: 0` for instant CI tests), `upstream-500` (`500`)
   - **Flow-specific scenarios:** `happy-path`, `empty-result` (search/availability), `price-changed` & `sold-out` (reprice/book), `token-expired` (quote/cart/offer lookup), `payment-failed` (checkout/authorization)
   - **Validation:** Unrecognized `X-TravelKit-Scenario` values are rejected with HTTP `400` (`type: "invalid_scenario"`) listing `validScenarios`.
 - `X-TravelKit-Seed`: deterministic integer seed (produces repeatable pricing and deterministic Expedia `price_check`/`book`/`retrieve` tokens)
@@ -152,7 +152,7 @@ To protect the public shared sandbox and Durable Object quotas, `https://mock.tr
 - **20 distinct `X-TravelKit-Session` IDs/minute per IP** (per-isolate cardinality guard for parallel CI jobs — not globally synchronized across PoPs; sessions auto-expire after ~25–30 minutes of inactivity)
 - **64 KiB maximum request body size** (`413 Payload Too Large` on oversized POST/PUT/PATCH payloads)
 
-For high-throughput CI test suites, run all 9 sandboxes locally with `npx @travelkit/mock-cli --port 4010 --rate-limit 10000` (defaults to `1000` requests/minute per session or demo credential) or offline in-process with `createMockFetch(...)`.
+For high-throughput CI test suites, run all 13 sandboxes locally with `npx @travelkit/mock-cli --port 4010 --rate-limit 10000` (defaults to `1000` requests/minute per session or demo credential) or offline in-process with `createMockFetch(...)`.
 
 ## Local Development
 

@@ -2,6 +2,7 @@ import {
   MAX_REQUEST_BODY_BYTES,
   buildPreflightResponse,
   computeTimeoutExtraDelayMs,
+  convertAmountToMinorUnits,
   formatMinorUnits,
   getCurrencyMinorUnits,
   hashStringToSeed,
@@ -465,7 +466,11 @@ export function createAirwallexHandler(options: AirwallexAdapterOptions) {
       if (!card) return awxError(ctx, 404, "not_found", `Virtual card '${cardId}' not found.`);
 
       const reqCur = currency.trim().toUpperCase();
-      const amountMinor = Math.round(amount * 10 ** getCurrencyMinorUnits(reqCur));
+      if (!isSupportedCurrency(reqCur)) {
+        return awxError(ctx, 400, "invalid_argument", `Unsupported currency '${reqCur}'.`);
+      }
+      // Convert authorization amount into the card's limit currency minor units so cross-currency limits stay accurate.
+      const billingAmountMinor = convertAmountToMinorUnits(amount, reqCur, card.currency);
       let status: "APPROVED" | "DECLINED" = "APPROVED";
       let declineReason: string | undefined;
 
@@ -475,7 +480,7 @@ export function createAirwallexHandler(options: AirwallexAdapterOptions) {
       } else if (!card.allowed_currencies.includes(reqCur)) {
         status = "DECLINED";
         declineReason = "CURRENCY_NOT_ALLOWED";
-      } else if (amountMinor > card.remaining_minor) {
+      } else if (billingAmountMinor > card.remaining_minor) {
         status = "DECLINED";
         declineReason = "LIMIT_EXCEEDED";
       } else if (control.scenario === "payment-failed") {
@@ -493,13 +498,19 @@ export function createAirwallexHandler(options: AirwallexAdapterOptions) {
         merchant_name: safeMerchant,
         amount,
         currency: reqCur,
+        ...(reqCur !== card.currency
+          ? {
+              billing_amount: Number(formatMinorUnits(billingAmountMinor, card.currency)),
+              billing_currency: card.currency,
+            }
+          : {}),
         status,
         ...(declineReason ? { decline_reason: declineReason } : {}),
         created_at: new Date(nowMs).toISOString(),
       };
 
       if (status === "APPROVED") {
-        card.remaining_minor = Math.max(0, card.remaining_minor - amountMinor);
+        card.remaining_minor = Math.max(0, card.remaining_minor - billingAmountMinor);
         if (card.usage === "SINGLE_USE") {
           card.card_status = "CLOSED";
         }

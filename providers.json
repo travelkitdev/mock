@@ -1,0 +1,20 @@
+{
+  "$comment": "Single source of truth for TravelKit Mock Platform providers. Verified in CI against ALL_PROVIDER_IDS and used by deploy.yml smoke checks.",
+  "schemaVersion": "1.0.0",
+  "count": 13,
+  "providers": [
+    { "id": "expedia-rapid", "name": "Expedia Group Rapid API", "version": "v3", "vertical": "lodging", "apiSlug": "expedia-group-rapid-api" },
+    { "id": "duffel", "name": "Duffel Air API", "version": "v2", "vertical": "flights", "apiSlug": "duffel-api" },
+    { "id": "hotelbeds", "name": "Hotelbeds Hotel API", "version": "1.0", "vertical": "lodging", "apiSlug": "hotelbeds-api-suite" },
+    { "id": "booking-com", "name": "Booking.com Demand API", "version": "v3.3", "vertical": "lodging", "apiSlug": "booking-com-demand-api" },
+    { "id": "getyourguide", "name": "GetYourGuide Partner API", "version": "v1", "vertical": "activities", "apiSlug": "getyourguide-partner-api" },
+    { "id": "apaleo", "name": "Apaleo PMS API", "version": "v1", "vertical": "hospitality-pms", "apiSlug": "apaleo-pms-api" },
+    { "id": "airwallex", "name": "Airwallex Issuing API", "version": "v1", "vertical": "payments", "apiSlug": "airwallex-api" },
+    { "id": "rail-europe", "name": "Rail Europe ERA API", "version": "v1", "vertical": "rail", "apiSlug": "rail-europe-era-api" },
+    { "id": "avis-budget", "name": "Avis Budget Group Cars API", "version": "v2", "vertical": "car-rental", "apiSlug": "avis-budget-api" },
+    { "id": "amadeus-self-service", "name": "Amadeus Self-Service Flight API", "version": "v2", "vertical": "flights", "apiSlug": "amadeus-enterprise-apis" },
+    { "id": "octo", "name": "OCTO Open Connectivity API", "version": "v1", "vertical": "activities", "apiSlug": "octo-open-connectivity-api" },
+    { "id": "ratehawk", "name": "RateHawk / ETG B2B Hotel API", "version": "v3", "vertical": "lodging", "apiSlug": "ratehawk-etg-api" },
+    { "id": "airalo", "name": "Airalo Partner eSIM API", "version": "v2", "vertical": "esim", "apiSlug": "airalo-partner-api" }
+  ]
+}

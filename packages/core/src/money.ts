@@ -56,6 +56,27 @@ export function usdToMinorUnits(usdAmount: number, targetCurrency: string): numb
 }
 
 /**
+ * Converts a major-unit amount in `fromCurrency` into integer minor units of `toCurrency`
+ * using the deterministic synthetic FX table (exact when `fromCurrency === toCurrency`).
+ */
+export function convertAmountToMinorUnits(
+  amount: number,
+  fromCurrency: string,
+  toCurrency: string,
+): number {
+  const from = fromCurrency.toUpperCase();
+  const to = toCurrency.toUpperCase();
+  const toFactor = 10 ** getCurrencyMinorUnits(to);
+  if (from === to) {
+    return Math.round(amount * toFactor);
+  }
+  const fromFx = SYNTHETIC_USD_RATES[from] ?? 1.0;
+  const toFx = SYNTHETIC_USD_RATES[to] ?? 1.0;
+  const amountInToMajor = (amount / fromFx) * toFx;
+  return Math.round(amountInToMajor * toFactor);
+}
+
+/**
  * Applies a basis-points or percentage change cleanly in integer minor units.
  * Example: applyPercentMinor(10000, 12) -> 11200.
  */

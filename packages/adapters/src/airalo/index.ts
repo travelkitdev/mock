@@ -438,38 +438,32 @@ export function createAiraloHandler(options: AiraloAdapterOptions) {
       if (!idemCheck.ok) return alError(ctx, 400, idemCheck.error);
       const idemKey = idemCheck.value;
       if (idemKey) {
-        const existingIccid = await ctx.store.get<string>(sessionId, `al_idem:${idemKey}`);
-        if (existingIccid) {
-          const sim = await ctx.store.get<StoredAiraloSim>(sessionId, `al_sim:${existingIccid}`);
-          if (sim) {
-            return jsonResponse(
-              {
-                data: {
-                  id: sim.orderId,
-                  code: sim.orderCode,
-                  package_id: sim.packageId,
-                  quantity: 1,
-                  currency: "USD",
-                  sims: [
-                    {
-                      iccid: sim.iccid,
-                      lpa: sim.lpa,
-                      matching_id: sim.matchingId,
-                      qrcode: sim.lpa,
-                      qrcode_url: `https://mock.travelkit.dev/airalo/v2/sims/${sim.iccid}/instructions`,
-                      apn_type: "automatic",
-                    },
-                  ],
-                },
-                meta: { message: "success" },
+        const existingOrder = await ctx.store.get<{
+          orderId: number;
+          orderCode: string;
+          packageId: string;
+          quantity: number;
+          sims: Array<Record<string, unknown>>;
+        }>(sessionId, `al_idem_ord:${idemKey}`);
+        if (existingOrder) {
+          return jsonResponse(
+            {
+              data: {
+                id: existingOrder.orderId,
+                code: existingOrder.orderCode,
+                package_id: existingOrder.packageId,
+                quantity: existingOrder.quantity,
+                currency: "USD",
+                sims: existingOrder.sims,
               },
-              { ...alMeta(ctx), status: 201 },
-            );
-          }
+              meta: { message: "success" },
+            },
+            { ...alMeta(ctx), status: 201 },
+          );
         }
       }
 
-      const packageId = parsedBody.data.package_id?.trim() ?? "";
+      const packageId = typeof parsedBody.data.package_id === "string" ? parsedBody.data.package_id.trim() : "";
       const quantity = parsedBody.data.quantity ?? 1;
       if (!packageId) return alError(ctx, 400, "package_id is required.");
       if (!Number.isInteger(quantity) || quantity < 1 || quantity > 10) {
@@ -527,7 +521,12 @@ export function createAiraloHandler(options: AiraloAdapterOptions) {
       }
 
       if (idemKey && firstIccid) {
-        await ctx.store.set(sessionId, `al_idem:${idemKey}`, firstIccid, SIM_TTL_SECONDS);
+        await ctx.store.set(
+          sessionId,
+          `al_idem_ord:${idemKey}`,
+          { orderId, orderCode, packageId, quantity, sims },
+          SIM_TTL_SECONDS,
+        );
       }
 
       return jsonResponse(
@@ -559,8 +558,8 @@ export function createAiraloHandler(options: AiraloAdapterOptions) {
       }>(request, MAX_REQUEST_BODY_BYTES);
       if (!parsedBody.ok) return alError(ctx, parsedBody.status, parsedBody.error);
 
-      const packageId = parsedBody.data.package_id?.trim() ?? "";
-      const iccid = parsedBody.data.iccid?.trim() ?? "";
+      const packageId = typeof parsedBody.data.package_id === "string" ? parsedBody.data.package_id.trim() : "";
+      const iccid = typeof parsedBody.data.iccid === "string" ? parsedBody.data.iccid.trim() : "";
       if (!packageId || !iccid) return alError(ctx, 400, "package_id and iccid are required.");
       const idCheck = validateStorageKeyPart(iccid, "iccid");
       if (!idCheck.ok) return alError(ctx, 400, idCheck.error);

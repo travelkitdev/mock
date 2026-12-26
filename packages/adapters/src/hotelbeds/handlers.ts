@@ -308,8 +308,8 @@ async function handleAvailability(ctx: HotelbedsCtx): Promise<Response> {
   }
 
   const body = parsed.data;
-  const checkIn = body.stay?.checkIn?.trim() ?? "";
-  const checkOut = body.stay?.checkOut?.trim() ?? "";
+  const checkIn = typeof body.stay?.checkIn === "string" ? body.stay.checkIn.trim() : "";
+  const checkOut = typeof body.stay?.checkOut === "string" ? body.stay.checkOut.trim() : "";
   const todayIso = todayIsoUtc(new Date(ctx.nowMs));
   const nights = diffNights(checkIn, checkOut);
 
@@ -354,7 +354,10 @@ async function handleAvailability(ctx: HotelbedsCtx): Promise<Response> {
     selected = uniqueCodes
       .map((code) => HB_HOTEL_MAP.get(code))
       .filter((h): h is SyntheticHbHotel => Boolean(h));
-  } else if (body.destination?.code) {
+  } else if (body.destination?.code !== undefined) {
+    if (typeof body.destination.code !== "string") {
+      return hbError(ctx, 400, "INVALID_DATA", "destination.code must be a string.");
+    }
     const dest = body.destination.code.trim().toUpperCase();
     selected = HB_HOTELS.filter((h) => h.destinationCode === dest && h.magic === "none");
   } else {

@@ -117,12 +117,21 @@ jobs:
               return res;
             }
 
+            // Single source of truth: read expected provider count from providers.json (never hardcoded).
+            const fs = require("node:fs");
+            const manifest = JSON.parse(fs.readFileSync("providers.json", "utf8"));
+            const EXPECTED_PROVIDER_COUNT = manifest.providers.length;
+
             // 1. /health
             await verifyWithRetry("/health", async () => {
               const healthRes = await getOk(`${ORIGIN}/health`);
               const health = await healthRes.json();
-              if (health?.status !== "ok" || !Array.isArray(health?.providers) || health.providers.length !== 13) {
-                throw new Error(`Unexpected /health payload: ${JSON.stringify(health)}`);
+              if (
+                health?.status !== "ok" ||
+                !Array.isArray(health?.providers) ||
+                health.providers.length !== EXPECTED_PROVIDER_COUNT
+              ) {
+                throw new Error(`Unexpected /health payload (expected ${EXPECTED_PROVIDER_COUNT} providers): ${JSON.stringify(health)}`);
               }
             });
 
@@ -156,8 +165,8 @@ jobs:
               const rootJsonRes = await getOk(`${ORIGIN}/`, { headers: { Accept: "application/json" } });
               const rootJsonCt = rootJsonRes.headers.get("content-type") ?? "";
               const rootJson = await rootJsonRes.json();
-              if (!rootJsonCt.includes("application/json") || rootJson?.providers?.length !== 9) {
-                throw new Error(`Unexpected JSON / response: ct=${rootJsonCt}`);
+              if (!rootJsonCt.includes("application/json") || rootJson?.providers?.length !== EXPECTED_PROVIDER_COUNT) {
+                throw new Error(`Unexpected JSON / response (expected ${EXPECTED_PROVIDER_COUNT} providers): ct=${rootJsonCt}`);
               }
             });
 

@@ -972,8 +972,8 @@ async function handleCreateItinerary(ctx: RequestCtx): Promise<Response> {
   if (typeof body.affiliate_reference_id !== "string" || !body.affiliate_reference_id.trim()) {
     fields.push({ name: "affiliate_reference_id", type: "body" });
   }
-  if (!body.email?.trim() || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(body.email.trim())) {
-    fields.push({ name: "email", type: "body", value: body.email });
+  if (typeof body.email !== "string" || !body.email.trim() || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(body.email.trim())) {
+    fields.push({ name: "email", type: "body", value: String(body.email ?? "") });
   }
   if (!Array.isArray(body.rooms) || body.rooms.length !== bookEntry.quote.occupancies.length) {
     fields.push({
@@ -983,10 +983,10 @@ async function handleCreateItinerary(ctx: RequestCtx): Promise<Response> {
     });
   } else {
     body.rooms.forEach((r, idx) => {
-      if (!r.given_name?.trim()) {
+      if (!r || typeof r !== "object" || typeof r.given_name !== "string" || !r.given_name.trim()) {
         fields.push({ name: `rooms[${idx}].given_name`, type: "body" });
       }
-      if (!r.family_name?.trim()) {
+      if (!r || typeof r !== "object" || typeof r.family_name !== "string" || !r.family_name.trim()) {
         fields.push({ name: `rooms[${idx}].family_name`, type: "body" });
       }
     });

@@ -288,8 +288,8 @@ async function handleSearchOrAvailability(ctx: BookingCtx, isAvailability: boole
     );
   }
   const body = parsed.data;
-  const checkin = body.checkin?.trim() ?? "";
-  const checkout = body.checkout?.trim() ?? "";
+  const checkin = typeof body.checkin === "string" ? body.checkin.trim() : "";
+  const checkout = typeof body.checkout === "string" ? body.checkout.trim() : "";
   const todayIso = todayIsoUtc(new Date(ctx.nowMs));
   const nights = diffNights(checkin, checkout);
 
@@ -297,6 +297,9 @@ async function handleSearchOrAvailability(ctx: BookingCtx, isAvailability: boole
     return bkError(ctx, 400, "invalid_dates", "checkin and checkout must be valid future YYYY-MM-DD dates (1-30 nights).");
   }
 
+  if (body.currency !== undefined && typeof body.currency !== "string") {
+    return bkError(ctx, 400, "invalid_currency", "currency must be an ISO 4217 string.");
+  }
   const currency = (body.currency ?? "EUR").toUpperCase();
   if (!isSupportedCurrency(currency)) {
     return bkError(ctx, 400, "invalid_currency", `Unsupported ISO 4217 currency '${currency}'.`);

@@ -5,6 +5,7 @@ import {
   computeTimeoutExtraDelayMs,
   createPrng,
   formatMinorUnits,
+  getCurrencyMinorUnits,
   hashStringToSeed,
   invalidScenarioResponse,
   jsonResponse,
@@ -522,7 +523,8 @@ export function createAmadeusSelfServiceHandler(options: AmadeusSelfServiceAdapt
       if (!Array.isArray(offers) || offers.length === 0) {
         return amaError(ctx, 400, 32171, "MANDATORY DATA MISSING", "data.flightOffers must contain at least one flight-offer.");
       }
-      const firstDest = offers[0]?.itineraries?.[0]?.segments?.at(-1)?.arrival?.iataCode?.toUpperCase() ?? "";
+      const rawDest = offers[0]?.itineraries?.[0]?.segments?.at(-1)?.arrival?.iataCode;
+      const firstDest = typeof rawDest === "string" ? rawDest.toUpperCase() : "";
       if (firstDest === "SO1" || control.scenario === "sold-out") {
         return amaError(ctx, 400, 4926, "NO FARE APPLICABLE", "No seats available for the selected flight offer.", {
           scenarioApplied: control.scenario ?? "magic:sold-out",
@@ -532,9 +534,17 @@ export function createAmadeusSelfServiceHandler(options: AmadeusSelfServiceAdapt
       const priceChanged = firstDest === "PC1" || control.scenario === "price-changed";
       const repriced = offers.map((offer) => {
         if (!priceChanged) return offer;
-        const curr = offer.price?.currency || "EUR";
-        const origNum = Number.parseFloat(offer.price?.total || "220.00");
-        const origMinor = Math.round((Number.isFinite(origNum) ? origNum : 220) * 100);
+        const curr =
+          typeof offer.price?.currency === "string" && offer.price.currency.trim()
+            ? offer.price.currency.trim().toUpperCase()
+            : "EUR";
+        const rawTotal =
+          typeof offer.price?.total === "string" || typeof offer.price?.total === "number"
+            ? String(offer.price.total)
+            : "220.00";
+        const origNum = Number.parseFloat(rawTotal);
+        const minorFactor = 10 ** getCurrencyMinorUnits(curr);
+        const origMinor = Math.round((Number.isFinite(origNum) ? origNum : 220) * minorFactor);
         const bumpedMinor = applyPercentMinor(origMinor, 12);
         const bumpedStr = formatMinorUnits(bumpedMinor, curr);
         return {

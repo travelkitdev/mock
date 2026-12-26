@@ -621,6 +621,9 @@ async function handleCreateReservation(ctx: AbgCtx): Promise<Response> {
     }
   }
 
+  if (body.vehicle_class_code !== undefined && typeof body.vehicle_class_code !== "string") {
+    return abgError(ctx, 400, "INVALID_PARAM", "vehicle_class_code must be a string.");
+  }
   if (body.vehicle_class_code && body.vehicle_class_code.toUpperCase() !== quote.acrissCode) {
     return abgError(
       ctx,

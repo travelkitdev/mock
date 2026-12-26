@@ -481,11 +481,30 @@ export function createApaleoHandler(options: ApaleoAdapterOptions) {
         }
       }
 
-      const r0 = body.reservations?.[0];
-      if (!r0?.arrival || !r0?.departure || !r0?.ratePlanId || !body.booker?.lastName) {
+      const r0 = Array.isArray(body.reservations) ? body.reservations[0] : undefined;
+      if (
+        !r0 ||
+        typeof r0 !== "object" ||
+        typeof r0.arrival !== "string" ||
+        !r0.arrival.trim() ||
+        typeof r0.departure !== "string" ||
+        !r0.departure.trim() ||
+        typeof r0.ratePlanId !== "string" ||
+        !r0.ratePlanId.trim() ||
+        !body.booker ||
+        typeof body.booker !== "object" ||
+        typeof body.booker.lastName !== "string" ||
+        !body.booker.lastName.trim()
+      ) {
         return apError(ctx, 400, "Validation Error", [
-          "booker.lastName and reservations[0].{arrival,departure,ratePlanId} are required.",
+          "booker.lastName and reservations[0].{arrival,departure,ratePlanId} must be non-empty strings.",
         ]);
+      }
+      if (body.booker.email !== undefined && typeof body.booker.email !== "string") {
+        return apError(ctx, 400, "Validation Error", ["booker.email must be a string."]);
+      }
+      if (r0.adults !== undefined && (typeof r0.adults !== "number" || !Number.isInteger(r0.adults) || r0.adults < 1 || r0.adults > 10)) {
+        return apError(ctx, 400, "Validation Error", ["reservations[0].adults must be an integer between 1 and 10."]);
       }
       if (r0.ratePlanId.startsWith("TKSO") || control.scenario === "sold-out") {
         return apError(ctx, 422, "Sold Out", ["No available units for the requested ratePlanId."], {
@@ -501,8 +520,16 @@ export function createApaleoHandler(options: ApaleoAdapterOptions) {
         });
       }
 
-      const nights = Math.max(1, diffNights(r0.arrival.slice(0, 10), r0.departure.slice(0, 10)) ?? 1);
+      const arrivalDate = r0.arrival.slice(0, 10);
+      const departureDate = r0.departure.slice(0, 10);
+      const nights = diffNights(arrivalDate, departureDate);
+      if (!parseIsoDate(arrivalDate) || !parseIsoDate(departureDate) || !nights || nights < 1) {
+        return apError(ctx, 400, "Validation Error", [
+          "reservations[0].arrival and departure must be valid YYYY-MM-DD dates with departure after arrival.",
+        ]);
+      }
       const propId = r0.ratePlanId.split("-")[0] || "MUC";
+      const adults = r0.adults ?? 2;
       const seqKey = `ap_seq:${sessionId}`;
       let seq = ((await ctx.store.get<number>(sessionId, seqKey)) ?? 0) + 1;
       let bookingId = "";
@@ -521,7 +548,13 @@ export function createApaleoHandler(options: ApaleoAdapterOptions) {
       }
       await ctx.store.set(sessionId, seqKey, seq, RESERVATION_TTL_SECONDS);
       const folioId = `${resId}-1`;
-      const amount = roomAmount(nights);
+      // Match GET /booking/v1/offers pricing identically (base EUR + extra adults + TKPC/price-changed bump).
+      const baseMinor = usdToMinorUnits(165 + Math.max(0, adults - 2) * 30, "EUR");
+      const totalMinor =
+        propId === "TKPC" || control.scenario === "price-changed"
+          ? applyPercentMinor(baseMinor * nights, 12)
+          : baseMinor * nights;
+      const amount = Number(formatMinorUnits(totalMinor, "EUR"));
 
       const reservation: StoredApaleoReservation = {
         id: resId,
@@ -530,13 +563,17 @@ export function createApaleoHandler(options: ApaleoAdapterOptions) {
         status: "Confirmed",
         arrival: r0.arrival,
         departure: r0.departure,
-        adults: r0.adults ?? 2,
+        adults,
         ratePlanId: r0.ratePlanId,
         totalGrossAmount: { amount, currency: "EUR" },
         primaryGuest: {
-          firstName: r0.primaryGuest?.firstName ?? body.booker.firstName ?? "Guest",
-          lastName: r0.primaryGuest?.lastName ?? body.booker.lastName,
-          email: r0.primaryGuest?.email ?? body.booker.email,
+          firstName: typeof r0.primaryGuest?.firstName === "string"
+            ? r0.primaryGuest.firstName
+            : typeof body.booker.firstName === "string"
+              ? body.booker.firstName
+              : "Guest",
+          lastName: typeof r0.primaryGuest?.lastName === "string" ? r0.primaryGuest.lastName : body.booker.lastName,
+          email: typeof r0.primaryGuest?.email === "string" ? r0.primaryGuest.email : body.booker.email,
         },
         folioId,
         created: new Date(nowMs).toISOString(),

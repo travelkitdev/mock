@@ -26,6 +26,7 @@ import {
 export const OCTO_DEMO_TOKEN = "tk_octo_demo_token";
 
 const BOOKING_TTL_SECONDS = 30 * 60;
+const inFlightOctoIdem = new Map<string, Promise<Response>>();
 
 export interface OctoAdapterOptions {
   sessionStore: SessionStore;
@@ -342,9 +343,16 @@ export function createOctoHandler(options: OctoAdapterOptions) {
       }>(request, MAX_REQUEST_BODY_BYTES);
       if (!parsedBody.ok) return octoError(ctx, parsedBody.status, "BAD_REQUEST", parsedBody.error);
 
-      const productId = parsedBody.data.productId?.trim() || "";
-      const optionId = parsedBody.data.optionId?.trim() || "opt_standard";
-      const localDateStart = parsedBody.data.localDateStart?.trim() || "";
+      const productId = typeof parsedBody.data.productId === "string" ? parsedBody.data.productId.trim() : "";
+      const optionId =
+        typeof parsedBody.data.optionId === "string" && parsedBody.data.optionId.trim()
+          ? parsedBody.data.optionId.trim()
+          : "opt_standard";
+      const localDateStart =
+        typeof parsedBody.data.localDateStart === "string" ? parsedBody.data.localDateStart.trim() : "";
+      if (parsedBody.data.currency !== undefined && typeof parsedBody.data.currency !== "string") {
+        return octoError(ctx, 400, "INVALID_REQUEST", "currency must be a string.");
+      }
       const currency = (parsedBody.data.currency?.trim() || "EUR").toUpperCase();
       const todayIso = todayIsoUtc(new Date(nowMs));
 
@@ -406,85 +414,123 @@ export function createOctoHandler(options: OctoAdapterOptions) {
       const idemCheck = validateOptionalStorageKeyPart(request.headers.get("idempotency-key"), "Idempotency-Key");
       if (!idemCheck.ok) return octoError(ctx, 400, "BAD_REQUEST", idemCheck.error);
       const idemKey = idemCheck.value;
+
+      const executeCreateBooking = async (): Promise<Response> => {
+        if (idemKey) {
+          const existingId = await ctx.store.get<string>(sessionId, `octo_idem:${idemKey}`);
+          if (existingId) {
+            const existing = await ctx.store.get<StoredOctoBooking>(sessionId, `octo_bk:${existingId}`);
+            if (existing) return jsonResponse(existing, { ...octoMeta(ctx), status: 200 });
+          }
+        }
+
+        const b = parsedBody.data;
+        if (
+          typeof b.productId !== "string" ||
+          !b.productId.trim() ||
+          typeof b.optionId !== "string" ||
+          !b.optionId.trim() ||
+          typeof b.availabilityId !== "string" ||
+          !b.availabilityId.trim() ||
+          !Array.isArray(b.unitItems) ||
+          b.unitItems.length === 0
+        ) {
+          return octoError(
+            ctx,
+            400,
+            "INVALID_BOOKING",
+            "productId, optionId, availabilityId (strings) and non-empty unitItems are required.",
+          );
+        }
+        if (b.currency !== undefined && typeof b.currency !== "string") {
+          return octoError(ctx, 400, "INVALID_BOOKING", "currency must be a string.");
+        }
+        if (b.resellerReference !== undefined && typeof b.resellerReference !== "string") {
+          return octoError(ctx, 400, "INVALID_BOOKING", "resellerReference must be a string.");
+        }
+        if (b.productId === "prod_tk_soldout" || control.scenario === "sold-out") {
+          return octoError(ctx, 400, "AVAILABILITY_NOT_AVAILABLE", "Selected OCTO availability slot is sold out.", {
+            scenarioApplied: control.scenario ?? "magic:sold-out",
+          });
+        }
+
+        const rng = createPrng(hashStringToSeed(`${sessionId}:${b.productId}:${b.availabilityId}:${nowMs}`));
+        const uuid = randomTokenId("octo", 8);
+        const supplierRef = `OCTO-${randomDigits(rng, 6)}`;
+        const product = DEMO_PRODUCTS.find((p) => p.id === b.productId) ?? DEMO_PRODUCTS[0];
+        const option = product.options.find((o) => o.id === b.optionId) ?? product.options[0];
+        const applyPriceChange = b.productId === "prod_tk_pricechange" || control.scenario === "price-changed";
+        let totalRetail = 0;
+        let totalNet = 0;
+        for (const item of b.unitItems) {
+          const itemUnitId = item && typeof item === "object" && typeof item.unitId === "string" ? item.unitId : undefined;
+          const unit = option.units.find((u) => u.id === itemUnitId) ?? option.units[0];
+          totalRetail += applyPriceChange ? applyPercentMinor(unit.retailMinor, 12) : unit.retailMinor;
+          totalNet += applyPriceChange ? applyPercentMinor(unit.netMinor, 12) : unit.netMinor;
+        }
+        const nowIso = new Date(nowMs).toISOString();
+        const expiresIso = new Date(nowMs + 15 * 60 * 1000).toISOString();
+
+        const booking: StoredOctoBooking = {
+          id: uuid,
+          uuid,
+          testMode: true,
+          resellerReference: b.resellerReference ?? null,
+          supplierReference: supplierRef,
+          status: "ON_HOLD",
+          utcCreatedAt: nowIso,
+          utcUpdatedAt: nowIso,
+          utcExpiresAt: expiresIso,
+          utcConfirmedAt: null,
+          utcCancelledAt: null,
+          productId: b.productId,
+          optionId: b.optionId,
+          availabilityId: b.availabilityId,
+          contact: {},
+          unitItems: b.unitItems.map((u, idx) => ({
+            uuid: `${uuid}_u${idx + 1}`,
+            unitId: u && typeof u === "object" && typeof u.unitId === "string" ? u.unitId : "unit_adult",
+            status: "ON_HOLD",
+          })),
+          ...(ctx.pricingCapability
+            ? {
+                pricing: {
+                  original: totalRetail,
+                  retail: totalRetail,
+                  net: totalNet,
+                  currency: (b.currency ?? "EUR").toUpperCase(),
+                  currencyPrecision: 2,
+                },
+              }
+            : {}),
+        };
+
+        await ctx.store.set(sessionId, `octo_bk:${uuid}`, booking, BOOKING_TTL_SECONDS);
+        if (idemKey) {
+          await ctx.store.set(sessionId, `octo_idem:${idemKey}`, uuid, BOOKING_TTL_SECONDS);
+        }
+
+        return jsonResponse(booking, octoMeta(ctx));
+      };
+
       if (idemKey) {
-        const existingId = await ctx.store.get<string>(sessionId, `octo_idem:${idemKey}`);
-        if (existingId) {
-          const existing = await ctx.store.get<StoredOctoBooking>(sessionId, `octo_bk:${existingId}`);
-          if (existing) return jsonResponse(existing, { ...octoMeta(ctx), status: 200 });
+        const lockKey = `${sessionId}:${idemKey}`;
+        const existingInFlight = inFlightOctoIdem.get(lockKey);
+        if (existingInFlight) {
+          const sharedRes = await existingInFlight;
+          return sharedRes.clone();
+        }
+        const promise = executeCreateBooking();
+        inFlightOctoIdem.set(lockKey, promise);
+        try {
+          const res = await promise;
+          return res.clone();
+        } finally {
+          inFlightOctoIdem.delete(lockKey);
         }
       }
 
-      const b = parsedBody.data;
-      if (!b.productId || !b.optionId || !b.availabilityId || !Array.isArray(b.unitItems) || b.unitItems.length === 0) {
-        return octoError(
-          ctx,
-          400,
-          "INVALID_BOOKING",
-          "productId, optionId, availabilityId and non-empty unitItems are required.",
-        );
-      }
-      if (b.productId === "prod_tk_soldout" || control.scenario === "sold-out") {
-        return octoError(ctx, 400, "AVAILABILITY_NOT_AVAILABLE", "Selected OCTO availability slot is sold out.", {
-          scenarioApplied: control.scenario ?? "magic:sold-out",
-        });
-      }
-
-      const rng = createPrng(hashStringToSeed(`${sessionId}:${b.productId}:${b.availabilityId}:${nowMs}`));
-      const uuid = randomTokenId("octo", 8);
-      const supplierRef = `OCTO-${randomDigits(rng, 6)}`;
-      const product = DEMO_PRODUCTS.find((p) => p.id === b.productId) ?? DEMO_PRODUCTS[0];
-      const option = product.options.find((o) => o.id === b.optionId) ?? product.options[0];
-      const applyPriceChange = b.productId === "prod_tk_pricechange" || control.scenario === "price-changed";
-      let totalRetail = 0;
-      let totalNet = 0;
-      for (const item of b.unitItems) {
-        const unit = option.units.find((u) => u.id === item.unitId) ?? option.units[0];
-        totalRetail += applyPriceChange ? applyPercentMinor(unit.retailMinor, 12) : unit.retailMinor;
-        totalNet += applyPriceChange ? applyPercentMinor(unit.netMinor, 12) : unit.netMinor;
-      }
-      const nowIso = new Date(nowMs).toISOString();
-      const expiresIso = new Date(nowMs + 15 * 60 * 1000).toISOString();
-
-      const booking: StoredOctoBooking = {
-        id: uuid,
-        uuid,
-        testMode: true,
-        resellerReference: b.resellerReference ?? null,
-        supplierReference: supplierRef,
-        status: "ON_HOLD",
-        utcCreatedAt: nowIso,
-        utcUpdatedAt: nowIso,
-        utcExpiresAt: expiresIso,
-        utcConfirmedAt: null,
-        utcCancelledAt: null,
-        productId: b.productId,
-        optionId: b.optionId,
-        availabilityId: b.availabilityId,
-        contact: {},
-        unitItems: b.unitItems.map((u, idx) => ({
-          uuid: `${uuid}_u${idx + 1}`,
-          unitId: u.unitId ?? "unit_adult",
-          status: "ON_HOLD",
-        })),
-        ...(ctx.pricingCapability
-          ? {
-              pricing: {
-                original: totalRetail,
-                retail: totalRetail,
-                net: totalNet,
-                currency: (b.currency ?? "EUR").toUpperCase(),
-                currencyPrecision: 2,
-              },
-            }
-          : {}),
-      };
-
-      await ctx.store.set(sessionId, `octo_bk:${uuid}`, booking, BOOKING_TTL_SECONDS);
-      if (idemKey) {
-        await ctx.store.set(sessionId, `octo_idem:${idemKey}`, uuid, BOOKING_TTL_SECONDS);
-      }
-
-      return jsonResponse(booking, octoMeta(ctx));
+      return executeCreateBooking();
     }
 
     // 5. POST /bookings/{uuid}/confirm
@@ -526,7 +572,8 @@ export function createOctoHandler(options: OctoAdapterOptions) {
       }
       if (
         control.scenario === "payment-failed" ||
-        parsedBody.data.contact?.emailAddress?.toLowerCase() === "decline@mock.travelkit.dev"
+        (typeof parsedBody.data.contact?.emailAddress === "string" &&
+          parsedBody.data.contact.emailAddress.toLowerCase() === "decline@mock.travelkit.dev")
       ) {
         return octoError(ctx, 402, "PAYMENT_FAILED", "Simulated OCTO settlement failure.", {
           scenarioApplied: control.scenario ?? "magic:payment-failed",

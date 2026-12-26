@@ -1347,7 +1347,7 @@ export function buildOpenApiDocument(baseOrigin = "https://mock.travelkit.dev") 
       get: {
         tags: ["Platform Discovery"],
         operationId: "getOpenApiDocument",
-        summary: "Retrieve this OpenAPI 3.1.0 specification for all 9 mock providers",
+        summary: `Retrieve this OpenAPI 3.1.0 specification for all ${ALL_PROVIDER_IDS.length} mock providers`,
         responses: {
           "200": {
             description: "OpenAPI 3.1.0 JSON document",

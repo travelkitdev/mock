@@ -235,9 +235,16 @@ export function createRateHawkHandler(options: RateHawkAdapterOptions) {
       if (!parsedBody.ok) return rhError(ctx, parsedBody.status, "invalid_params", parsedBody.error);
 
       const b = parsedBody.data;
+      if (
+        typeof b.checkin !== "string" ||
+        typeof b.checkout !== "string" ||
+        (b.currency !== undefined && typeof b.currency !== "string")
+      ) {
+        return rhError(ctx, 400, "invalid_params", "checkin, checkout, and optional currency must be strings.");
+      }
       const todayIso = todayIsoUtc(new Date(nowMs));
-      const nights = diffNights(b.checkin ?? "", b.checkout ?? "");
-      if (!parseIsoDate(b.checkin ?? "") || (b.checkin ?? "") < todayIso || !parseIsoDate(b.checkout ?? "") || !nights || nights < 1) {
+      const nights = diffNights(b.checkin, b.checkout);
+      if (!parseIsoDate(b.checkin) || b.checkin < todayIso || !parseIsoDate(b.checkout) || !nights || nights < 1) {
         return rhError(ctx, 400, "invalid_params", "checkin and checkout must be valid future YYYY-MM-DD dates.");
       }
       if (b.region_id === 99005) {
@@ -318,12 +325,26 @@ export function createRateHawkHandler(options: RateHawkAdapterOptions) {
       }>(request, MAX_REQUEST_BODY_BYTES);
       if (!parsedBody.ok) return rhError(ctx, parsedBody.status, "invalid_params", parsedBody.error);
       const b = parsedBody.data;
-      const nights = diffNights(b.checkin ?? "", b.checkout ?? "");
-      if (!b.id || !nights || nights < 1) {
+      if (
+        typeof b.id !== "string" ||
+        !b.id.trim() ||
+        typeof b.checkin !== "string" ||
+        typeof b.checkout !== "string" ||
+        (b.currency !== undefined && typeof b.currency !== "string")
+      ) {
+        return rhError(ctx, 400, "invalid_params", "id, checkin, checkout, and optional currency must be strings.");
+      }
+      const nights = diffNights(b.checkin, b.checkout);
+      if (!nights || nights < 1) {
         return rhError(ctx, 400, "invalid_params", "id, checkin and checkout are required.");
       }
       const currency = (b.currency ?? "EUR").toUpperCase();
-      const amount = formatMinorUnits(usdToMinorUnits(140 * nights, currency), currency);
+      const isGalata = b.id === "tk_etg_galata_boutique" || b.id.includes("galata");
+      const nightlyUsd = isGalata ? 110 : 140;
+      const roomName = isGalata
+        ? "Deluxe Bosphorus Room (Free Cancellation)"
+        : "Superior Double Room (Free Cancellation)";
+      const amount = formatMinorUnits(usdToMinorUnits(nightlyUsd * nights, currency), currency);
       return jsonResponse(
         {
           data: {
@@ -334,7 +355,7 @@ export function createRateHawkHandler(options: RateHawkAdapterOptions) {
                   {
                     book_hash: `h-tk-${b.id}-${nights}-${currency}`,
                     meal: "breakfast",
-                    room_name: "Superior Double Room (Free Cancellation)",
+                    room_name: roomName,
                     payment_options: {
                       payment_types: [{ amount, show_amount: amount, currency_code: currency, type: "deposit" }],
                     },
@@ -401,7 +422,7 @@ export function createRateHawkHandler(options: RateHawkAdapterOptions) {
         price_increase_percent?: number;
       }>(request, MAX_REQUEST_BODY_BYTES);
       if (!parsedBody.ok) return rhError(ctx, parsedBody.status, "invalid_params", parsedBody.error);
-      const hash = parsedBody.data.hash?.trim() ?? "";
+      const hash = typeof parsedBody.data.hash === "string" ? parsedBody.data.hash.trim() : "";
       if (!hash) return rhError(ctx, 400, "invalid_params", "hash (book_hash) is required.");
 
       if (hash.includes("sold_out") || control.scenario === "sold-out") {
@@ -534,10 +555,16 @@ export function createRateHawkHandler(options: RateHawkAdapterOptions) {
       }>(request, MAX_REQUEST_BODY_BYTES);
       if (!parsedBody.ok) return rhError(ctx, parsedBody.status, "invalid_params", parsedBody.error);
 
-      const partnerOrderId = parsedBody.data.partner?.partner_order_id?.trim() ?? "";
+      const partnerOrderId =
+        typeof parsedBody.data.partner?.partner_order_id === "string"
+          ? parsedBody.data.partner.partner_order_id.trim()
+          : "";
       if (!partnerOrderId) return rhError(ctx, 400, "invalid_params", "partner.partner_order_id is required.");
       const idCheck = validateStorageKeyPart(partnerOrderId, "partner_order_id");
       if (!idCheck.ok) return rhError(ctx, 400, "invalid_params", idCheck.error);
+      if (parsedBody.data.user?.email !== undefined && typeof parsedBody.data.user.email !== "string") {
+        return rhError(ctx, 400, "invalid_params", "user.email must be a string.");
+      }
 
       const order = await ctx.store.get<StoredEtgOrder>(sessionId, `rh_ord:${partnerOrderId}`);
       if (!order) return rhError(ctx, 404, "order_not_found", `Order '${partnerOrderId}' not found. Call /hotel/order/booking/form first.`);
@@ -583,7 +610,8 @@ export function createRateHawkHandler(options: RateHawkAdapterOptions) {
       const parsedBody = await readLimitedJsonBody<{ partner_order_id?: string }>(request, MAX_REQUEST_BODY_BYTES);
       if (!parsedBody.ok) return rhError(ctx, parsedBody.status, "invalid_params", parsedBody.error);
 
-      const partnerOrderId = parsedBody.data.partner_order_id?.trim() ?? "";
+      const partnerOrderId =
+        typeof parsedBody.data.partner_order_id === "string" ? parsedBody.data.partner_order_id.trim() : "";
       if (!partnerOrderId) return rhError(ctx, 400, "invalid_params", "partner_order_id is required.");
       const idCheck = validateStorageKeyPart(partnerOrderId, "partner_order_id");
       if (!idCheck.ok) return rhError(ctx, 400, "invalid_params", idCheck.error);
