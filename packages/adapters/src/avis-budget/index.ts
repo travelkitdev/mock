@@ -4,6 +4,10 @@ import {
   CAR_ACRISS_CODES,
   MAX_REQUEST_BODY_BYTES,
   applyPercentMinor,
+  asNonEmptyString,
+  asObject,
+  asOptionalString,
+  asPositiveInt,
   buildPreflightResponse,
   computeTimeoutExtraDelayMs,
   createPrng,
@@ -17,9 +21,9 @@ import {
   parseIsoDate,
   parseMockControlHeaders,
   randomDigits,
-  randomTokenId,
   readLimitedBody,
   readLimitedJsonBody,
+  resolveVirtualNowMs,
   safeDecodePathSegment,
   sleepMs,
   timingSafeEqual,
@@ -32,6 +36,7 @@ import {
   type RateLimitState,
   type SessionStore,
 } from "@travelkit/mock-core";
+import { recordSessionWebhookEvent } from "../webhooks/index.js";
 
 export const ABG_DEMO_CLIENT_ID = "tk_abg_demo_client";
 export const ABG_DEMO_CLIENT_SECRET = "tk_abg_demo_secret";
@@ -76,6 +81,7 @@ interface StoredCarQuote {
   dailyRateMinor: number;
   totalMinor: number;
   magic: "none" | "price-changed" | "sold-out";
+  repriced?: boolean;
   consumedByConfirmation: string | null;
 }
 
@@ -508,13 +514,10 @@ async function handleVehicleSearch(ctx: AbgCtx): Promise<Response> {
 }
 
 async function handleCreateReservation(ctx: AbgCtx): Promise<Response> {
-  const parsedBody = await readLimitedJsonBody<{
-    brand?: string;
-    rate_code?: string;
-    vehicle_class_code?: string;
-    driver?: { first_name?: string; last_name?: string; email?: string; age?: number };
-    idempotency_key?: string;
-  }>(ctx.request, MAX_REQUEST_BODY_BYTES);
+  const parsedBody = await readLimitedJsonBody<Record<string, unknown>>(
+    ctx.request,
+    MAX_REQUEST_BODY_BYTES,
+  );
   if (!parsedBody.ok) {
     return abgError(
       ctx,
@@ -537,8 +540,12 @@ async function handleCreateReservation(ctx: AbgCtx): Promise<Response> {
     return abgError(ctx, 400, "INVALID_IDEMPOTENCY_KEY", idemBodyCheck.error);
   }
 
+  const brandCheck = asOptionalString(body.brand);
+  if (!brandCheck.ok) {
+    return abgError(ctx, 400, "INVALID_PARAM", "brand must be a string.");
+  }
+
   const rawRateCode = body.rate_code;
-  const driver = body.driver;
   if (typeof rawRateCode !== "string" || !rawRateCode.trim()) {
     return abgError(ctx, 400, "MISSING_RATE_CODE", "Field 'rate_code' from vehicle search is required.");
   }
@@ -547,21 +554,34 @@ async function handleCreateReservation(ctx: AbgCtx): Promise<Response> {
     return abgError(ctx, 400, "INVALID_RATE_CODE", rateCodeCheck.error);
   }
   const rateCode = rateCodeCheck.value;
-  if (!driver?.first_name || !driver?.last_name || !driver?.email) {
+
+  const driver = asObject(body.driver);
+  const firstName = driver ? asNonEmptyString(driver.first_name) : null;
+  const lastName = driver ? asNonEmptyString(driver.last_name) : null;
+  const email = driver ? asNonEmptyString(driver.email) : null;
+  if (!driver || !firstName || !lastName || !email) {
     return abgError(
       ctx,
       400,
       "MISSING_DRIVER",
-      "Field 'driver' requires first_name, last_name and email.",
+      "Field 'driver' requires string first_name, last_name and email.",
     );
   }
-  if (driver.age !== undefined && driver.age < 18) {
-    return abgError(ctx, 400, "UNDERAGE_DRIVER", "Minimum rental driver age is 18.");
+  let driverAge: number | undefined;
+  if (driver.age !== undefined && driver.age !== null) {
+    const parsedAge = asPositiveInt(driver.age, 120);
+    if (parsedAge === null) {
+      return abgError(ctx, 400, "INVALID_DRIVER_AGE", "driver.age must be a positive integer.");
+    }
+    if (parsedAge < 18) {
+      return abgError(ctx, 400, "UNDERAGE_DRIVER", "Minimum rental driver age is 18.");
+    }
+    driverAge = parsedAge;
   }
 
   if (
     ctx.control.scenario === "payment-failed" ||
-    driver.email.toLowerCase() === "decline@mock.travelkit.dev"
+    email.toLowerCase() === "decline@mock.travelkit.dev"
   ) {
     return abgError(
       ctx,
@@ -593,17 +613,28 @@ async function handleCreateReservation(ctx: AbgCtx): Promise<Response> {
     );
   }
 
-  if (quote.magic === "price-changed" || ctx.control.scenario === "price-changed") {
+  if (
+    !quote.repriced &&
+    (quote.magic === "price-changed" || ctx.control.scenario === "price-changed")
+  ) {
+    const prevTotal = formatMinorUnits(quote.totalMinor, quote.currency);
     const newTotalMinor = applyPercentMinor(quote.totalMinor, 15);
+    const newDailyMinor = applyPercentMinor(quote.dailyRateMinor, 15);
+    quote.totalMinor = newTotalMinor;
+    quote.dailyRateMinor = newDailyMinor;
+    quote.magic = "none";
+    quote.repriced = true;
+    await ctx.store.set(ctx.sessionId, `abg_quote:${rateCode}`, quote, QUOTE_TTL_SECONDS);
+
     return abgError(
       ctx,
       409,
       "RATE_CHANGED",
-      `Rate changed by +15% from ${formatMinorUnits(quote.totalMinor, quote.currency)} to ${formatMinorUnits(newTotalMinor, quote.currency)} ${quote.currency}.`,
+      `Rate changed by +15% from ${prevTotal} to ${formatMinorUnits(newTotalMinor, quote.currency)} ${quote.currency}.`,
       {
         scenarioApplied: "price-changed",
         details: {
-          previous_total: formatMinorUnits(quote.totalMinor, quote.currency),
+          previous_total: prevTotal,
           updated_total: formatMinorUnits(newTotalMinor, quote.currency),
           currency: quote.currency,
         },
@@ -652,10 +683,10 @@ async function handleCreateReservation(ctx: AbgCtx): Promise<Response> {
       currency: quote.currency,
     },
     driver: {
-      first_name: driver.first_name,
-      last_name: driver.last_name,
-      email: driver.email,
-      ...(driver.age ? { age: driver.age } : {}),
+      first_name: firstName,
+      last_name: lastName,
+      email,
+      ...(driverAge !== undefined ? { age: driverAge } : {}),
     },
     createdAt: new Date(ctx.nowMs).toISOString(),
   };
@@ -668,6 +699,13 @@ async function handleCreateReservation(ctx: AbgCtx): Promise<Response> {
     reservation,
     RESERVATION_TTL_SECONDS,
   );
+  await recordSessionWebhookEvent(ctx.store, ctx.sessionId, {
+    provider: "avis-budget",
+    eventType: "car.reservation.confirmed",
+    resourceId: confirmationNumber,
+    nowMs: ctx.nowMs,
+    fallbackSessionId: ctx.control.sessionId ? null : "default",
+  });
 
   return jsonResponse({ reservation }, { ...abgMeta(ctx), status: 201 });
 }
@@ -720,6 +758,13 @@ async function handleCancelReservation(ctx: AbgCtx, confirmationNumber: string):
   res.status = "Cancelled";
   res.cancelledAt = new Date(ctx.nowMs).toISOString();
   await ctx.store.set(ctx.sessionId, `abg_res:${confirmationNumber}`, res, RESERVATION_TTL_SECONDS);
+  await recordSessionWebhookEvent(ctx.store, ctx.sessionId, {
+    provider: "avis-budget",
+    eventType: "car.reservation.cancelled",
+    resourceId: confirmationNumber,
+    nowMs: ctx.nowMs,
+    fallbackSessionId: ctx.control.sessionId ? null : "default",
+  });
   return jsonResponse({ reservation: res }, abgMeta(ctx));
 }
 
@@ -731,7 +776,7 @@ export function createAvisBudgetHandler(options: AvisBudgetAdapterOptions) {
   return async function handleAvisBudgetRequest(request: Request): Promise<Response> {
     if (request.method === "OPTIONS") return buildPreflightResponse();
 
-    const nowMs = nowFn();
+    const realNowMs = nowFn();
     const url = new URL(request.url);
     const path = normalizeAbgPath(url.pathname);
     const control = parseMockControlHeaders(request.headers);
@@ -764,10 +809,10 @@ export function createAvisBudgetHandler(options: AvisBudgetAdapterOptions) {
           },
         );
       }
-      return handleOAuth(request, options.sessionStore, control, rateLimitPerMinute, nowMs);
+      return handleOAuth(request, options.sessionStore, control, rateLimitPerMinute, realNowMs);
     }
 
-    const auth = await verifyAbgAuth(request.headers, control.authMode, options.sessionStore, nowMs);
+    const auth = await verifyAbgAuth(request.headers, control.authMode, options.sessionStore, realNowMs);
     if (!auth.ok) {
       return jsonResponse(
         { status: { errors: [{ code: "UNAUTHORIZED", message: auth.message }] } },
@@ -779,7 +824,14 @@ export function createAvisBudgetHandler(options: AvisBudgetAdapterOptions) {
     const rateLimit = await options.sessionStore.checkRateLimit(
       sessionId,
       rateLimitPerMinute,
-      nowMs,
+      realNowMs,
+    );
+    const { nowMs } = await resolveVirtualNowMs(
+      options.sessionStore,
+      sessionId,
+      realNowMs,
+      control.clockOffsetSeconds,
+      control.sessionId ? null : "default",
     );
 
     const ctx: AbgCtx = {

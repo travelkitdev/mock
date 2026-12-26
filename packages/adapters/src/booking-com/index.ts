@@ -3,6 +3,10 @@ import {
   MAX_REQUEST_BODY_BYTES,
   addDays,
   applyPercentMinor,
+  asArray,
+  asNonEmptyString,
+  asObject,
+  asPositiveInt,
   buildPreflightResponse,
   computeTimeoutExtraDelayMs,
   createPrng,
@@ -17,6 +21,7 @@ import {
   randomDigits,
   randomTokenId,
   readLimitedJsonBody,
+  resolveVirtualNowMs,
   sleepMs,
   todayIsoUtc,
   usdToMinorUnits,
@@ -365,6 +370,16 @@ async function handleSearchOrAvailability(ctx: BookingCtx, isAvailability: boole
   if (body.accommodations !== undefined && !Array.isArray(body.accommodations)) {
     return bkError(ctx, 400, "invalid_input", "accommodations must be an array of numeric IDs.");
   }
+  if (Array.isArray(body.accommodations) && body.accommodations.some((id) => asPositiveInt(id) === null)) {
+    return bkError(ctx, 400, "invalid_input", "accommodations entries must be positive integers.");
+  }
+  if (
+    body.accommodation !== undefined &&
+    body.accommodation !== null &&
+    asPositiveInt(body.accommodation) === null
+  ) {
+    return bkError(ctx, 400, "invalid_input", "accommodation must be a positive integer.");
+  }
 
   const requestedIds = isAvailability && body.accommodation
     ? [Number(body.accommodation)]
@@ -459,10 +474,10 @@ async function handleSearchOrAvailability(ctx: BookingCtx, isAvailability: boole
 }
 
 async function handleOrderPreview(ctx: BookingCtx): Promise<Response> {
-  const parsed = await readLimitedJsonBody<{
-    accommodation?: number;
-    products?: Array<{ id?: string; allocation?: { number_of_adults?: number } }>;
-  }>(ctx.request, MAX_REQUEST_BODY_BYTES);
+  const parsed = await readLimitedJsonBody<Record<string, unknown>>(
+    ctx.request,
+    MAX_REQUEST_BODY_BYTES,
+  );
 
   if (!parsed.ok) {
     return bkError(
@@ -472,7 +487,9 @@ async function handleOrderPreview(ctx: BookingCtx): Promise<Response> {
       parsed.error,
     );
   }
-  const rawBlockId = parsed.data.products?.[0]?.id;
+  const productsArr = asArray(parsed.data.products);
+  const firstProduct = productsArr ? asObject(productsArr[0]) : null;
+  const rawBlockId = firstProduct?.id;
   if (typeof rawBlockId !== "string" || !rawBlockId.trim()) {
     return bkError(ctx, 400, "invalid_input", "products[0].id (product/block ID from availability) is required.");
   }
@@ -575,9 +592,13 @@ async function handleOrderCreate(ctx: BookingCtx): Promise<Response> {
   const ref = refCheck.value;
 
   const rawOrderToken = body.order_token;
-  const firstName = typeof body.booker?.first_name === "string" ? body.booker.first_name.trim() : "";
-  const lastName = typeof body.booker?.last_name === "string" ? body.booker.last_name.trim() : "";
-  const email = typeof body.booker?.email === "string" ? body.booker.email.trim() : "";
+  const bookerObj = asObject(body.booker);
+  const firstName = bookerObj ? (asNonEmptyString(bookerObj.first_name) ?? "") : "";
+  const lastName = bookerObj ? (asNonEmptyString(bookerObj.last_name) ?? "") : "";
+  const email = bookerObj ? (asNonEmptyString(bookerObj.email) ?? "") : "";
+  if (body.payment !== undefined && body.payment !== null && !asObject(body.payment)) {
+    return bkError(ctx, 400, "invalid_input", "payment must be an object.");
+  }
   if (typeof rawOrderToken !== "string" || !rawOrderToken.trim() || !firstName || !lastName || !email) {
     return bkError(
       ctx,
@@ -706,7 +727,7 @@ export function createBookingComHandler(options: BookingComAdapterOptions) {
   return async function handleBookingComRequest(request: Request): Promise<Response> {
     if (request.method === "OPTIONS") return buildPreflightResponse();
 
-    const nowMs = nowFn();
+    const realNowMs = nowFn();
     const url = new URL(request.url);
     const path = normalizeBookingPath(url.pathname);
     const apiVersion: "v3.1" | "v3.3" = /^\/(?:demand\/v)?3\.3(?=\/|$)/.test(path) ? "v3.3" : "v3.1";
@@ -734,7 +755,14 @@ export function createBookingComHandler(options: BookingComAdapterOptions) {
     }
 
     const sessionId = control.sessionId ?? `bk:${auth.token}:${auth.affiliateId}`;
-    const rateLimit = await options.sessionStore.checkRateLimit(sessionId, rateLimitPerMinute, nowMs);
+    const rateLimit = await options.sessionStore.checkRateLimit(sessionId, rateLimitPerMinute, realNowMs);
+    const { nowMs } = await resolveVirtualNowMs(
+      options.sessionStore,
+      sessionId,
+      realNowMs,
+      control.clockOffsetSeconds,
+      control.sessionId ? null : "default",
+    );
 
     const ctx: BookingCtx = {
       request,

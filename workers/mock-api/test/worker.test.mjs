@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { DUFFEL_DEMO_TOKEN } from "@travelkit/mock-adapters/duffel";
 import { createEanAuthHeader } from "@travelkit/mock-adapters/expedia-rapid";
 import {
@@ -7,9 +11,13 @@ import {
   HOTELBEDS_DEMO_SECRET,
   createHotelbedsSignature,
 } from "@travelkit/mock-adapters/hotelbeds";
+import { OCTO_DEMO_TOKEN } from "@travelkit/mock-adapters/octo";
 import { InMemorySessionStore } from "@travelkit/mock-core";
 import { BookingSessionDO, handleWorkerRequest } from "../dist/worker.js";
 import { DurableObjectSessionStore, MAX_STORAGE_VALUE_BYTES } from "../dist/session-do.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, "../../..");
 
 const FIXED_NOW_MS = Date.parse("2027-01-15T12:00:00Z");
 const FIXED_TS_SEC = Math.floor(FIXED_NOW_MS / 1000);
@@ -1421,4 +1429,248 @@ test("Worker serves GET/HEAD /og.png and GET/HEAD /copy.js and classifies both u
   assert.equal(points[1].blobs[1], "/og.png");
   assert.equal(points[2].blobs[0], "discovery");
   assert.equal(points[2].blobs[1], "/copy.js");
+});
+
+test("#1 BookingSessionDO setIfAbsent is atomic under parallel calls and deduplicates concurrent OCTO bookings end-to-end", async () => {
+  const { namespace } = createMockDurableObjectNamespace();
+  const doStore = new DurableObjectSessionStore(namespace);
+
+  // Direct DO setIfAbsent concurrency test
+  const claimResults = await Promise.all([
+    doStore.setIfAbsent("u:atomic-do", "k:lock", { winner: 1 }, 60),
+    doStore.setIfAbsent("u:atomic-do", "k:lock", { winner: 2 }, 60),
+    doStore.setIfAbsent("u:atomic-do", "k:lock", { winner: 3 }, 60),
+    doStore.setIfAbsent("u:atomic-do", "k:lock", { winner: 4 }, 60),
+  ]);
+  assert.equal(claimResults.filter(Boolean).length, 1, "Exactly one parallel DO setIfAbsent must win");
+
+  // Full Worker + DO parallel OCTO POST /bookings test
+  const env = { BOOKING_SESSIONS: namespace, SESSION_HASH_SECRET: "do-conc-secret" };
+  const makeReq = () =>
+    handleWorkerRequest(
+      new Request("https://mock.travelkit.dev/octo/bookings", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${OCTO_DEMO_TOKEN}`,
+          "Content-Type": "application/json",
+          "X-TravelKit-Session": "worker-octo-conc",
+          "Idempotency-Key": "worker-octo-idem-1",
+        },
+        body: JSON.stringify({
+          productId: "prod_tk_bosphorus_cruise",
+          optionId: "opt_standard",
+          availabilityId: "2027-07-01T10:00:00Z",
+          unitItems: [{ unitId: "unit_adult" }],
+        }),
+      }),
+      env,
+      { now: () => FIXED_NOW_MS },
+    );
+
+  const responses = await Promise.all([makeReq(), makeReq(), makeReq()]);
+  for (const r of responses) assert.equal(r.status, 200);
+  const bodies = await Promise.all(responses.map((r) => r.json()));
+  assert.equal(bodies[0].uuid, bodies[1].uuid);
+  assert.equal(bodies[1].uuid, bodies[2].uuid);
+
+  const keys = await doStore.listKeys("u:worker-octo-conc", "octo_bk:");
+  assert.equal(keys.length, 1, "DO must contain exactly 1 OCTO booking");
+});
+
+test("#10 Anonymous cookie session isolation keeps two browser clients behind the SAME IP completely isolated", async () => {
+  const store = new InMemorySessionStore();
+  const env = { SESSION_HASH_SECRET: "cookie-isolation-secret" };
+  const sharedIp = "203.0.113.80";
+
+  // 1. Browser Client A creates an OCTO booking (no X-TravelKit-Session, no Cookie yet -> receives Set-Cookie)
+  const clientABookRes = await handleWorkerRequest(
+    new Request("https://mock.travelkit.dev/octo/bookings", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${OCTO_DEMO_TOKEN}`,
+        "Content-Type": "application/json",
+        "CF-Connecting-IP": sharedIp,
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+      },
+      body: JSON.stringify({
+        productId: "prod_tk_bosphorus_cruise",
+        optionId: "opt_standard",
+        availabilityId: "2027-07-01T10:00:00Z",
+        unitItems: [{ unitId: "unit_adult" }],
+      }),
+    }),
+    env,
+    { sessionStore: store, now: () => FIXED_NOW_MS },
+  );
+  assert.equal(clientABookRes.status, 200);
+  assert.equal(clientABookRes.headers.get("X-TravelKit-Session-Source"), "cookie-issued");
+  const setCookieA = clientABookRes.headers.get("Set-Cookie") ?? "";
+  assert.match(setCookieA, /^tk_mock_session=anon-[a-zA-Z0-9-]+\.[a-f0-9]{32}; Path=\/; HttpOnly; SameSite=Lax; Max-Age=3600$/);
+  const cookiePairA = setCookieA.split(";")[0];
+  const bookingA = await clientABookRes.json();
+
+  // 2. Browser Client B behind the EXACT SAME IP gets a DIFFERENT cookie and CANNOT read Client A's booking
+  const clientBReadRes = await handleWorkerRequest(
+    new Request(`https://mock.travelkit.dev/octo/bookings/${bookingA.uuid}`, {
+      headers: {
+        Authorization: `Bearer ${OCTO_DEMO_TOKEN}`,
+        "CF-Connecting-IP": sharedIp,
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+      },
+    }),
+    env,
+    { sessionStore: store, now: () => FIXED_NOW_MS },
+  );
+  assert.equal(clientBReadRes.status, 404, "Client B on same IP must not read Client A's cookie session");
+  const setCookieB = clientBReadRes.headers.get("Set-Cookie") ?? "";
+  assert.notEqual(setCookieB.split(";")[0], cookiePairA);
+
+  // 3. Client A sending its signed Cookie CAN read its own booking
+  const clientAReadRes = await handleWorkerRequest(
+    new Request(`https://mock.travelkit.dev/octo/bookings/${bookingA.uuid}`, {
+      headers: {
+        Authorization: `Bearer ${OCTO_DEMO_TOKEN}`,
+        "CF-Connecting-IP": sharedIp,
+        Cookie: cookiePairA,
+      },
+    }),
+    env,
+    { sessionStore: store, now: () => FIXED_NOW_MS },
+  );
+  assert.equal(clientAReadRes.status, 200);
+  assert.equal(clientAReadRes.headers.get("X-TravelKit-Session-Source"), "cookie");
+  assert.equal((await clientAReadRes.json()).uuid, bookingA.uuid);
+
+  // 4. Forged/tampered cookie signature is rejected and cannot read Client A's booking
+  const tamperedCookie = `${cookiePairA.slice(0, -4)}dead`;
+  const tamperedRes = await handleWorkerRequest(
+    new Request(`https://mock.travelkit.dev/octo/bookings/${bookingA.uuid}`, {
+      headers: {
+        Authorization: `Bearer ${OCTO_DEMO_TOKEN}`,
+        "CF-Connecting-IP": sharedIp,
+        Cookie: tamperedCookie,
+      },
+    }),
+    env,
+    { sessionStore: store, now: () => FIXED_NOW_MS },
+  );
+  assert.equal(tamperedRes.status, 404, "Tampered cookie must not access Client A's session");
+
+  // 5. Explicit X-TravelKit-Session with reserved 'anon-' prefix is rejected with 400
+  const spoofHeader = await handleWorkerRequest(
+    new Request(`https://mock.travelkit.dev/octo/bookings/${bookingA.uuid}`, {
+      headers: {
+        Authorization: `Bearer ${OCTO_DEMO_TOKEN}`,
+        "CF-Connecting-IP": sharedIp,
+        "X-TravelKit-Session": clientABookRes.headers.get("X-TravelKit-Session"),
+      },
+    }),
+    env,
+    { sessionStore: store, now: () => FIXED_NOW_MS },
+  );
+  assert.equal(spoofHeader.status, 400);
+});
+
+test("#11 BookingSessionDO persists virtual clock offset and flushes expired holds + webhooks through Worker", async () => {
+  const { namespace } = createMockDurableObjectNamespace();
+  const env = { BOOKING_SESSIONS: namespace, SESSION_HASH_SECRET: "do-clock-secret" };
+  const headers = {
+    Authorization: `Bearer ${OCTO_DEMO_TOKEN}`,
+    "Content-Type": "application/json",
+    "CF-Connecting-IP": "198.51.100.44",
+    "X-TravelKit-Session": "do-clock-e2e",
+  };
+
+  // Create hold
+  const holdRes = await handleWorkerRequest(
+    new Request("https://mock.travelkit.dev/octo/bookings", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        productId: "prod_tk_bosphorus_cruise",
+        optionId: "opt_standard",
+        availabilityId: "2027-07-01T10:00:00Z",
+        unitItems: [{ unitId: "unit_adult" }],
+      }),
+    }),
+    env,
+    { now: () => FIXED_NOW_MS },
+  );
+  assert.equal(holdRes.status, 200);
+  const held = await holdRes.json();
+
+  // Advance virtual clock via Worker -> DO
+  const advRes = await handleWorkerRequest(
+    new Request("https://mock.travelkit.dev/_control/advance-time", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ seconds: 1200 }),
+    }),
+    env,
+    { now: () => FIXED_NOW_MS },
+  );
+  assert.equal(advRes.status, 200);
+  const adv = await advRes.json();
+  assert.equal(adv.offsetSeconds, 1200);
+  assert.equal(adv.flushedExpirations, 1);
+
+  // Confirming now returns 409 BOOKING_EXPIRED
+  const confRes = await handleWorkerRequest(
+    new Request(`https://mock.travelkit.dev/octo/bookings/${held.uuid}/confirm`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ contact: { fullName: "Ada", emailAddress: "ada@example.com" } }),
+    }),
+    env,
+    { now: () => FIXED_NOW_MS },
+  );
+  assert.equal(confRes.status, 409);
+
+  // Webhook log contains booking.expired
+  const whRes = await handleWorkerRequest(
+    new Request("https://mock.travelkit.dev/_control/webhooks", { headers }),
+    env,
+    { now: () => FIXED_NOW_MS },
+  );
+  const wh = await whRes.json();
+  assert.ok(wh.events.some((e) => e.eventType === "booking.expired" && e.resourceId === held.uuid));
+});
+
+test("#12 GET /health includes release attestation (version, buildSha, buildTimestamp, providerCount, providersManifestDigest)", async () => {
+  const manifestBytes = fs.readFileSync(path.join(REPO_ROOT, "providers.json"));
+  const manifest = JSON.parse(manifestBytes.toString("utf8"));
+  const expectedDigest = crypto.createHash("sha256").update(manifestBytes).digest("hex");
+  const workerPkg = JSON.parse(
+    fs.readFileSync(path.join(REPO_ROOT, "workers/mock-api/package.json"), "utf8"),
+  );
+
+  // Default dev env
+  const devHealth = await (
+    await handleWorkerRequest(new Request("https://mock.travelkit.dev/health"))
+  ).json();
+  assert.equal(devHealth.status, "ok");
+  assert.equal(devHealth.version, workerPkg.version);
+  assert.equal(devHealth.buildSha, "dev");
+  assert.equal(devHealth.buildTimestamp, null);
+  assert.equal(devHealth.providerCount, manifest.providers.length);
+  assert.equal(devHealth.providersManifestDigest, expectedDigest);
+
+  // Explicit BUILD_SHA & BUILD_TIMESTAMP
+  const prodHealth = await (
+    await handleWorkerRequest(new Request("https://mock.travelkit.dev/health"), {
+      BUILD_SHA: "abc123def4567890",
+      BUILD_TIMESTAMP: "2027-01-15T12:00:00Z",
+    })
+  ).json();
+  assert.equal(prodHealth.buildSha, "abc123def4567890");
+  assert.equal(prodHealth.buildTimestamp, "2027-01-15T12:00:00Z");
+
+  // CF_VERSION_METADATA fallback
+  const cfHealth = await (
+    await handleWorkerRequest(new Request("https://mock.travelkit.dev/health"), {
+      CF_VERSION_METADATA: { id: "cf-ver-999", timestamp: "2027-01-15T12:34:56Z" },
+    })
+  ).json();
+  assert.equal(cfHealth.buildSha, "cf-ver-999");
+  assert.equal(cfHealth.buildTimestamp, "2027-01-15T12:34:56Z");
 });

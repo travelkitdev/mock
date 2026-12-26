@@ -1,6 +1,9 @@
 import {
   MAX_REQUEST_BODY_BYTES,
   applyPercentMinor,
+  asNonEmptyString,
+  asObject,
+  asPositiveInt,
   buildPreflightResponse,
   computeTimeoutExtraDelayMs,
   createPrng,
@@ -13,6 +16,7 @@ import {
   randomDigits,
   randomTokenId,
   readLimitedJsonBody,
+  resolveVirtualNowMs,
   safeDecodePathSegment,
   sleepMs,
   todayIsoUtc,
@@ -142,6 +146,7 @@ interface StoredCart {
   currency: string;
   total_price: number;
   price_changed: boolean;
+  expiresAtMs?: number;
   consumedByBookingId: string | null;
 }
 
@@ -226,7 +231,7 @@ export function createGetYourGuideHandler(options: GetYourGuideAdapterOptions) {
   return async function handleGetYourGuideRequest(request: Request): Promise<Response> {
     if (request.method === "OPTIONS") return buildPreflightResponse();
 
-    const nowMs = nowFn();
+    const realNowMs = nowFn();
     const url = new URL(request.url);
     const path = normalizeGygPath(url.pathname);
     const control = parseMockControlHeaders(request.headers);
@@ -252,7 +257,14 @@ export function createGetYourGuideHandler(options: GetYourGuideAdapterOptions) {
     }
 
     const sessionId = control.sessionId ?? `gyg:${auth.token}`;
-    const rateLimit = await options.sessionStore.checkRateLimit(sessionId, rateLimitPerMinute, nowMs);
+    const rateLimit = await options.sessionStore.checkRateLimit(sessionId, rateLimitPerMinute, realNowMs);
+    const { nowMs } = await resolveVirtualNowMs(
+      options.sessionStore,
+      sessionId,
+      realNowMs,
+      control.clockOffsetSeconds,
+      control.sessionId ? null : "default",
+    );
     const ctx: GygCtx = {
       request,
       url,
@@ -374,11 +386,10 @@ export function createGetYourGuideHandler(options: GetYourGuideAdapterOptions) {
     // 3. POST /1/carts (Hold availability slot)
     if (path === "/1/carts") {
       if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS");
-      const parsed = await readLimitedJsonBody<{
-        tour_id?: number;
-        start_time?: string;
-        participants?: number;
-      }>(request, MAX_REQUEST_BODY_BYTES);
+      const parsed = await readLimitedJsonBody<Record<string, unknown>>(
+        request,
+        MAX_REQUEST_BODY_BYTES,
+      );
       if (!parsed.ok) {
         return gygError(
           ctx,
@@ -387,10 +398,12 @@ export function createGetYourGuideHandler(options: GetYourGuideAdapterOptions) {
           parsed.error,
         );
       }
-      const { tour_id, start_time, participants = 2 } = parsed.data;
-      const tour = tour_id ? TOUR_MAP.get(Number(tour_id)) : undefined;
-      if (!tour || typeof start_time !== "string" || !start_time.trim()) {
-        return gygError(ctx, 400, "INVALID_INPUT", "tour_id and start_time are required.");
+      const tourIdInt = asPositiveInt(parsed.data.tour_id);
+      const startTime = asNonEmptyString(parsed.data.start_time);
+      const participants = parsed.data.participants === undefined ? 2 : parsed.data.participants;
+      const tour = tourIdInt !== null ? TOUR_MAP.get(tourIdInt) : undefined;
+      if (!tour || !startTime) {
+        return gygError(ctx, 400, "INVALID_INPUT", "tour_id (integer) and start_time (string) are required.");
       }
       if (
         typeof participants !== "number" ||
@@ -416,15 +429,17 @@ export function createGetYourGuideHandler(options: GetYourGuideAdapterOptions) {
       const totalPrice = Number(formatMinorUnits(totalMinor, tour.currency));
 
       const cartId = randomTokenId("tk_gyg_cart", 8);
+      const expiresAtMs = nowMs + CART_TTL_SECONDS * 1000;
       const cart: StoredCart = {
         cart_id: cartId,
         tour_id: tour.tour_id,
         tour_title: tour.title,
-        start_time,
+        start_time: startTime,
         participants,
         currency: tour.currency,
         total_price: totalPrice,
         price_changed: priceChanged,
+        expiresAtMs,
         consumedByBookingId: null,
       };
       await ctx.store.set(sessionId, `gyg_cart:${cartId}`, cart, CART_TTL_SECONDS);
@@ -433,12 +448,12 @@ export function createGetYourGuideHandler(options: GetYourGuideAdapterOptions) {
           data: {
             cart_id: cartId,
             tour_id: tour.tour_id,
-            start_time,
+            start_time: startTime,
             participants,
             total_price: totalPrice,
             currency: tour.currency,
             price_changed: priceChanged,
-            expires_at: new Date(nowMs + CART_TTL_SECONDS * 1000).toISOString(),
+            expires_at: new Date(expiresAtMs).toISOString(),
           },
         },
         { ...gygMeta(ctx, priceChanged ? (control.scenario ?? "magic:price-changed") : control.scenario), status: 201 },
@@ -448,10 +463,10 @@ export function createGetYourGuideHandler(options: GetYourGuideAdapterOptions) {
     // 4. POST /1/bookings
     if (path === "/1/bookings") {
       if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS");
-      const parsed = await readLimitedJsonBody<{
-        cart_id?: string;
-        traveler?: { first_name?: string; last_name?: string; email?: string };
-      }>(request, MAX_REQUEST_BODY_BYTES);
+      const parsed = await readLimitedJsonBody<Record<string, unknown>>(
+        request,
+        MAX_REQUEST_BODY_BYTES,
+      );
       if (!parsed.ok) {
         return gygError(
           ctx,
@@ -460,29 +475,31 @@ export function createGetYourGuideHandler(options: GetYourGuideAdapterOptions) {
           parsed.error,
         );
       }
-      const { cart_id, traveler } = parsed.data;
-      if (
-        typeof cart_id !== "string" ||
-        !cart_id.trim() ||
-        !traveler?.first_name ||
-        !traveler?.last_name ||
-        !traveler?.email
-      ) {
-        return gygError(ctx, 400, "INVALID_INPUT", "cart_id and traveler.{first_name,last_name,email} are required.");
+      const rawCartId = parsed.data.cart_id;
+      const traveler = asObject(parsed.data.traveler);
+      const firstName = traveler ? asNonEmptyString(traveler.first_name) : null;
+      const lastName = traveler ? asNonEmptyString(traveler.last_name) : null;
+      const email = traveler ? asNonEmptyString(traveler.email) : null;
+      if (typeof rawCartId !== "string" || !rawCartId.trim() || !traveler || !firstName || !lastName || !email) {
+        return gygError(ctx, 400, "INVALID_INPUT", "cart_id and traveler.{first_name,last_name,email} (strings) are required.");
       }
-      const cartIdCheck = validateStorageKeyPart(cart_id, "cart_id");
+      const cartIdCheck = validateStorageKeyPart(rawCartId, "cart_id");
       if (!cartIdCheck.ok) {
         return gygError(ctx, 400, "INVALID_INPUT", cartIdCheck.error);
       }
       const cartId = cartIdCheck.value;
       const cart = await ctx.store.get<StoredCart>(sessionId, `gyg_cart:${cartId}`);
-      if (!cart || control.scenario === "token-expired") {
+      if (
+        !cart ||
+        control.scenario === "token-expired" ||
+        (typeof cart.expiresAtMs === "number" && cart.expiresAtMs <= nowMs)
+      ) {
         return gygError(ctx, 410, "CART_EXPIRED", "Shopping cart expired or not found.");
       }
       if (cart.consumedByBookingId) {
         return gygError(ctx, 409, "CART_ALREADY_BOOKED", "This cart has already been confirmed.");
       }
-      if (control.scenario === "payment-failed" || traveler.email.toLowerCase() === "decline@mock.travelkit.dev") {
+      if (control.scenario === "payment-failed" || email.toLowerCase() === "decline@mock.travelkit.dev") {
         return gygError(ctx, 402, "PAYMENT_FAILED", "Simulated payment failure.", {
           scenarioApplied: control.scenario ?? "magic:payment-failed",
         });
@@ -498,7 +515,7 @@ export function createGetYourGuideHandler(options: GetYourGuideAdapterOptions) {
         tour_title: cart.tour_title,
         start_time: cart.start_time,
         participants: cart.participants,
-        traveler: { first_name: traveler.first_name, last_name: traveler.last_name, email: traveler.email },
+        traveler: { first_name: firstName, last_name: lastName, email },
         total_price: cart.total_price,
         currency: cart.currency,
         voucher_code: `TK-VCH-${randomDigits(rng, 6)}`,

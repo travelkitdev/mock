@@ -20,6 +20,7 @@ export const CORS_ALLOW_HEADERS = [
   "X-Point-Of-Sale",
   "X-Signature",
   "X-TravelKit-Auth-Mode",
+  "X-TravelKit-Clock-Offset-Seconds",
   "X-TravelKit-Latency",
   "X-TravelKit-Scenario",
   "X-TravelKit-Seed",
@@ -41,6 +42,9 @@ export const CORS_EXPOSE_HEADERS = [
   "X-TravelKit-RateLimit-Reason",
   "X-TravelKit-Scenario-Applied",
   "X-TravelKit-Session",
+  "X-TravelKit-Session-Hint",
+  "X-TravelKit-Session-Source",
+  "X-TravelKit-Virtual-Time",
 ].join(", ");
 
 export function applyCorsHeaders(headers: Headers): void {
@@ -136,6 +140,51 @@ export type LimitedBodyResult =
 export type LimitedJsonBodyResult<T> =
   | { readonly ok: true; readonly data: T; readonly rawText: string; readonly byteLength: number }
   | { readonly ok: false; readonly status: 400 | 413; readonly error: string };
+
+export type FlexibleBodyFormat = "json" | "multipart" | "urlencoded";
+
+export type LimitedFlexibleBodyResult<T = Record<string, unknown>> =
+  | {
+      readonly ok: true;
+      readonly data: T;
+      readonly format: FlexibleBodyFormat;
+      readonly byteLength: number;
+    }
+  | { readonly ok: false; readonly status: 400 | 413; readonly error: string };
+
+export function asObject(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+export function asArray(value: unknown): unknown[] | null {
+  return Array.isArray(value) ? value : null;
+}
+
+export function asNonEmptyString(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+export function asOptionalString(
+  value: unknown,
+): { readonly ok: true; readonly value: string | undefined } | { readonly ok: false } {
+  if (value === undefined || value === null) return { ok: true, value: undefined };
+  if (typeof value !== "string") return { ok: false };
+  return { ok: true, value };
+}
+
+export function asFiniteNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+export function asPositiveInt(value: unknown, max: number = Number.MAX_SAFE_INTEGER): number | null {
+  return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= max
+    ? value
+    : null;
+}
 
 const utf8Encoder = new TextEncoder();
 const utf8Decoder = new TextDecoder();
@@ -243,6 +292,95 @@ export async function readLimitedJsonBody<T = Record<string, unknown>>(
   } catch {
     return { ok: false, status: 400, error: "Request body must be valid JSON." };
   }
+}
+
+/**
+ * Reads a bounded request body supporting `application/json`, `multipart/form-data`,
+ * and `application/x-www-form-urlencoded` in both Node 22+ and Cloudflare `workerd`.
+ * Enforces `maxBytes` via streaming byte reader before parsing.
+ */
+export async function readFlexibleBody<T = Record<string, unknown>>(
+  request: Request,
+  maxBytes: number = MAX_REQUEST_BODY_BYTES,
+  options?: { defaultToFormUrlEncoded?: boolean },
+): Promise<LimitedFlexibleBodyResult<T>> {
+  const bytesRes = await readLimitedBodyBytes(request, maxBytes);
+  if (!bytesRes.ok) return bytesRes;
+
+  const rawContentType = request.headers.get("content-type") ?? "";
+  const contentType = rawContentType.toLowerCase();
+
+  if (contentType.includes("multipart/form-data")) {
+    try {
+      const syntheticReq = new Request("https://local.invalid/", {
+        method: "POST",
+        headers: { "Content-Type": rawContentType },
+        body: bytesRes.bytes.slice().buffer,
+      });
+      const formData = await syntheticReq.formData();
+      const out: Record<string, unknown> = {};
+      formData.forEach((value, key) => {
+        out[key] = value;
+      });
+      return {
+        ok: true,
+        data: out as T,
+        format: "multipart",
+        byteLength: bytesRes.byteLength,
+      };
+    } catch {
+      return {
+        ok: false,
+        status: 400,
+        error: "Request body must be valid multipart/form-data.",
+      };
+    }
+  }
+
+  const text = utf8Decoder.decode(bytesRes.bytes);
+
+  if (contentType.includes("application/x-www-form-urlencoded")) {
+    const params = new URLSearchParams(text);
+    const out: Record<string, string> = {};
+    params.forEach((value, key) => {
+      out[key] = value;
+    });
+    return {
+      ok: true,
+      data: out as T,
+      format: "urlencoded",
+      byteLength: bytesRes.byteLength,
+    };
+  }
+
+  if (contentType.includes("application/json") || !options?.defaultToFormUrlEncoded) {
+    try {
+      const parsed: unknown = JSON.parse(text);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return { ok: false, status: 400, error: "Request body must be a JSON object." };
+      }
+      return {
+        ok: true,
+        data: parsed as T,
+        format: "json",
+        byteLength: bytesRes.byteLength,
+      };
+    } catch {
+      return { ok: false, status: 400, error: "Request body must be valid JSON." };
+    }
+  }
+
+  const params = new URLSearchParams(text);
+  const out: Record<string, string> = {};
+  params.forEach((value, key) => {
+    out[key] = value;
+  });
+  return {
+    ok: true,
+    data: out as T,
+    format: "urlencoded",
+    byteLength: bytesRes.byteLength,
+  };
 }
 
 export async function sleepMs(ms: number): Promise<void> {

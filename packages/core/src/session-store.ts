@@ -7,6 +7,9 @@
 export const MAX_IDEMPOTENCY_KEY_LENGTH = 255;
 export const MAX_STORAGE_KEY_BYTES = 1024;
 export const MAX_STORAGE_VALUE_BYTES = 32 * 1024;
+export const MAX_CLOCK_OFFSET_SECONDS = 365 * 24 * 60 * 60;
+export const MAX_CLOCK_OFFSET_MS = MAX_CLOCK_OFFSET_SECONDS * 1000;
+export const CLOCK_OFFSET_STORAGE_KEY = "__tk_clock_offset_ms";
 
 export class StorageValueTooLargeError extends RangeError {
   readonly status = 413;
@@ -136,8 +139,84 @@ export interface RateLimitState {
 export interface SessionStore {
   get<T>(sessionId: string, key: string): Promise<T | null>;
   set<T>(sessionId: string, key: string, value: T, ttlSeconds: number): Promise<void>;
+  /**
+   * Atomically sets `key` only if it does not currently exist (or has expired).
+   * Returns `true` if inserted, `false` if an unexpired value already existed.
+   */
+  setIfAbsent<T>(sessionId: string, key: string, value: T, ttlSeconds: number): Promise<boolean>;
   delete(sessionId: string, key: string): Promise<void>;
+  listKeys?(sessionId: string, prefix?: string): Promise<string[]>;
+  getClockOffsetMs?(sessionId: string): Promise<number>;
+  setClockOffsetMs?(sessionId: string, offsetMs: number): Promise<number>;
+  advanceClockMs?(sessionId: string, deltaMs: number): Promise<number>;
   checkRateLimit(sessionId: string, limitPerMinute: number, nowMs?: number): Promise<RateLimitState>;
+}
+
+export function clampClockOffsetMs(offsetMs: number): number {
+  if (!Number.isFinite(offsetMs) || offsetMs <= 0) return 0;
+  return Math.min(MAX_CLOCK_OFFSET_MS, Math.trunc(offsetMs));
+}
+
+export async function getSessionClockOffsetMs(
+  store: SessionStore,
+  sessionId: string,
+): Promise<number> {
+  if (store.getClockOffsetMs) {
+    return clampClockOffsetMs(await store.getClockOffsetMs(sessionId));
+  }
+  const stored = await store.get<number>(sessionId, CLOCK_OFFSET_STORAGE_KEY);
+  return typeof stored === "number" ? clampClockOffsetMs(stored) : 0;
+}
+
+export async function setSessionClockOffsetMs(
+  store: SessionStore,
+  sessionId: string,
+  offsetMs: number,
+): Promise<number> {
+  const clamped = clampClockOffsetMs(offsetMs);
+  if (store.setClockOffsetMs) {
+    return clampClockOffsetMs(await store.setClockOffsetMs(sessionId, clamped));
+  }
+  if (clamped === 0) {
+    await store.delete(sessionId, CLOCK_OFFSET_STORAGE_KEY);
+  } else {
+    await store.set(sessionId, CLOCK_OFFSET_STORAGE_KEY, clamped, 30 * 60);
+  }
+  return clamped;
+}
+
+export async function advanceSessionClockMs(
+  store: SessionStore,
+  sessionId: string,
+  deltaMs: number,
+): Promise<number> {
+  const safeDelta = Number.isFinite(deltaMs) && deltaMs > 0 ? Math.trunc(deltaMs) : 0;
+  if (store.advanceClockMs) {
+    return clampClockOffsetMs(await store.advanceClockMs(sessionId, safeDelta));
+  }
+  const current = await getSessionClockOffsetMs(store, sessionId);
+  return setSessionClockOffsetMs(store, sessionId, current + safeDelta);
+}
+
+export async function resolveVirtualNowMs(
+  store: SessionStore,
+  sessionId: string,
+  baseNowMs: number,
+  headerOffsetSeconds: number = 0,
+  fallbackSessionId?: string | null,
+): Promise<{ nowMs: number; sessionOffsetMs: number; headerOffsetMs: number; totalOffsetMs: number }> {
+  let sessionOffsetMs = await getSessionClockOffsetMs(store, sessionId);
+  if (sessionOffsetMs === 0 && fallbackSessionId && fallbackSessionId !== sessionId) {
+    sessionOffsetMs = await getSessionClockOffsetMs(store, fallbackSessionId);
+  }
+  const headerOffsetMs = clampClockOffsetMs(headerOffsetSeconds * 1000);
+  const totalOffsetMs = clampClockOffsetMs(sessionOffsetMs + headerOffsetMs);
+  return {
+    nowMs: baseNowMs + totalOffsetMs,
+    sessionOffsetMs,
+    headerOffsetMs,
+    totalOffsetMs,
+  };
 }
 
 interface StoredEntry {
@@ -152,6 +231,7 @@ interface RateBucket {
 
 export class InMemorySessionStore implements SessionStore {
   private readonly sessions = new Map<string, Map<string, StoredEntry>>();
+  private readonly clockOffsets = new Map<string, number>();
   private readonly buckets = new Map<string, RateBucket>();
   private readonly maxKeysPerSession: number;
   private readonly maxSessions: number;
@@ -239,6 +319,94 @@ export class InMemorySessionStore implements SessionStore {
       value: structuredClone(value),
       expiresAtMs: nowMs + ttlSeconds * 1000,
     });
+  }
+
+  async setIfAbsent<T>(
+    sessionId: string,
+    key: string,
+    value: T,
+    ttlSeconds: number,
+  ): Promise<boolean> {
+    // Check and insert synchronously before any microtask yield so parallel Promise.all
+    // callers in Node serialize atomically with zero race condition.
+    const valueCheck = validateStorageValue(value);
+    if (!valueCheck.ok) {
+      if (valueCheck.status === 413) {
+        throw new StorageValueTooLargeError(valueCheck.error);
+      }
+      throw new RangeError(valueCheck.error);
+    }
+    const nowMs = Date.now();
+    const existingMap = this.sessions.get(sessionId);
+    if (existingMap) {
+      const existing = existingMap.get(key);
+      if (existing) {
+        if (existing.expiresAtMs > nowMs) {
+          return false;
+        }
+        existingMap.delete(key);
+      }
+    }
+
+    const map = this.getSessionMap(sessionId, nowMs);
+    this.pruneExpired(map, nowMs);
+
+    if (!map.has(key) && map.size >= this.maxKeysPerSession) {
+      const oldestKey = map.keys().next().value;
+      if (oldestKey !== undefined) {
+        map.delete(oldestKey);
+      }
+    }
+
+    map.set(key, {
+      value: structuredClone(value),
+      expiresAtMs: nowMs + ttlSeconds * 1000,
+    });
+    return true;
+  }
+
+  async listKeys(sessionId: string, prefix: string = ""): Promise<string[]> {
+    const map = this.sessions.get(sessionId);
+    if (!map) return [];
+    const nowMs = Date.now();
+    this.pruneExpired(map, nowMs);
+    if (map.size === 0) {
+      this.sessions.delete(sessionId);
+      return [];
+    }
+    const out: string[] = [];
+    for (const k of map.keys()) {
+      if (!prefix || k.startsWith(prefix)) {
+        out.push(k);
+      }
+    }
+    return out;
+  }
+
+  async getClockOffsetMs(sessionId: string): Promise<number> {
+    return this.clockOffsets.get(sessionId) ?? 0;
+  }
+
+  async setClockOffsetMs(sessionId: string, offsetMs: number): Promise<number> {
+    const clamped = clampClockOffsetMs(offsetMs);
+    if (clamped === 0) {
+      this.clockOffsets.delete(sessionId);
+      return 0;
+    }
+    if (!this.clockOffsets.has(sessionId) && this.clockOffsets.size >= this.maxSessions) {
+      const oldest = this.clockOffsets.keys().next().value;
+      if (oldest !== undefined) {
+        this.clockOffsets.delete(oldest);
+      }
+    }
+    this.clockOffsets.set(sessionId, clamped);
+    return clamped;
+  }
+
+  async advanceClockMs(sessionId: string, deltaMs: number): Promise<number> {
+    const current = this.clockOffsets.get(sessionId) ?? 0;
+    const safeDelta = Number.isFinite(deltaMs) && deltaMs > 0 ? Math.trunc(deltaMs) : 0;
+    return this.setClockOffsetMs(sessionId, current + safeDelta);
   }
 
   async delete(sessionId: string, key: string): Promise<void> {

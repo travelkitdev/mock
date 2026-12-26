@@ -84,15 +84,20 @@ import {
 import {
   WEBHOOK_EVENT_SPECS,
   WEBHOOK_PROVIDERS,
+  clearSessionWebhookEvents,
   generateSignedWebhookEvent,
+  getSessionWebhookEvents,
   getSupportedWebhookEventTypes,
   handleWebhookEndpoint,
   isSupportedWebhookEventType,
   isWebhookProvider,
+  recordSessionWebhookEvent,
   verifyWebhookSignature,
+  type RecordedWebhookEvent,
   type WebhookProvider,
   type WebhookProviderId,
 } from "./webhooks/index.js";
+import { flushSessionExpirations, handleControlEndpoint } from "./control.js";
 
 export * as airalo from "./airalo/index.js";
 export * as airwallex from "./airwallex/index.js";
@@ -146,6 +151,7 @@ export {
   buildOpenApiDocument,
   buildProviderCatalogIndex,
   buildProviderEndpointsDoc,
+  clearSessionWebhookEvents,
   createAiraloHandler,
   createAirwallexHandler,
   createAmadeusSelfServiceHandler,
@@ -161,12 +167,16 @@ export {
   createOctoHandler,
   createRailEuropeHandler,
   createRateHawkHandler,
+  flushSessionExpirations,
   generateSignedWebhookEvent,
   getProviderDiscoverySpec,
+  getSessionWebhookEvents,
   getSupportedWebhookEventTypes,
+  handleControlEndpoint,
   isMockProviderId,
   isSupportedWebhookEventType,
   isWebhookProvider,
+  recordSessionWebhookEvent,
   verifyWebhookSignature,
 };
 
@@ -174,6 +184,7 @@ export type {
   MockProviderId,
   ProviderDiscoverySpec,
   ProviderEndpointSpec,
+  RecordedWebhookEvent,
   WebhookProvider,
   WebhookProviderId,
 };
@@ -658,12 +669,21 @@ function rootMethodNotAllowed(method: string, pathname: string, allow = "GET, HE
   );
 }
 
+export interface ReleaseAttestation {
+  readonly version: string;
+  readonly buildSha: string;
+  readonly buildTimestamp: string | null;
+  readonly providerCount: number;
+  readonly providersManifestDigest: string;
+}
+
 export function createUnifiedMockHandler(options?: {
   sessionStore?: SessionStore;
   rateLimitPerMinute?: number;
   now?: () => number;
   baseOrigin?: string;
   sleep?: (ms: number) => Promise<void>;
+  releaseAttestation?: ReleaseAttestation;
 }) {
   const sessionStore = options?.sessionStore ?? new InMemorySessionStore();
   const common = {
@@ -817,10 +837,22 @@ export function createUnifiedMockHandler(options?: {
 
     if (pathname === "/health") {
       if (!isReadMethod) return rootMethodNotAllowed(request.method, pathname);
+      const release = options?.releaseAttestation;
       return headAware(
         jsonResponse({
           status: "ok",
           service: "travelkit-mock-api",
+          ...(release
+            ? {
+                version: release.version,
+                buildSha: release.buildSha,
+                buildTimestamp: release.buildTimestamp,
+                providerCount: release.providerCount,
+                providersManifestDigest: release.providersManifestDigest,
+              }
+            : {
+                providerCount: ALL_PROVIDER_IDS.length,
+              }),
           providers: ALL_PROVIDER_IDS,
           webhooks: true,
           timestamp: new Date(options?.now?.() ?? Date.now()).toISOString(),
@@ -841,6 +873,13 @@ export function createUnifiedMockHandler(options?: {
         }),
         isHead,
       );
+    }
+
+    if (pathname.startsWith("/_control/")) {
+      return handleControlEndpoint(request, options?.now?.() ?? Date.now(), {
+        sessionStore,
+        rateLimitPerMinute: options?.rateLimitPerMinute ?? 300,
+      });
     }
 
     if (pathname.startsWith("/_webhooks/")) {

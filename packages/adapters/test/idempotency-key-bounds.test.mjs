@@ -52,9 +52,25 @@ function createStrictDoLikeStore() {
       assertSafeKey(key);
       return inner.set(sessionId, key, value, ttlSeconds);
     },
+    async setIfAbsent(sessionId, key, value, ttlSeconds) {
+      assertSafeKey(key);
+      return inner.setIfAbsent(sessionId, key, value, ttlSeconds);
+    },
     async delete(sessionId, key) {
       assertSafeKey(key);
       return inner.delete(sessionId, key);
+    },
+    async listKeys(sessionId, prefix) {
+      return inner.listKeys(sessionId, prefix);
+    },
+    getClockOffsetMs(sessionId) {
+      return inner.getClockOffsetMs(sessionId);
+    },
+    setClockOffsetMs(sessionId, offsetMs) {
+      return inner.setClockOffsetMs(sessionId, offsetMs);
+    },
+    advanceClockMs(sessionId, deltaMs) {
+      return inner.advanceClockMs(sessionId, deltaMs);
     },
     checkRateLimit(sessionId, limitPerMinute, nowMs) {
       return inner.checkRateLimit(sessionId, limitPerMinute, nowMs);

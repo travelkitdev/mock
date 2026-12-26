@@ -102,14 +102,16 @@ export const WEBHOOK_EVENT_SPECS: readonly WebhookEventSpec[] = [
     eventType: "issuing.card.transaction.authorized",
     description: "Hotel or airline merchant authorized a charge against a Travel Virtual Card.",
     signatureHeader: "x-signature",
-    signingFormula: "HMAC_SHA256(secret, x-timestamp + rawBody)",
+    signingFormula:
+      "HMAC_SHA256(secret, x-timestamp + rawBody) where x-timestamp is Unix epoch milliseconds (13 digits)",
   },
   {
     provider: "airwallex",
     eventType: "issuing.card.transaction.declined",
     description: "Virtual Card charge declined due to currency lock or amount limit ceiling.",
     signatureHeader: "x-signature",
-    signingFormula: "HMAC_SHA256(secret, x-timestamp + rawBody)",
+    signingFormula:
+      "HMAC_SHA256(secret, x-timestamp + rawBody) where x-timestamp is Unix epoch milliseconds (13 digits)",
   },
   {
     provider: "avis-budget",
@@ -159,11 +161,30 @@ export interface GeneratedWebhookEvent {
   readonly provider: WebhookProvider;
   readonly eventType: string;
   readonly timestampSeconds: number;
+  readonly timestampMs: number;
   readonly headers: Record<string, string>;
   readonly rawBody: string;
   readonly payload: Record<string, unknown>;
   readonly curlReplayCommand: string;
 }
+
+export interface RecordedWebhookEvent {
+  readonly id: string;
+  readonly provider: string;
+  readonly eventType: string;
+  readonly resourceId: string;
+  readonly headers: Record<string, string>;
+  readonly rawBody: string;
+  readonly payload: Record<string, unknown>;
+  readonly virtualTimestamp: string;
+  readonly virtualTimestampMs: number;
+}
+
+export const SESSION_WEBHOOK_LOG_KEY = "tk_webhook_log";
+const SESSION_WEBHOOK_LOG_TTL_SECONDS = 30 * 60;
+const MAX_RECORDED_WEBHOOK_EVENTS = 25;
+const MAX_WEBHOOK_LOG_BYTES = 24 * 1024;
+const webhookTextEncoder = new TextEncoder();
 
 function buildProviderPayload(
   provider: WebhookProvider,
@@ -279,7 +300,7 @@ export async function generateSignedWebhookEvent(input: {
     );
   }
 
-  const nowMs = input.nowMs ?? Date.now();
+  const nowMs = Math.trunc(input.nowMs ?? Date.now());
   const tsSec = Math.floor(nowMs / 1000);
   const nowIso = new Date(nowMs).toISOString();
   const secret = input.secret?.trim() || "whsec_tk_demo";
@@ -319,8 +340,9 @@ export async function generateSignedWebhookEvent(input: {
   } else if (input.provider === "avis-budget") {
     headers["X-ABG-Signature"] = await hmacSha256Hex(secret, rawBody);
   } else if (input.provider === "airwallex") {
-    headers["x-timestamp"] = String(tsSec);
-    headers["x-signature"] = await hmacSha256Hex(secret, `${tsSec}${rawBody}`);
+    // Official Airwallex webhook spec emits x-timestamp in Unix epoch milliseconds (13 digits).
+    headers["x-timestamp"] = String(nowMs);
+    headers["x-signature"] = await hmacSha256Hex(secret, `${nowMs}${rawBody}`);
   }
 
   const target = input.targetUrlHint?.trim() || "http://127.0.0.1:3000/webhooks";
@@ -335,11 +357,166 @@ export async function generateSignedWebhookEvent(input: {
     provider: input.provider,
     eventType: input.eventType,
     timestampSeconds: tsSec,
+    timestampMs: nowMs,
     headers,
     rawBody,
     payload,
     curlReplayCommand: curlLines.join("\n"),
   };
+}
+
+async function signWebhookHeadersForProvider(
+  provider: string,
+  eventId: string,
+  rawBody: string,
+  secret: string,
+  nowMs: number,
+): Promise<Record<string, string>> {
+  const tsMs = Math.trunc(nowMs);
+  const tsSec = Math.floor(tsMs / 1000);
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    "X-TravelKit-Mock-Webhook": "true",
+    "X-TravelKit-Event-Id": eventId,
+  };
+
+  if (provider === "expedia-rapid") {
+    const sig = await hmacSha256Hex(secret, `${tsSec}.${rawBody}`);
+    headers["Authorization"] = `EAN-WEBHOOK signature=${sig},timestamp=${tsSec}`;
+  } else if (provider === "duffel") {
+    const sig = await hmacSha256Hex(secret, `${tsSec}.${rawBody}`);
+    headers["X-Duffel-Signature"] = `t=${tsSec},v1=${sig}`;
+  } else if (provider === "hotelbeds") {
+    headers["X-Hotelbeds-Signature"] = await hmacSha256Hex(secret, rawBody);
+  } else if (provider === "apaleo") {
+    headers["X-Apaleo-Signature"] = await hmacSha256Hex(secret, rawBody);
+  } else if (provider === "avis-budget") {
+    headers["X-ABG-Signature"] = await hmacSha256Hex(secret, rawBody);
+  } else if (provider === "airwallex") {
+    headers["x-timestamp"] = String(tsMs);
+    headers["x-signature"] = await hmacSha256Hex(secret, `${tsMs}${rawBody}`);
+  } else {
+    const sig = await hmacSha256Hex(secret, `${tsSec}.${rawBody}`);
+    headers["X-TravelKit-Webhook-Signature"] = `t=${tsSec},v1=${sig}`;
+  }
+
+  return headers;
+}
+
+async function appendWebhookEventToSession(
+  store: SessionStore,
+  sessionId: string,
+  event: RecordedWebhookEvent,
+): Promise<void> {
+  try {
+    const existing =
+      (await store.get<RecordedWebhookEvent[]>(sessionId, SESSION_WEBHOOK_LOG_KEY)) ?? [];
+    const list = Array.isArray(existing) ? [...existing, event] : [event];
+    while (list.length > MAX_RECORDED_WEBHOOK_EVENTS) {
+      list.shift();
+    }
+    while (
+      list.length > 1 &&
+      webhookTextEncoder.encode(JSON.stringify(list)).byteLength > MAX_WEBHOOK_LOG_BYTES
+    ) {
+      list.shift();
+    }
+    await store.set(sessionId, SESSION_WEBHOOK_LOG_KEY, list, SESSION_WEBHOOK_LOG_TTL_SECONDS);
+  } catch {
+    // State-driven webhook logging must never break primary API calls.
+  }
+}
+
+export async function recordSessionWebhookEvent(
+  store: SessionStore,
+  sessionId: string,
+  input: {
+    provider: string;
+    eventType: string;
+    resourceId: string;
+    nowMs: number;
+    payload?: Record<string, unknown>;
+    secret?: string;
+    fallbackSessionId?: string | null;
+  },
+): Promise<RecordedWebhookEvent> {
+  const tsMs = Math.trunc(input.nowMs);
+  const nowIso = new Date(tsMs).toISOString();
+  const secret = input.secret?.trim() || "whsec_tk_demo";
+  const eventId = randomTokenId("evt_tk", 8);
+
+  let payload: Record<string, unknown>;
+  if (input.payload) {
+    payload = {
+      event_id: eventId,
+      event_type: input.eventType,
+      provider: input.provider,
+      resource_id: input.resourceId,
+      occurred_at: nowIso,
+      ...input.payload,
+    };
+  } else if (
+    isWebhookProvider(input.provider) &&
+    isSupportedWebhookEventType(input.provider, input.eventType)
+  ) {
+    payload = buildProviderPayload(
+      input.provider,
+      input.eventType,
+      eventId,
+      input.resourceId,
+      nowIso,
+    );
+  } else {
+    payload = {
+      event_id: eventId,
+      event_type: input.eventType,
+      provider: input.provider,
+      resource_id: input.resourceId,
+      occurred_at: nowIso,
+    };
+  }
+
+  const rawBody = JSON.stringify(payload);
+  const headers = await signWebhookHeadersForProvider(
+    input.provider,
+    eventId,
+    rawBody,
+    secret,
+    tsMs,
+  );
+
+  const event: RecordedWebhookEvent = {
+    id: eventId,
+    provider: input.provider,
+    eventType: input.eventType,
+    resourceId: input.resourceId,
+    headers,
+    rawBody,
+    payload,
+    virtualTimestamp: nowIso,
+    virtualTimestampMs: tsMs,
+  };
+
+  await appendWebhookEventToSession(store, sessionId, event);
+  if (input.fallbackSessionId && input.fallbackSessionId !== sessionId) {
+    await appendWebhookEventToSession(store, input.fallbackSessionId, event);
+  }
+  return event;
+}
+
+export async function getSessionWebhookEvents(
+  store: SessionStore,
+  sessionId: string,
+): Promise<RecordedWebhookEvent[]> {
+  const existing = await store.get<RecordedWebhookEvent[]>(sessionId, SESSION_WEBHOOK_LOG_KEY);
+  return Array.isArray(existing) ? existing : [];
+}
+
+export async function clearSessionWebhookEvents(
+  store: SessionStore,
+  sessionId: string,
+): Promise<void> {
+  await store.delete(sessionId, SESSION_WEBHOOK_LOG_KEY);
 }
 
 export interface VerifyWebhookSignatureOptions {
@@ -376,20 +553,27 @@ export async function verifyWebhookSignature(
     return null;
   };
 
-  const nowSec = Math.floor((options?.nowMs ?? Date.now()) / 1000);
+  const nowMsVal = options?.nowMs ?? Date.now();
+  const nowSec = Math.floor(nowMsVal / 1000);
   const toleranceSeconds = options?.toleranceSeconds ?? 300;
-  const isFreshTimestamp = (rawTs: string): boolean => {
+  const isFreshTimestampSec = (rawTs: string): boolean => {
     if (!/^\d+$/.test(rawTs)) return false;
     const ts = Number.parseInt(rawTs, 10);
     if (!Number.isSafeInteger(ts)) return false;
     return Math.abs(nowSec - ts) <= toleranceSeconds;
+  };
+  const isFreshTimestampMs = (rawTs: string): boolean => {
+    if (!/^\d+$/.test(rawTs)) return false;
+    const tsMs = Number.parseInt(rawTs, 10);
+    if (!Number.isSafeInteger(tsMs)) return false;
+    return Math.abs(nowMsVal - tsMs) <= toleranceSeconds * 1000;
   };
 
   if (provider === "expedia-rapid") {
     const auth = get("authorization") ?? "";
     const sigMatch = /signature=([a-f0-9]{64})/i.exec(auth);
     const tsMatch = /timestamp=(\d+)/i.exec(auth);
-    if (!sigMatch || !tsMatch || !isFreshTimestamp(tsMatch[1]!)) return false;
+    if (!sigMatch || !tsMatch || !isFreshTimestampSec(tsMatch[1]!)) return false;
     const expected = await hmacSha256Hex(secret, `${tsMatch[1]}.${rawBody}`);
     return timingSafeEqual(sigMatch[1]!.toLowerCase(), expected);
   }
@@ -398,7 +582,7 @@ export async function verifyWebhookSignature(
     const sigHeader = get("x-duffel-signature") ?? get("duffel-signature") ?? "";
     const tMatch = /t=(\d+)/.exec(sigHeader);
     const v1Match = /v1=([a-f0-9]{64})/i.exec(sigHeader);
-    if (!tMatch || !v1Match || !isFreshTimestamp(tMatch[1]!)) return false;
+    if (!tMatch || !v1Match || !isFreshTimestampSec(tMatch[1]!)) return false;
     const expected = await hmacSha256Hex(secret, `${tMatch[1]}.${rawBody}`);
     return timingSafeEqual(v1Match[1]!.toLowerCase(), expected);
   }
@@ -421,10 +605,10 @@ export async function verifyWebhookSignature(
     return timingSafeEqual(sig, await hmacSha256Hex(secret, rawBody));
   }
 
-  // provider === "airwallex"
+  // provider === "airwallex": x-timestamp is Unix epoch milliseconds (13 digits).
   const ts = get("x-timestamp");
   const sig = get("x-signature")?.toLowerCase();
-  if (!ts || !sig || !isFreshTimestamp(ts)) return false;
+  if (!ts || !sig || !isFreshTimestampMs(ts)) return false;
   return timingSafeEqual(sig, await hmacSha256Hex(secret, `${ts}${rawBody}`));
 }
 

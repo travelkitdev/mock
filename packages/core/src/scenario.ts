@@ -1,4 +1,5 @@
 import { jsonResponse, type JsonResponseOptions } from "./http.js";
+import { MAX_CLOCK_OFFSET_SECONDS } from "./session-store.js";
 
 /**
  * TravelKit mock control header parsing (`X-TravelKit-*`).
@@ -40,6 +41,7 @@ export interface MockControlHeaders {
   readonly latencyExplicit: boolean;
   readonly sessionId: string | null;
   readonly authMode: AuthMode;
+  readonly clockOffsetSeconds: number;
 }
 
 const KNOWN_SCENARIO_SET = new Set<string>(KNOWN_SCENARIOS);
@@ -72,6 +74,15 @@ export function parseMockControlHeaders(headers: Headers): MockControlHeaders {
   const rawAuthMode = headers.get("x-travelkit-auth-mode")?.trim().toLowerCase();
   const authMode: AuthMode = rawAuthMode === "permissive" ? "permissive" : "strict";
 
+  const rawClockOffset = headers.get("x-travelkit-clock-offset-seconds")?.trim();
+  let clockOffsetSeconds = 0;
+  if (rawClockOffset && /^\d+$/.test(rawClockOffset)) {
+    const parsedOffset = Number.parseInt(rawClockOffset, 10);
+    if (Number.isFinite(parsedOffset) && parsedOffset > 0) {
+      clockOffsetSeconds = Math.min(MAX_CLOCK_OFFSET_SECONDS, parsedOffset);
+    }
+  }
+
   return {
     scenario,
     invalidScenario,
@@ -80,6 +91,7 @@ export function parseMockControlHeaders(headers: Headers): MockControlHeaders {
     latencyExplicit,
     sessionId,
     authMode,
+    clockOffsetSeconds,
   };
 }
 

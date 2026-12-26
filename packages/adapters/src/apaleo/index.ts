@@ -1,6 +1,11 @@
 import {
   MAX_REQUEST_BODY_BYTES,
   applyPercentMinor,
+  asArray,
+  asNonEmptyString,
+  asObject,
+  asOptionalString,
+  asPositiveInt,
   buildPreflightResponse,
   computeTimeoutExtraDelayMs,
   createPrng,
@@ -13,9 +18,9 @@ import {
   parseIsoDate,
   parseMockControlHeaders,
   randomDigits,
-  randomTokenId,
   readLimitedBody,
   readLimitedJsonBody,
+  resolveVirtualNowMs,
   safeDecodePathSegment,
   sleepMs,
   timingSafeEqual,
@@ -29,6 +34,7 @@ import {
   type RateLimitState,
   type SessionStore,
 } from "@travelkit/mock-core";
+import { recordSessionWebhookEvent } from "../webhooks/index.js";
 
 export const APALEO_DEMO_CLIENT_ID = "tk_apaleo_client";
 export const APALEO_DEMO_CLIENT_SECRET = "tk_apaleo_secret";
@@ -274,7 +280,7 @@ export function createApaleoHandler(options: ApaleoAdapterOptions) {
   return async function handleApaleoRequest(request: Request): Promise<Response> {
     if (request.method === "OPTIONS") return buildPreflightResponse();
 
-    const nowMs = nowFn();
+    const realNowMs = nowFn();
     const url = new URL(request.url);
     const path = normalizeApaleoPath(url.pathname);
     const control = parseMockControlHeaders(request.headers);
@@ -302,10 +308,10 @@ export function createApaleoHandler(options: ApaleoAdapterOptions) {
           },
         );
       }
-      return handleOAuthToken(request, options.sessionStore, control, rateLimitPerMinute, nowMs);
+      return handleOAuthToken(request, options.sessionStore, control, rateLimitPerMinute, realNowMs);
     }
 
-    const auth = await verifyBearerToken(request.headers, options.sessionStore, control.authMode, nowMs);
+    const auth = await verifyBearerToken(request.headers, options.sessionStore, control.authMode, realNowMs);
     if (!auth.ok) {
       return jsonResponse(
         { title: "Unauthorized", messages: [auth.message] },
@@ -319,7 +325,14 @@ export function createApaleoHandler(options: ApaleoAdapterOptions) {
     }
 
     const sessionId = control.sessionId ?? `ap:${auth.clientId}`;
-    const rateLimit = await options.sessionStore.checkRateLimit(sessionId, rateLimitPerMinute, nowMs);
+    const rateLimit = await options.sessionStore.checkRateLimit(sessionId, rateLimitPerMinute, realNowMs);
+    const { nowMs } = await resolveVirtualNowMs(
+      options.sessionStore,
+      sessionId,
+      realNowMs,
+      control.clockOffsetSeconds,
+      control.sessionId ? null : "default",
+    );
     const ctx: ApaleoCtx = {
       request,
       url,
@@ -437,19 +450,13 @@ export function createApaleoHandler(options: ApaleoAdapterOptions) {
       );
     }
 
-    // 2. POST /booking/v1/bookings
+    // 2. POST /booking/v1/bookings (supports single and multi-room reservations)
     if (path === "/booking/v1/bookings") {
       if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS");
-      const parsedBody = await readLimitedJsonBody<{
-        booker?: { firstName?: string; lastName?: string; email?: string };
-        reservations?: Array<{
-          arrival?: string;
-          departure?: string;
-          adults?: number;
-          ratePlanId?: string;
-          primaryGuest?: { firstName?: string; lastName?: string; email?: string };
-        }>;
-      }>(request, MAX_REQUEST_BODY_BYTES);
+      const parsedBody = await readLimitedJsonBody<Record<string, unknown>>(
+        request,
+        MAX_REQUEST_BODY_BYTES,
+      );
       if (!parsedBody.ok) {
         return apError(
           ctx,
@@ -469,123 +476,207 @@ export function createApaleoHandler(options: ApaleoAdapterOptions) {
       }
       const idemKey = idemCheck.value;
       if (idemKey) {
-        const existingId = await ctx.store.get<string>(sessionId, `ap_idem:${idemKey}`);
-        if (existingId) {
-          const existing = await ctx.store.get<StoredApaleoReservation>(sessionId, `ap_res:${existingId}`);
+        const existingIdem = await ctx.store.get<
+          string | { bookingId: string; reservationIds: string[] }
+        >(sessionId, `ap_idem:${idemKey}`);
+        if (typeof existingIdem === "string") {
+          const existing = await ctx.store.get<StoredApaleoReservation>(sessionId, `ap_res:${existingIdem}`);
           if (existing) {
             return jsonResponse(
               { id: existing.bookingId, reservationIds: [{ id: existing.id }] },
               { ...apMeta(ctx), status: 201 },
             );
           }
+        } else if (existingIdem && typeof existingIdem === "object" && Array.isArray(existingIdem.reservationIds)) {
+          return jsonResponse(
+            {
+              id: existingIdem.bookingId,
+              reservationIds: existingIdem.reservationIds.map((id) => ({ id })),
+            },
+            { ...apMeta(ctx), status: 201 },
+          );
         }
       }
 
-      const r0 = Array.isArray(body.reservations) ? body.reservations[0] : undefined;
-      if (
-        !r0 ||
-        typeof r0 !== "object" ||
-        typeof r0.arrival !== "string" ||
-        !r0.arrival.trim() ||
-        typeof r0.departure !== "string" ||
-        !r0.departure.trim() ||
-        typeof r0.ratePlanId !== "string" ||
-        !r0.ratePlanId.trim() ||
-        !body.booker ||
-        typeof body.booker !== "object" ||
-        typeof body.booker.lastName !== "string" ||
-        !body.booker.lastName.trim()
-      ) {
+      const booker = asObject(body.booker);
+      const bookerLastName = booker ? asNonEmptyString(booker.lastName) : null;
+      const bookerFirstCheck = booker ? asOptionalString(booker.firstName) : { ok: false as const };
+      const bookerEmailCheck = booker ? asOptionalString(booker.email) : { ok: false as const };
+      if (!booker || !bookerLastName || !bookerFirstCheck.ok || !bookerEmailCheck.ok) {
         return apError(ctx, 400, "Validation Error", [
-          "booker.lastName and reservations[0].{arrival,departure,ratePlanId} must be non-empty strings.",
+          "booker must be an object with non-empty string lastName and optional string firstName/email.",
         ]);
       }
-      if (body.booker.email !== undefined && typeof body.booker.email !== "string") {
-        return apError(ctx, 400, "Validation Error", ["booker.email must be a string."]);
+
+      const rawReservations = asArray(body.reservations);
+      if (!rawReservations || rawReservations.length === 0 || rawReservations.length > 20) {
+        return apError(ctx, 400, "Validation Error", [
+          "reservations must be a non-empty array of between 1 and 20 reservation items.",
+        ]);
       }
-      if (r0.adults !== undefined && (typeof r0.adults !== "number" || !Number.isInteger(r0.adults) || r0.adults < 1 || r0.adults > 10)) {
-        return apError(ctx, 400, "Validation Error", ["reservations[0].adults must be an integer between 1 and 10."]);
-      }
-      if (r0.ratePlanId.startsWith("TKSO") || control.scenario === "sold-out") {
-        return apError(ctx, 422, "Sold Out", ["No available units for the requested ratePlanId."], {
-          scenarioApplied: control.scenario ?? "magic:sold-out",
+
+      const validatedItems: Array<{
+        arrival: string;
+        departure: string;
+        nights: number;
+        adults: number;
+        ratePlanId: string;
+        propId: string;
+        primaryGuest: { firstName: string; lastName: string; email?: string };
+      }> = [];
+
+      for (let i = 0; i < rawReservations.length; i++) {
+        const item = asObject(rawReservations[i]);
+        if (!item) {
+          return apError(ctx, 400, "Validation Error", [
+            `reservations[${i}] must be an object.`,
+          ]);
+        }
+        const arrival = asNonEmptyString(item.arrival);
+        const departure = asNonEmptyString(item.departure);
+        const ratePlanId = asNonEmptyString(item.ratePlanId);
+        if (!arrival || !departure || !ratePlanId) {
+          return apError(ctx, 400, "Validation Error", [
+            `reservations[${i}].{arrival,departure,ratePlanId} must be non-empty strings.`,
+          ]);
+        }
+
+        let adults = 2;
+        if (item.adults !== undefined && item.adults !== null) {
+          const parsedAdults = asPositiveInt(item.adults, 10);
+          if (parsedAdults === null) {
+            return apError(ctx, 400, "Validation Error", [
+              `reservations[${i}].adults must be an integer between 1 and 10.`,
+            ]);
+          }
+          adults = parsedAdults;
+        }
+
+        const arrivalDate = arrival.slice(0, 10);
+        const departureDate = departure.slice(0, 10);
+        const nights = diffNights(arrivalDate, departureDate);
+        if (!parseIsoDate(arrivalDate) || !parseIsoDate(departureDate) || !nights || nights < 1) {
+          return apError(ctx, 400, "Validation Error", [
+            `reservations[${i}].arrival and departure must be valid YYYY-MM-DD dates with departure after arrival.`,
+          ]);
+        }
+
+        let guestFirst = bookerFirstCheck.value ?? "Guest";
+        let guestLast = bookerLastName;
+        let guestEmail = bookerEmailCheck.value;
+        if (item.primaryGuest !== undefined && item.primaryGuest !== null) {
+          const pg = asObject(item.primaryGuest);
+          if (!pg) {
+            return apError(ctx, 400, "Validation Error", [
+              `reservations[${i}].primaryGuest must be an object.`,
+            ]);
+          }
+          const pgFirst = asOptionalString(pg.firstName);
+          const pgLast = asOptionalString(pg.lastName);
+          const pgEmail = asOptionalString(pg.email);
+          if (!pgFirst.ok || !pgLast.ok || !pgEmail.ok) {
+            return apError(ctx, 400, "Validation Error", [
+              `reservations[${i}].primaryGuest fields must be strings.`,
+            ]);
+          }
+          if (pgFirst.value !== undefined) guestFirst = pgFirst.value;
+          if (pgLast.value !== undefined) guestLast = pgLast.value;
+          if (pgEmail.value !== undefined) guestEmail = pgEmail.value;
+        }
+
+        if (ratePlanId.startsWith("TKSO") || control.scenario === "sold-out") {
+          return apError(ctx, 422, "Sold Out", ["No available units for the requested ratePlanId."], {
+            scenarioApplied: control.scenario ?? "magic:sold-out",
+          });
+        }
+
+        validatedItems.push({
+          arrival,
+          departure,
+          nights,
+          adults,
+          ratePlanId,
+          propId: ratePlanId.split("-")[0] || "MUC",
+          primaryGuest: {
+            firstName: guestFirst,
+            lastName: guestLast,
+            ...(guestEmail !== undefined ? { email: guestEmail } : {}),
+          },
         });
       }
+
       if (
         control.scenario === "payment-failed" ||
-        body.booker.email?.toLowerCase() === "decline@mock.travelkit.dev"
+        bookerEmailCheck.value?.toLowerCase() === "decline@mock.travelkit.dev" ||
+        validatedItems.some((it) => it.primaryGuest.email?.toLowerCase() === "decline@mock.travelkit.dev")
       ) {
         return apError(ctx, 402, "Payment Failed", ["Simulated payment guarantee failure."], {
           scenarioApplied: control.scenario ?? "magic:payment-failed",
         });
       }
 
-      const arrivalDate = r0.arrival.slice(0, 10);
-      const departureDate = r0.departure.slice(0, 10);
-      const nights = diffNights(arrivalDate, departureDate);
-      if (!parseIsoDate(arrivalDate) || !parseIsoDate(departureDate) || !nights || nights < 1) {
-        return apError(ctx, 400, "Validation Error", [
-          "reservations[0].arrival and departure must be valid YYYY-MM-DD dates with departure after arrival.",
-        ]);
-      }
-      const propId = r0.ratePlanId.split("-")[0] || "MUC";
-      const adults = r0.adults ?? 2;
+      const firstItem = validatedItems[0]!;
       const seqKey = `ap_seq:${sessionId}`;
       let seq = ((await ctx.store.get<number>(sessionId, seqKey)) ?? 0) + 1;
       let bookingId = "";
-      let resId = "";
       for (let attempt = 0; attempt < 5; attempt++) {
         const rng = createPrng(
           hashStringToSeed(
-            `${sessionId}:${r0.ratePlanId}:${body.booker.lastName}:${r0.arrival}:${r0.departure}:${seq}`,
+            `${sessionId}:${firstItem.ratePlanId}:${bookerLastName}:${firstItem.arrival}:${firstItem.departure}:${seq}`,
           ),
         );
         bookingId = `TK${randomDigits(rng, 6)}`;
-        resId = `${bookingId}-1`;
-        const clash = await ctx.store.get<StoredApaleoReservation>(sessionId, `ap_res:${resId}`);
+        const clash = await ctx.store.get<StoredApaleoReservation>(sessionId, `ap_res:${bookingId}-1`);
         if (!clash) break;
         seq += 1;
       }
       await ctx.store.set(sessionId, seqKey, seq, RESERVATION_TTL_SECONDS);
-      const folioId = `${resId}-1`;
-      // Match GET /booking/v1/offers pricing identically (base EUR + extra adults + TKPC/price-changed bump).
-      const baseMinor = usdToMinorUnits(165 + Math.max(0, adults - 2) * 30, "EUR");
-      const totalMinor =
-        propId === "TKPC" || control.scenario === "price-changed"
-          ? applyPercentMinor(baseMinor * nights, 12)
-          : baseMinor * nights;
-      const amount = Number(formatMinorUnits(totalMinor, "EUR"));
 
-      const reservation: StoredApaleoReservation = {
-        id: resId,
-        bookingId,
-        propertyId: propId,
-        status: "Confirmed",
-        arrival: r0.arrival,
-        departure: r0.departure,
-        adults,
-        ratePlanId: r0.ratePlanId,
-        totalGrossAmount: { amount, currency: "EUR" },
-        primaryGuest: {
-          firstName: typeof r0.primaryGuest?.firstName === "string"
-            ? r0.primaryGuest.firstName
-            : typeof body.booker.firstName === "string"
-              ? body.booker.firstName
-              : "Guest",
-          lastName: typeof r0.primaryGuest?.lastName === "string" ? r0.primaryGuest.lastName : body.booker.lastName,
-          email: typeof r0.primaryGuest?.email === "string" ? r0.primaryGuest.email : body.booker.email,
-        },
-        folioId,
-        created: new Date(nowMs).toISOString(),
-      };
+      const createdResIds: string[] = [];
+      const createdIso = new Date(nowMs).toISOString();
 
-      await ctx.store.set(sessionId, `ap_res:${resId}`, reservation, RESERVATION_TTL_SECONDS);
+      for (let idx = 0; idx < validatedItems.length; idx++) {
+        const item = validatedItems[idx]!;
+        const resId = `${bookingId}-${idx + 1}`;
+        const folioId = `${resId}-1`;
+        // Match GET /booking/v1/offers pricing identically (base EUR + extra adults + TKPC/price-changed bump).
+        const baseMinor = usdToMinorUnits(165 + Math.max(0, item.adults - 2) * 30, "EUR");
+        const totalMinor =
+          item.propId === "TKPC" || control.scenario === "price-changed"
+            ? applyPercentMinor(baseMinor * item.nights, 12)
+            : baseMinor * item.nights;
+        const amount = Number(formatMinorUnits(totalMinor, "EUR"));
+
+        const reservation: StoredApaleoReservation = {
+          id: resId,
+          bookingId,
+          propertyId: item.propId,
+          status: "Confirmed",
+          arrival: item.arrival,
+          departure: item.departure,
+          adults: item.adults,
+          ratePlanId: item.ratePlanId,
+          totalGrossAmount: { amount, currency: "EUR" },
+          primaryGuest: item.primaryGuest,
+          folioId,
+          created: createdIso,
+        };
+
+        await ctx.store.set(sessionId, `ap_res:${resId}`, reservation, RESERVATION_TTL_SECONDS);
+        createdResIds.push(resId);
+      }
+
       if (idemKey) {
-        await ctx.store.set(sessionId, `ap_idem:${idemKey}`, resId, RESERVATION_TTL_SECONDS);
+        await ctx.store.set(
+          sessionId,
+          `ap_idem:${idemKey}`,
+          { bookingId, reservationIds: createdResIds },
+          RESERVATION_TTL_SECONDS,
+        );
       }
 
       return jsonResponse(
-        { id: bookingId, reservationIds: [{ id: resId }] },
+        { id: bookingId, reservationIds: createdResIds.map((id) => ({ id })) },
         { ...apMeta(ctx), status: 201 },
       );
     }
@@ -673,6 +764,13 @@ export function createApaleoHandler(options: ApaleoAdapterOptions) {
       res.status = "Canceled";
       res.canceled = new Date(nowMs).toISOString();
       await ctx.store.set(sessionId, `ap_res:${id}`, res, RESERVATION_TTL_SECONDS);
+      await recordSessionWebhookEvent(ctx.store, sessionId, {
+        provider: "apaleo",
+        eventType: "reservation.canceled",
+        resourceId: id,
+        nowMs,
+        fallbackSessionId: control.sessionId ? null : "default",
+      });
       return jsonResponse(null, {
         ...apMeta(ctx, hasCancellationFee(res) ? "magic:partial-cancellation" : null),
         status: 204,

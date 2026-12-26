@@ -2,6 +2,9 @@ import {
   MAX_REQUEST_BODY_BYTES,
   RAIL_STATION_MAP,
   applyPercentMinor,
+  asArray,
+  asObject,
+  asOptionalString,
   buildPreflightResponse,
   computeTimeoutExtraDelayMs,
   createPrng,
@@ -15,6 +18,7 @@ import {
   randomTokenId,
   readLimitedBody,
   readLimitedJsonBody,
+  resolveVirtualNowMs,
   safeDecodePathSegment,
   sleepMs,
   timingSafeEqual,
@@ -284,7 +288,7 @@ export function createRailEuropeHandler(options: RailEuropeAdapterOptions) {
   return async function handleRailEuropeRequest(request: Request): Promise<Response> {
     if (request.method === "OPTIONS") return buildPreflightResponse();
 
-    const nowMs = nowFn();
+    const realNowMs = nowFn();
     const url = new URL(request.url);
     const path = normalizeEraPath(url.pathname);
     const control = parseMockControlHeaders(request.headers);
@@ -311,10 +315,10 @@ export function createRailEuropeHandler(options: RailEuropeAdapterOptions) {
           },
         );
       }
-      return handleOAuth(request, options.sessionStore, control, rateLimitPerMinute, nowMs);
+      return handleOAuth(request, options.sessionStore, control, rateLimitPerMinute, realNowMs);
     }
 
-    const auth = await verifyEraAuth(request.headers, options.sessionStore, control.authMode, nowMs);
+    const auth = await verifyEraAuth(request.headers, options.sessionStore, control.authMode, realNowMs);
     if (!auth.ok) {
       return jsonResponse(
         { code: auth.code, label: auth.message },
@@ -328,7 +332,14 @@ export function createRailEuropeHandler(options: RailEuropeAdapterOptions) {
     }
 
     const sessionId = control.sessionId ?? `era:${auth.clientId}`;
-    const rateLimit = await options.sessionStore.checkRateLimit(sessionId, rateLimitPerMinute, nowMs);
+    const rateLimit = await options.sessionStore.checkRateLimit(sessionId, rateLimitPerMinute, realNowMs);
+    const { nowMs } = await resolveVirtualNowMs(
+      options.sessionStore,
+      sessionId,
+      realNowMs,
+      control.clockOffsetSeconds,
+      control.sessionId ? null : "default",
+    );
     const ctx: EraCtx = {
       request,
       path,
@@ -385,14 +396,10 @@ export function createRailEuropeHandler(options: RailEuropeAdapterOptions) {
     // 1. POST /offers/point-to-point/searches
     if (path === "/offers/point-to-point/searches") {
       if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS");
-      const parsed = await readLimitedJsonBody<{
-        legs?: Array<{
-          origin?: { code?: string };
-          destination?: { code?: string };
-          departure?: string;
-        }>;
-        travelers?: Array<{ age?: number }>;
-      }>(request, MAX_REQUEST_BODY_BYTES);
+      const parsed = await readLimitedJsonBody<Record<string, unknown>>(
+        request,
+        MAX_REQUEST_BODY_BYTES,
+      );
       if (!parsed.ok) {
         return eraError(
           ctx,
@@ -401,7 +408,55 @@ export function createRailEuropeHandler(options: RailEuropeAdapterOptions) {
           parsed.error,
         );
       }
-      const leg = parsed.data.legs?.[0];
+
+      let legObj: Record<string, unknown> | null = null;
+      if (parsed.data.legs !== undefined && parsed.data.legs !== null) {
+        const legsArr = asArray(parsed.data.legs);
+        if (!legsArr) {
+          return eraError(ctx, 400, "invalid_input", "legs must be an array of leg objects.");
+        }
+        if (legsArr.length > 0) {
+          legObj = asObject(legsArr[0]);
+          if (!legObj) {
+            return eraError(ctx, 400, "invalid_input", "legs[0] must be an object.");
+          }
+        }
+      }
+
+      let rawOrigin = "FR:paris";
+      if (legObj?.origin !== undefined && legObj.origin !== null) {
+        const origObj = asObject(legObj.origin);
+        if (!origObj) return eraError(ctx, 400, "invalid_input", "legs[0].origin must be an object.");
+        const origCodeCheck = asOptionalString(origObj.code);
+        if (!origCodeCheck.ok) return eraError(ctx, 400, "invalid_input", "legs[0].origin.code must be a string.");
+        if (origCodeCheck.value?.trim()) rawOrigin = origCodeCheck.value.trim();
+      }
+
+      let rawDest = "GB:london";
+      if (legObj?.destination !== undefined && legObj.destination !== null) {
+        const destObj = asObject(legObj.destination);
+        if (!destObj) return eraError(ctx, 400, "invalid_input", "legs[0].destination must be an object.");
+        const destCodeCheck = asOptionalString(destObj.code);
+        if (!destCodeCheck.ok) return eraError(ctx, 400, "invalid_input", "legs[0].destination.code must be a string.");
+        if (destCodeCheck.value?.trim()) rawDest = destCodeCheck.value.trim();
+      }
+
+      let departure = "2027-06-15T09:00:00";
+      if (legObj?.departure !== undefined && legObj.departure !== null) {
+        const depCheck = asOptionalString(legObj.departure);
+        if (!depCheck.ok) return eraError(ctx, 400, "invalid_input", "legs[0].departure must be a string.");
+        if (depCheck.value?.trim()) departure = depCheck.value.trim();
+      }
+
+      let paxCount = 1;
+      if (parsed.data.travelers !== undefined && parsed.data.travelers !== null) {
+        const travelersArr = asArray(parsed.data.travelers);
+        if (!travelersArr || travelersArr.some((t) => !asObject(t))) {
+          return eraError(ctx, 400, "invalid_input", "travelers must be an array of traveler objects.");
+        }
+        paxCount = Math.max(1, travelersArr.length);
+      }
+
       const ERA_PLACE_ALIASES: Record<string, string> = {
         "FR:paris": "8727100",
         "FR:paris_gare_du_nord": "8727100",
@@ -411,11 +466,8 @@ export function createRailEuropeHandler(options: RailEuropeAdapterOptions) {
         "GB:london": "7015400",
         "GB:london_st_pancras_international": "7015400",
       };
-      const rawOrigin = leg?.origin?.code?.trim() ?? "FR:paris";
-      const rawDest = leg?.destination?.code?.trim() ?? "GB:london";
       const originCode = ERA_PLACE_ALIASES[rawOrigin] ?? rawOrigin;
       const destCode = ERA_PLACE_ALIASES[rawDest] ?? rawDest;
-      const departure = leg?.departure?.trim() ?? "2027-06-15T09:00:00";
 
       if (destCode === "99003") {
         return eraError(ctx, 429, "rate_limit_exceeded", "Magic station 99003 rate limit.", {
@@ -430,7 +482,6 @@ export function createRailEuropeHandler(options: RailEuropeAdapterOptions) {
       const originRef = RAIL_STATION_MAP.get(originCode);
       const destRef = RAIL_STATION_MAP.get(destCode);
       const searchId = randomTokenId("tk_era_srch", 8);
-      const paxCount = Math.max(1, parsed.data.travelers?.length ?? 1);
       const magic: StoredEraOffer["magic"] =
         destCode === "99001" ? "price-changed" : destCode === "99002" ? "sold-out" : "none";
 
@@ -487,10 +538,10 @@ export function createRailEuropeHandler(options: RailEuropeAdapterOptions) {
     // 2. POST /bookings (Prebook)
     if (path === "/bookings") {
       if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS");
-      const parsed = await readLimitedJsonBody<{
-        items?: Array<{ offerLocations?: string[] }>;
-        travelers?: Array<{ firstName?: string; lastName?: string; email?: string }>;
-      }>(request, MAX_REQUEST_BODY_BYTES);
+      const parsed = await readLimitedJsonBody<Record<string, unknown>>(
+        request,
+        MAX_REQUEST_BODY_BYTES,
+      );
       if (!parsed.ok) {
         return eraError(
           ctx,
@@ -499,7 +550,10 @@ export function createRailEuropeHandler(options: RailEuropeAdapterOptions) {
           parsed.error,
         );
       }
-      const rawLocation = parsed.data.items?.[0]?.offerLocations?.[0];
+      const itemsArr = asArray(parsed.data.items);
+      const firstItem = itemsArr ? asObject(itemsArr[0]) : null;
+      const offerLocs = firstItem ? asArray(firstItem.offerLocations) : null;
+      const rawLocation = offerLocs?.[0];
       if (typeof rawLocation !== "string" || !rawLocation.trim()) {
         return eraError(ctx, 400, "invalid_input", "items[0].offerLocations[0] is required.");
       }
@@ -508,6 +562,42 @@ export function createRailEuropeHandler(options: RailEuropeAdapterOptions) {
         return eraError(ctx, 400, "invalid_input", locationCheck.error);
       }
       const location = locationCheck.value;
+
+      let validatedTravelers: Array<{ firstName: string; lastName: string; email?: string }> = [
+        { firstName: "Ada", lastName: "Lovelace" },
+      ];
+      if (parsed.data.travelers !== undefined && parsed.data.travelers !== null) {
+        const travelersArr = asArray(parsed.data.travelers);
+        if (!travelersArr) {
+          return eraError(ctx, 400, "invalid_input", "travelers must be an array of traveler objects.");
+        }
+        validatedTravelers = [];
+        for (let i = 0; i < travelersArr.length; i++) {
+          const tObj = asObject(travelersArr[i]);
+          if (!tObj) {
+            return eraError(ctx, 400, "invalid_input", `travelers[${i}] must be an object.`);
+          }
+          const fnCheck = asOptionalString(tObj.firstName);
+          const lnCheck = asOptionalString(tObj.lastName);
+          const emCheck = asOptionalString(tObj.email);
+          if (!fnCheck.ok || !lnCheck.ok || !emCheck.ok) {
+            return eraError(
+              ctx,
+              400,
+              "invalid_input",
+              `travelers[${i}].{firstName,lastName,email} must be strings.`,
+            );
+          }
+          validatedTravelers.push({
+            firstName: fnCheck.value ?? "Ada",
+            lastName: lnCheck.value ?? "Lovelace",
+            email: emCheck.value,
+          });
+        }
+        if (validatedTravelers.length === 0) {
+          validatedTravelers = [{ firstName: "Ada", lastName: "Lovelace" }];
+        }
+      }
 
       const offer = await ctx.store.get<StoredEraOffer>(sessionId, `era_off:${location}`);
       if (!offer || control.scenario === "token-expired") {
@@ -539,11 +629,7 @@ export function createRailEuropeHandler(options: RailEuropeAdapterOptions) {
         departure: offer.departure,
         trainNumber: offer.trainNumber,
         totalPrice: { amount: finalAmount, currency: offer.currency },
-        travelers: (parsed.data.travelers ?? [{ firstName: "Ada", lastName: "Lovelace" }]).map((t) => ({
-          firstName: t.firstName ?? "Ada",
-          lastName: t.lastName ?? "Lovelace",
-          email: t.email,
-        })),
+        travelers: validatedTravelers,
         tickets: [],
         createdAt: new Date(nowMs).toISOString(),
       };

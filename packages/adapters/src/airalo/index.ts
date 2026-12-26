@@ -1,5 +1,7 @@
 import {
   MAX_REQUEST_BODY_BYTES,
+  asNonEmptyString,
+  asOptionalString,
   buildPreflightResponse,
   computeTimeoutExtraDelayMs,
   createPrng,
@@ -9,8 +11,8 @@ import {
   mintSignedDemoToken,
   parseMockControlHeaders,
   randomDigits,
-  readLimitedBody,
-  readLimitedJsonBody,
+  readFlexibleBody,
+  resolveVirtualNowMs,
   safeDecodePathSegment,
   sleepMs,
   timingSafeEqual,
@@ -160,41 +162,19 @@ async function handleOAuthToken(
     );
   }
 
-  const bodyRes = await readLimitedBody(request, MAX_REQUEST_BODY_BYTES);
+  const bodyRes = await readFlexibleBody<Record<string, unknown>>(request, MAX_REQUEST_BODY_BYTES, {
+    defaultToFormUrlEncoded: true,
+  });
   if (!bodyRes.ok) {
     return jsonResponse(
       { data: null, meta: { message: bodyRes.error } },
-      { status: 413, provider: "airalo", providerVersion: "v2", rateLimit },
+      { status: bodyRes.status, provider: "airalo", providerVersion: "v2", rateLimit },
     );
   }
 
-  const contentType = request.headers.get("content-type") ?? "";
-  let grantType = "";
-  let clientId = "";
-  let clientSecret = "";
-
-  if (contentType.includes("application/json")) {
-    try {
-      const parsed: unknown = JSON.parse(bodyRes.text);
-      const j =
-        parsed && typeof parsed === "object" && !Array.isArray(parsed)
-          ? (parsed as Record<string, unknown>)
-          : {};
-      grantType = typeof j.grant_type === "string" ? j.grant_type : "";
-      clientId = typeof j.client_id === "string" ? j.client_id : "";
-      clientSecret = typeof j.client_secret === "string" ? j.client_secret : "";
-    } catch {
-      return jsonResponse(
-        { data: null, meta: { message: "Invalid JSON body." } },
-        { status: 400, provider: "airalo", providerVersion: "v2", rateLimit },
-      );
-    }
-  } else {
-    const params = new URLSearchParams(bodyRes.text);
-    grantType = params.get("grant_type") ?? "";
-    clientId = params.get("client_id") ?? "";
-    clientSecret = params.get("client_secret") ?? "";
-  }
+  const grantType = typeof bodyRes.data.grant_type === "string" ? bodyRes.data.grant_type.trim() : "";
+  const clientId = typeof bodyRes.data.client_id === "string" ? bodyRes.data.client_id.trim() : "";
+  const clientSecret = typeof bodyRes.data.client_secret === "string" ? bodyRes.data.client_secret.trim() : "";
 
   if (grantType !== "client_credentials") {
     return jsonResponse(
@@ -307,7 +287,7 @@ export function createAiraloHandler(options: AiraloAdapterOptions) {
   return async function handleAiraloRequest(request: Request): Promise<Response> {
     if (request.method === "OPTIONS") return buildPreflightResponse();
 
-    const nowMs = nowFn();
+    const realNowMs = nowFn();
     const url = new URL(request.url);
     const path = normalizePath(url.pathname);
     const control = parseMockControlHeaders(request.headers);
@@ -326,10 +306,10 @@ export function createAiraloHandler(options: AiraloAdapterOptions) {
           { status: 405, provider: "airalo", providerVersion: "v2", headers: { Allow: "POST, OPTIONS" } },
         );
       }
-      return handleOAuthToken(request, options.sessionStore, control, rateLimitPerMinute, nowMs, sleep);
+      return handleOAuthToken(request, options.sessionStore, control, rateLimitPerMinute, realNowMs, sleep);
     }
 
-    const auth = await verifyBearerToken(request.headers, control.authMode, nowMs);
+    const auth = await verifyBearerToken(request.headers, control.authMode, realNowMs);
     if (!auth.ok) {
       return jsonResponse(
         { data: null, meta: { message: auth.message } },
@@ -343,7 +323,14 @@ export function createAiraloHandler(options: AiraloAdapterOptions) {
     }
 
     const sessionId = control.sessionId ?? `airalo:${auth.clientId}`;
-    const rateLimit = await options.sessionStore.checkRateLimit(sessionId, rateLimitPerMinute, nowMs);
+    const rateLimit = await options.sessionStore.checkRateLimit(sessionId, rateLimitPerMinute, realNowMs);
+    const { nowMs } = await resolveVirtualNowMs(
+      options.sessionStore,
+      sessionId,
+      realNowMs,
+      control.clockOffsetSeconds,
+      control.sessionId ? null : "default",
+    );
     const ctx: AiraloCtx = {
       request,
       url,
@@ -427,11 +414,10 @@ export function createAiraloHandler(options: AiraloAdapterOptions) {
     // 2. POST /v2/orders
     if (path === "/v2/orders") {
       if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS");
-      const parsedBody = await readLimitedJsonBody<{
-        package_id?: string;
-        quantity?: number;
-        description?: string;
-      }>(request, MAX_REQUEST_BODY_BYTES);
+      const parsedBody = await readFlexibleBody<Record<string, unknown>>(
+        request,
+        MAX_REQUEST_BODY_BYTES,
+      );
       if (!parsedBody.ok) return alError(ctx, parsedBody.status, parsedBody.error);
 
       const idemCheck = validateOptionalStorageKeyPart(request.headers.get("idempotency-key"), "Idempotency-Key");
@@ -463,11 +449,29 @@ export function createAiraloHandler(options: AiraloAdapterOptions) {
         }
       }
 
-      const packageId = typeof parsedBody.data.package_id === "string" ? parsedBody.data.package_id.trim() : "";
-      const quantity = parsedBody.data.quantity ?? 1;
-      if (!packageId) return alError(ctx, 400, "package_id is required.");
+      const packageId = asNonEmptyString(parsedBody.data.package_id);
+      if (!packageId) return alError(ctx, 400, "package_id is required and must be a non-empty string.");
+
+      const descCheck = asOptionalString(parsedBody.data.description);
+      if (!descCheck.ok) return alError(ctx, 400, "description must be a string.");
+
+      const rawQty = parsedBody.data.quantity;
+      let quantity = 1;
+      if (rawQty !== undefined) {
+        if (typeof rawQty === "number") {
+          quantity = rawQty;
+        } else if (typeof rawQty === "string") {
+          const trimmed = rawQty.trim();
+          if (!/^\d+$/.test(trimmed)) {
+            return alError(ctx, 422, "quantity must be an integer between 1 and 10.");
+          }
+          quantity = Number.parseInt(trimmed, 10);
+        } else {
+          return alError(ctx, 400, "quantity must be an integer between 1 and 10.");
+        }
+      }
       if (!Number.isInteger(quantity) || quantity < 1 || quantity > 10) {
-        return alError(ctx, 400, "quantity must be an integer between 1 and 10.");
+        return alError(ctx, 422, "quantity must be an integer between 1 and 10.");
       }
       if (packageId === "pkg_tk_soldout" || control.scenario === "sold-out") {
         return alError(ctx, 422, "Requested eSIM package is temporarily out of stock.", {
@@ -481,8 +485,22 @@ export function createAiraloHandler(options: AiraloAdapterOptions) {
       }
 
       const found = findPackageById(packageId);
-      const pkg = found?.pkg ?? DEMO_PACKAGES[0].packages[0];
-      const countryCode = found?.country.country_code ?? "JP";
+      if (!found) {
+        return alError(
+          ctx,
+          422,
+          `Invalid package_id '${packageId}'. Fetch available packages from GET /v2/packages.`,
+        );
+      }
+      if (found.pkg.type !== "sim") {
+        return alError(
+          ctx,
+          422,
+          `Invalid package_id '${packageId}': topup packages cannot be ordered via POST /v2/orders; use POST /v2/orders/topups.`,
+        );
+      }
+      const pkg = found.pkg;
+      const countryCode = found.country.country_code;
       const rng = createPrng(hashStringToSeed(`${sessionId}:${packageId}:${nowMs}`));
       const orderId = Number(randomDigits(rng, 7));
       const orderCode = `20261225-${randomDigits(rng, 6)}`;
@@ -539,7 +557,7 @@ export function createAiraloHandler(options: AiraloAdapterOptions) {
             currency: "USD",
             price: Number((pkg.price * quantity).toFixed(2)),
             net_price: Number((pkg.net_price * quantity).toFixed(2)),
-            description: parsedBody.data.description ?? "Synthetic TravelKit eSIM order",
+            description: descCheck.value ?? "Synthetic TravelKit eSIM order",
             sims,
           },
           meta: { message: "success" },
@@ -551,25 +569,37 @@ export function createAiraloHandler(options: AiraloAdapterOptions) {
     // 3. POST /v2/orders/topups
     if (path === "/v2/orders/topups") {
       if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS");
-      const parsedBody = await readLimitedJsonBody<{
-        package_id?: string;
-        iccid?: string;
-        description?: string;
-      }>(request, MAX_REQUEST_BODY_BYTES);
+      const parsedBody = await readFlexibleBody<Record<string, unknown>>(
+        request,
+        MAX_REQUEST_BODY_BYTES,
+      );
       if (!parsedBody.ok) return alError(ctx, parsedBody.status, parsedBody.error);
 
-      const packageId = typeof parsedBody.data.package_id === "string" ? parsedBody.data.package_id.trim() : "";
-      const iccid = typeof parsedBody.data.iccid === "string" ? parsedBody.data.iccid.trim() : "";
+      const packageId = asNonEmptyString(parsedBody.data.package_id);
+      const iccid = asNonEmptyString(parsedBody.data.iccid);
+      const descCheck = asOptionalString(parsedBody.data.description);
+      if (!descCheck.ok) return alError(ctx, 400, "description must be a string.");
       if (!packageId || !iccid) return alError(ctx, 400, "package_id and iccid are required.");
       const idCheck = validateStorageKeyPart(iccid, "iccid");
       if (!idCheck.ok) return alError(ctx, 400, idCheck.error);
 
+      const found = findPackageById(packageId);
+      if (!found) {
+        return alError(ctx, 422, `Invalid package_id '${packageId}'.`);
+      }
+      if (found.pkg.type !== "topup") {
+        return alError(
+          ctx,
+          422,
+          `Invalid package_id '${packageId}': expected a topup package for POST /v2/orders/topups.`,
+        );
+      }
+
       const sim = await ctx.store.get<StoredAiraloSim>(sessionId, `al_sim:${iccid}`);
       if (!sim) return alError(ctx, 404, `eSIM ICCID '${iccid}' not found in active session.`);
 
-      const found = findPackageById(packageId);
-      const addMb = found?.pkg.amount ?? 5120;
-      const price = found?.pkg.price ?? 11.0;
+      const addMb = found.pkg.amount;
+      const price = found.pkg.price;
       sim.totalMb += addMb;
       sim.remainingMb += addMb;
       sim.status = "ACTIVE";

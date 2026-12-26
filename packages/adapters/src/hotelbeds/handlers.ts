@@ -2,6 +2,11 @@ import {
   MAX_REQUEST_BODY_BYTES,
   addDays,
   applyPercentMinor,
+  asArray,
+  asNonEmptyString,
+  asObject,
+  asOptionalString,
+  asPositiveInt,
   buildPreflightResponse,
   computeTimeoutExtraDelayMs,
   createPrng,
@@ -15,6 +20,7 @@ import {
   randomDigits,
   randomTokenId,
   readLimitedJsonBody,
+  resolveVirtualNowMs,
   safeDecodePathSegment,
   sleepMs,
   todayIsoUtc,
@@ -24,11 +30,20 @@ import {
   type RateLimitState,
   type SessionStore,
 } from "@travelkit/mock-core";
+import { recordSessionWebhookEvent } from "../webhooks/index.js";
 import { verifyHotelbedsAuth } from "./auth.js";
 
 const RATE_TTL_SECONDS = 15 * 60;
 const BOOKING_TTL_SECONDS = 30 * 60;
 const MAX_HOTELS_PER_REQUEST = 25;
+const MAX_ROOMS_PER_REQUEST = 10;
+
+const HB_ROOM_TYPES = [
+  { code: "DBL.ST", name: "DOUBLE STANDARD" },
+  { code: "TWN.ST", name: "TWIN STANDARD" },
+  { code: "SUI.DX", name: "DELUXE SUITE" },
+  { code: "FAM.ST", name: "FAMILY ROOM" },
+] as const;
 
 export interface HotelbedsAdapterOptions {
   sessionStore: SessionStore;
@@ -291,12 +306,10 @@ function normalizeHbPath(pathname: string): string {
 }
 
 async function handleAvailability(ctx: HotelbedsCtx): Promise<Response> {
-  const parsed = await readLimitedJsonBody<{
-    stay?: { checkIn?: string; checkOut?: string };
-    occupancies?: Array<{ rooms?: number; adults?: number; children?: number }>;
-    hotels?: { hotel?: number[] };
-    destination?: { code?: string };
-  }>(ctx.request, MAX_REQUEST_BODY_BYTES);
+  const parsed = await readLimitedJsonBody<Record<string, unknown>>(
+    ctx.request,
+    MAX_REQUEST_BODY_BYTES,
+  );
 
   if (!parsed.ok) {
     return hbError(
@@ -308,8 +321,9 @@ async function handleAvailability(ctx: HotelbedsCtx): Promise<Response> {
   }
 
   const body = parsed.data;
-  const checkIn = typeof body.stay?.checkIn === "string" ? body.stay.checkIn.trim() : "";
-  const checkOut = typeof body.stay?.checkOut === "string" ? body.stay.checkOut.trim() : "";
+  const stayObj = asObject(body.stay);
+  const checkIn = stayObj ? (asNonEmptyString(stayObj.checkIn) ?? "") : "";
+  const checkOut = stayObj ? (asNonEmptyString(stayObj.checkOut) ?? "") : "";
   const todayIso = todayIsoUtc(new Date(ctx.nowMs));
   const nights = diffNights(checkIn, checkOut);
 
@@ -322,9 +336,47 @@ async function handleAvailability(ctx: HotelbedsCtx): Promise<Response> {
     );
   }
 
-  const occ = body.occupancies?.[0];
-  if (!occ || !occ.rooms || occ.rooms < 1 || !occ.adults || occ.adults < 1) {
-    return hbError(ctx, 400, "INVALID_DATA", "occupancies[0] requires rooms >= 1 and adults >= 1.");
+  const rawOccupancies = asArray(body.occupancies);
+  if (!rawOccupancies || rawOccupancies.length === 0 || rawOccupancies.length > MAX_ROOMS_PER_REQUEST) {
+    return hbError(
+      ctx,
+      400,
+      "INVALID_DATA",
+      `occupancies must be a non-empty array of between 1 and ${MAX_ROOMS_PER_REQUEST} occupancy objects.`,
+    );
+  }
+
+  const occupancies: Array<{ rooms: number; adults: number; children: number }> = [];
+  for (let i = 0; i < rawOccupancies.length; i++) {
+    const occ = asObject(rawOccupancies[i]);
+    const roomsCount = occ ? asPositiveInt(occ.rooms, 10) : null;
+    const adultsCount = occ ? asPositiveInt(occ.adults, 10) : null;
+    if (!occ || roomsCount === null || adultsCount === null) {
+      return hbError(
+        ctx,
+        400,
+        "INVALID_DATA",
+        `occupancies[${i}] requires positive integers rooms (1-10) and adults (1-10).`,
+      );
+    }
+    let childrenCount = 0;
+    if (occ.children !== undefined && occ.children !== null) {
+      if (
+        typeof occ.children !== "number" ||
+        !Number.isInteger(occ.children) ||
+        occ.children < 0 ||
+        occ.children > 10
+      ) {
+        return hbError(
+          ctx,
+          400,
+          "INVALID_DATA",
+          `occupancies[${i}].children must be an integer between 0 and 10.`,
+        );
+      }
+      childrenCount = occ.children;
+    }
+    occupancies.push({ rooms: roomsCount, adults: adultsCount, children: childrenCount });
   }
 
   if (ctx.control.scenario === "empty-result") {
@@ -338,11 +390,22 @@ async function handleAvailability(ctx: HotelbedsCtx): Promise<Response> {
   }
 
   let selected: SyntheticHbHotel[];
-  if (body.hotels?.hotel !== undefined && !Array.isArray(body.hotels.hotel)) {
+  const hotelsObj = body.hotels !== undefined && body.hotels !== null ? asObject(body.hotels) : null;
+  if (body.hotels !== undefined && body.hotels !== null && !hotelsObj) {
+    return hbError(ctx, 400, "INVALID_DATA", "hotels must be an object with a hotel array.");
+  }
+  if (hotelsObj?.hotel !== undefined && !Array.isArray(hotelsObj.hotel)) {
     return hbError(ctx, 400, "INVALID_DATA", "hotels.hotel must be an array of numeric hotel codes.");
   }
-  if (body.hotels?.hotel?.length) {
-    const uniqueCodes = Array.from(new Set(body.hotels.hotel.map((code) => Number(code))));
+  if (Array.isArray(hotelsObj?.hotel) && hotelsObj.hotel.length > 0) {
+    const parsedCodes: number[] = [];
+    for (const rawCode of hotelsObj.hotel) {
+      if (typeof rawCode !== "number" || !Number.isInteger(rawCode) || rawCode <= 0) {
+        return hbError(ctx, 400, "INVALID_DATA", "hotels.hotel entries must be positive integers.");
+      }
+      parsedCodes.push(rawCode);
+    }
+    const uniqueCodes = Array.from(new Set(parsedCodes));
     if (uniqueCodes.length > MAX_HOTELS_PER_REQUEST) {
       return hbError(
         ctx,
@@ -354,11 +417,12 @@ async function handleAvailability(ctx: HotelbedsCtx): Promise<Response> {
     selected = uniqueCodes
       .map((code) => HB_HOTEL_MAP.get(code))
       .filter((h): h is SyntheticHbHotel => Boolean(h));
-  } else if (body.destination?.code !== undefined) {
-    if (typeof body.destination.code !== "string") {
+  } else if (body.destination !== undefined && body.destination !== null) {
+    const destObj = asObject(body.destination);
+    if (!destObj || typeof destObj.code !== "string") {
       return hbError(ctx, 400, "INVALID_DATA", "destination.code must be a string.");
     }
-    const dest = body.destination.code.trim().toUpperCase();
+    const dest = destObj.code.trim().toUpperCase();
     selected = HB_HOTELS.filter((h) => h.destinationCode === dest && h.magic === "none");
   } else {
     selected = HB_HOTELS.filter((h) => h.magic === "none");
@@ -387,61 +451,93 @@ async function handleAvailability(ctx: HotelbedsCtx): Promise<Response> {
   for (const hotel of selected) {
     if (hotel.magic === "empty-result") continue;
 
-    const baseMinorPerNight = usdToMinorUnits(
-      hotel.baseNightlyUsd + Math.max(0, occ.adults - 2) * 30 + (occ.children ?? 0) * 15,
-      hotel.currency,
-    );
     const variance = Math.round((rng() * 10 - 3) * 10) / 10;
-    const roTotalMinor = applyPercentMinor(baseMinorPerNight * nights * occ.rooms, variance);
-    const bbTotalMinor = applyPercentMinor(roTotalMinor, 14);
-
     const cancelFrom = `${addDays(checkIn, -2)}T23:59:00+00:00`;
-    const roPolicies = [{ amount: formatMinorUnits(roTotalMinor, hotel.currency), from: `${todayIso}T00:00:00+00:00` }];
-    const bbPolicies = [{ amount: formatMinorUnits(Math.round(bbTotalMinor / nights), hotel.currency), from: cancelFrom }];
+    let minMinor = Number.POSITIVE_INFINITY;
+    let maxMinor = 0;
+    const roomsOut: unknown[] = [];
 
-    const roKey = `${checkIn.replaceAll("-", "")}|${checkOut.replaceAll("-", "")}|W|${hotel.code}|DBL.ST|NRF|RO|${randomTokenId("tk_hb_rk", 6)}`;
-    const bbKey = `${checkIn.replaceAll("-", "")}|${checkOut.replaceAll("-", "")}|W|${hotel.code}|DBL.ST|NOR|BB|${randomTokenId("tk_hb_rk", 6)}`;
+    for (let occIdx = 0; occIdx < occupancies.length; occIdx++) {
+      const occ = occupancies[occIdx]!;
+      const roomMeta = HB_ROOM_TYPES[occIdx % HB_ROOM_TYPES.length]!;
 
-    const roRate: StoredHbRate = {
-      rateKey: roKey,
-      hotelCode: hotel.code,
-      hotelName: hotel.name,
-      categoryCode: hotel.categoryCode,
-      destinationCode: hotel.destinationCode,
-      roomCode: "DBL.ST",
-      roomName: "DOUBLE STANDARD",
-      boardCode: "RO",
-      boardName: "ROOM ONLY",
-      rateType: "BOOKABLE",
-      checkIn,
-      checkOut,
-      nights,
-      rooms: occ.rooms,
-      adults: occ.adults,
-      children: occ.children ?? 0,
-      currency: hotel.currency,
-      netMinor: roTotalMinor,
-      net: formatMinorUnits(roTotalMinor, hotel.currency),
-      refundable: false,
-      cancellationPolicies: roPolicies,
-      magic: hotel.magic,
-      consumedByReference: null,
-    };
+      const baseMinorPerNight = usdToMinorUnits(
+        hotel.baseNightlyUsd + Math.max(0, occ.adults - 2) * 30 + occ.children * 15,
+        hotel.currency,
+      );
+      const roTotalMinor = applyPercentMinor(baseMinorPerNight * nights * occ.rooms, variance);
+      const bbTotalMinor = applyPercentMinor(roTotalMinor, 14);
 
-    const bbRate: StoredHbRate = {
-      ...roRate,
-      rateKey: bbKey,
-      boardCode: "BB",
-      boardName: "BED AND BREAKFAST",
-      rateType: "RECHECK",
-      netMinor: bbTotalMinor,
-      net: formatMinorUnits(bbTotalMinor, hotel.currency),
-      refundable: true,
-      cancellationPolicies: bbPolicies,
-    };
+      if (roTotalMinor < minMinor) minMinor = roTotalMinor;
+      if (bbTotalMinor > maxMinor) maxMinor = bbTotalMinor;
 
-    await ctx.store.set(ctx.sessionId, `hb_rate:${roKey}`, roRate, RATE_TTL_SECONDS);
-    await ctx.store.set(ctx.sessionId, `hb_rate:${bbKey}`, bbRate, RATE_TTL_SECONDS);
+      const roPolicies = [{ amount: formatMinorUnits(roTotalMinor, hotel.currency), from: `${todayIso}T00:00:00+00:00` }];
+      const bbPolicies = [{ amount: formatMinorUnits(Math.round(bbTotalMinor / nights), hotel.currency), from: cancelFrom }];
+
+      const roKey = `${checkIn.replaceAll("-", "")}|${checkOut.replaceAll("-", "")}|W|${hotel.code}|${roomMeta.code}|NRF|RO|${randomTokenId("tk_hb_rk", 6)}`;
+      const bbKey = `${checkIn.replaceAll("-", "")}|${checkOut.replaceAll("-", "")}|W|${hotel.code}|${roomMeta.code}|NOR|BB|${randomTokenId("tk_hb_rk", 6)}`;
+
+      const roRate: StoredHbRate = {
+        rateKey: roKey,
+        hotelCode: hotel.code,
+        hotelName: hotel.name,
+        categoryCode: hotel.categoryCode,
+        destinationCode: hotel.destinationCode,
+        roomCode: roomMeta.code,
+        roomName: roomMeta.name,
+        boardCode: "RO",
+        boardName: "ROOM ONLY",
+        rateType: "BOOKABLE",
+        checkIn,
+        checkOut,
+        nights,
+        rooms: occ.rooms,
+        adults: occ.adults,
+        children: occ.children,
+        currency: hotel.currency,
+        netMinor: roTotalMinor,
+        net: formatMinorUnits(roTotalMinor, hotel.currency),
+        refundable: false,
+        cancellationPolicies: roPolicies,
+        magic: hotel.magic,
+        consumedByReference: null,
+      };
+
+      const bbRate: StoredHbRate = {
+        ...roRate,
+        rateKey: bbKey,
+        boardCode: "BB",
+        boardName: "BED AND BREAKFAST",
+        rateType: "RECHECK",
+        netMinor: bbTotalMinor,
+        net: formatMinorUnits(bbTotalMinor, hotel.currency),
+        refundable: true,
+        cancellationPolicies: bbPolicies,
+      };
+
+      await ctx.store.set(ctx.sessionId, `hb_rate:${roKey}`, roRate, RATE_TTL_SECONDS);
+      await ctx.store.set(ctx.sessionId, `hb_rate:${bbKey}`, bbRate, RATE_TTL_SECONDS);
+
+      roomsOut.push({
+        code: roomMeta.code,
+        name: roomMeta.name,
+        rates: [roRate, bbRate].map((r) => ({
+          rateKey: r.rateKey,
+          rateClass: r.refundable ? "NOR" : "NRF",
+          rateType: r.rateType,
+          net: r.net,
+          allotment: 4,
+          paymentType: "AT_WEB",
+          packaging: false,
+          boardCode: r.boardCode,
+          boardName: r.boardName,
+          cancellationPolicies: r.cancellationPolicies,
+          rooms: r.rooms,
+          adults: r.adults,
+          children: r.children,
+        })),
+      });
+    }
 
     hotelsOut.push({
       code: hotel.code,
@@ -451,29 +547,9 @@ async function handleAvailability(ctx: HotelbedsCtx): Promise<Response> {
       destinationCode: hotel.destinationCode,
       destinationName: hotel.destinationName,
       currency: hotel.currency,
-      minRate: roRate.net,
-      maxRate: bbRate.net,
-      rooms: [
-        {
-          code: "DBL.ST",
-          name: "DOUBLE STANDARD",
-          rates: [roRate, bbRate].map((r) => ({
-            rateKey: r.rateKey,
-            rateClass: r.refundable ? "NOR" : "NRF",
-            rateType: r.rateType,
-            net: r.net,
-            allotment: 4,
-            paymentType: "AT_WEB",
-            packaging: false,
-            boardCode: r.boardCode,
-            boardName: r.boardName,
-            cancellationPolicies: r.cancellationPolicies,
-            rooms: r.rooms,
-            adults: r.adults,
-            children: r.children,
-          })),
-        },
-      ],
+      minRate: formatMinorUnits(minMinor, hotel.currency),
+      maxRate: formatMinorUnits(maxMinor, hotel.currency),
+      rooms: roomsOut,
     });
   }
 
@@ -492,7 +568,7 @@ async function handleAvailability(ctx: HotelbedsCtx): Promise<Response> {
 }
 
 async function handleCheckRates(ctx: HotelbedsCtx): Promise<Response> {
-  const parsed = await readLimitedJsonBody<{ rooms?: Array<{ rateKey?: string }> }>(
+  const parsed = await readLimitedJsonBody<Record<string, unknown>>(
     ctx.request,
     MAX_REQUEST_BODY_BYTES,
   );
@@ -504,15 +580,30 @@ async function handleCheckRates(ctx: HotelbedsCtx): Promise<Response> {
       parsed.error,
     );
   }
-  const rawRateKey = parsed.data.rooms?.[0]?.rateKey;
-  if (typeof rawRateKey !== "string" || !rawRateKey.trim()) {
-    return hbError(ctx, 400, "INVALID_DATA", "rooms[0].rateKey is required.");
+
+  const rawRooms = asArray(parsed.data.rooms);
+  if (!rawRooms || rawRooms.length === 0 || rawRooms.length > MAX_ROOMS_PER_REQUEST) {
+    return hbError(
+      ctx,
+      400,
+      "INVALID_DATA",
+      `rooms must be a non-empty array of between 1 and ${MAX_ROOMS_PER_REQUEST} room rateKey objects.`,
+    );
   }
-  const rateKeyCheck = validateStorageKeyPart(rawRateKey, "rooms[0].rateKey");
-  if (!rateKeyCheck.ok) {
-    return hbError(ctx, 400, "INVALID_DATA", rateKeyCheck.error);
+
+  const rateKeys: string[] = [];
+  for (let i = 0; i < rawRooms.length; i++) {
+    const roomObj = asObject(rawRooms[i]);
+    const rawRateKey = roomObj?.rateKey;
+    if (typeof rawRateKey !== "string" || !rawRateKey.trim()) {
+      return hbError(ctx, 400, "INVALID_DATA", `rooms[${i}].rateKey must be a non-empty string.`);
+    }
+    const rateKeyCheck = validateStorageKeyPart(rawRateKey, `rooms[${i}].rateKey`);
+    if (!rateKeyCheck.ok) {
+      return hbError(ctx, 400, "INVALID_DATA", rateKeyCheck.error);
+    }
+    rateKeys.push(rateKeyCheck.value);
   }
-  const rateKey = rateKeyCheck.value;
 
   if (ctx.control.scenario === "token-expired") {
     return hbError(ctx, 410, "RATEKEY_EXPIRED", "The provided rateKey has expired.", {
@@ -520,82 +611,99 @@ async function handleCheckRates(ctx: HotelbedsCtx): Promise<Response> {
     });
   }
 
-  const rate = await ctx.store.get<StoredHbRate>(ctx.sessionId, `hb_rate:${rateKey}`);
-  if (!rate) {
-    return hbError(ctx, 410, "RATEKEY_EXPIRED", "RateKey not found or expired in this session.");
+  const loadedRates: StoredHbRate[] = [];
+  for (const rateKey of rateKeys) {
+    const rate = await ctx.store.get<StoredHbRate>(ctx.sessionId, `hb_rate:${rateKey}`);
+    if (!rate) {
+      return hbError(ctx, 410, "RATEKEY_EXPIRED", "RateKey not found or expired in this session.");
+    }
+    if (ctx.control.scenario === "sold-out" || rate.magic === "sold-out") {
+      return hbError(ctx, 409, "PRODUCT_NOT_AVAILABLE", "The selected room rate is no longer available.", {
+        scenarioApplied: ctx.control.scenario ?? "magic:sold-out",
+      });
+    }
+    loadedRates.push(rate);
   }
 
-  if (ctx.control.scenario === "sold-out" || rate.magic === "sold-out") {
-    return hbError(ctx, 409, "PRODUCT_NOT_AVAILABLE", "The selected room rate is no longer available.", {
-      scenarioApplied: ctx.control.scenario ?? "magic:sold-out",
+  const firstRate = loadedRates[0]!;
+  if (loadedRates.some((r) => r.hotelCode !== firstRate.hotelCode || r.currency !== firstRate.currency)) {
+    return hbError(
+      ctx,
+      400,
+      "INVALID_DATA",
+      "All rateKeys submitted to POST /checkrates must belong to the same hotel and currency.",
+    );
+  }
+
+  let anyPriceChanged = false;
+  let totalNetMinor = 0;
+  const checkedRoomsOut: unknown[] = [];
+
+  for (const rate of loadedRates) {
+    const isPriceChanged =
+      ctx.control.scenario === "price-changed" || rate.magic === "price-changed";
+    if (isPriceChanged) anyPriceChanged = true;
+    const newNetMinor = isPriceChanged ? applyPercentMinor(rate.netMinor, 12) : rate.netMinor;
+    const newNet = formatMinorUnits(newNetMinor, rate.currency);
+    const confirmedKey = `${rate.checkIn.replaceAll("-", "")}|${rate.checkOut.replaceAll("-", "")}|W|${rate.hotelCode}|${rate.roomCode}|CHK|${rate.boardCode}|${randomTokenId("tk_hb_chk", 6)}`;
+
+    const confirmedRate: StoredHbRate = {
+      ...rate,
+      rateKey: confirmedKey,
+      rateType: "BOOKABLE",
+      netMinor: newNetMinor,
+      net: newNet,
+    };
+    await ctx.store.set(ctx.sessionId, `hb_rate:${confirmedKey}`, confirmedRate, RATE_TTL_SECONDS);
+    totalNetMinor += newNetMinor;
+
+    checkedRoomsOut.push({
+      code: confirmedRate.roomCode,
+      name: confirmedRate.roomName,
+      rates: [
+        {
+          rateKey: confirmedRate.rateKey,
+          rateClass: confirmedRate.refundable ? "NOR" : "NRF",
+          rateType: "BOOKABLE",
+          net: confirmedRate.net,
+          boardCode: confirmedRate.boardCode,
+          boardName: confirmedRate.boardName,
+          rooms: confirmedRate.rooms,
+          adults: confirmedRate.adults,
+          children: confirmedRate.children,
+          cancellationPolicies: confirmedRate.cancellationPolicies,
+          ...(isPriceChanged
+            ? { rateComments: `Price updated from ${rate.net} to ${newNet} ${confirmedRate.currency}.` }
+            : {}),
+        },
+      ],
     });
   }
-
-  const isPriceChanged =
-    ctx.control.scenario === "price-changed" || rate.magic === "price-changed";
-  const newNetMinor = isPriceChanged ? applyPercentMinor(rate.netMinor, 12) : rate.netMinor;
-  const newNet = formatMinorUnits(newNetMinor, rate.currency);
-  const confirmedKey = `${rate.checkIn.replaceAll("-", "")}|${rate.checkOut.replaceAll("-", "")}|W|${rate.hotelCode}|${rate.roomCode}|CHK|${rate.boardCode}|${randomTokenId("tk_hb_chk", 6)}`;
-
-  const confirmedRate: StoredHbRate = {
-    ...rate,
-    rateKey: confirmedKey,
-    rateType: "BOOKABLE",
-    netMinor: newNetMinor,
-    net: newNet,
-  };
-  await ctx.store.set(ctx.sessionId, `hb_rate:${confirmedKey}`, confirmedRate, RATE_TTL_SECONDS);
 
   return jsonResponse(
     {
       auditData: auditData(ctx),
       hotel: {
-        code: confirmedRate.hotelCode,
-        name: confirmedRate.hotelName,
-        categoryCode: confirmedRate.categoryCode,
-        destinationCode: confirmedRate.destinationCode,
-        checkIn: confirmedRate.checkIn,
-        checkOut: confirmedRate.checkOut,
-        currency: confirmedRate.currency,
-        totalNet: confirmedRate.net,
-        rooms: [
-          {
-            code: confirmedRate.roomCode,
-            name: confirmedRate.roomName,
-            rates: [
-              {
-                rateKey: confirmedRate.rateKey,
-                rateClass: confirmedRate.refundable ? "NOR" : "NRF",
-                rateType: "BOOKABLE",
-                net: confirmedRate.net,
-                boardCode: confirmedRate.boardCode,
-                boardName: confirmedRate.boardName,
-                rooms: confirmedRate.rooms,
-                adults: confirmedRate.adults,
-                children: confirmedRate.children,
-                cancellationPolicies: confirmedRate.cancellationPolicies,
-                ...(isPriceChanged
-                  ? { rateComments: `Price updated from ${rate.net} to ${newNet} ${confirmedRate.currency}.` }
-                  : {}),
-              },
-            ],
-          },
-        ],
+        code: firstRate.hotelCode,
+        name: firstRate.hotelName,
+        categoryCode: firstRate.categoryCode,
+        destinationCode: firstRate.destinationCode,
+        checkIn: firstRate.checkIn,
+        checkOut: firstRate.checkOut,
+        currency: firstRate.currency,
+        totalNet: formatMinorUnits(totalNetMinor, firstRate.currency),
+        rooms: checkedRoomsOut,
       },
     },
-    hbMeta(ctx, isPriceChanged ? (ctx.control.scenario ?? "magic:price-changed") : ctx.control.scenario),
+    hbMeta(ctx, anyPriceChanged ? (ctx.control.scenario ?? "magic:price-changed") : ctx.control.scenario),
   );
 }
 
 async function handleCreateBooking(ctx: HotelbedsCtx): Promise<Response> {
-  const parsed = await readLimitedJsonBody<{
-    holder?: { name?: string; surname?: string };
-    rooms?: Array<{
-      rateKey?: string;
-      paxes?: Array<{ roomId?: number; type?: string; name?: string; surname?: string; age?: number }>;
-    }>;
-    clientReference?: string;
-  }>(ctx.request, MAX_REQUEST_BODY_BYTES);
+  const parsed = await readLimitedJsonBody<Record<string, unknown>>(
+    ctx.request,
+    MAX_REQUEST_BODY_BYTES,
+  );
 
   if (!parsed.ok) {
     return hbError(
@@ -607,42 +715,111 @@ async function handleCreateBooking(ctx: HotelbedsCtx): Promise<Response> {
   }
 
   const body = parsed.data;
-  const rawClientRef = body.clientReference;
-  const rawRateKey = body.rooms?.[0]?.rateKey;
-  const holderName = typeof body.holder?.name === "string" ? body.holder.name.trim() : "";
-  const holderSurname = typeof body.holder?.surname === "string" ? body.holder.surname.trim() : "";
+  const holderObj = asObject(body.holder);
+  const holderName = holderObj ? (asNonEmptyString(holderObj.name) ?? "") : "";
+  const holderSurname = holderObj ? (asNonEmptyString(holderObj.surname) ?? "") : "";
 
+  const rawClientRef = body.clientReference;
   if (typeof rawClientRef === "string" && rawClientRef.length > 0) {
     const clientRefCheck = validateStorageKeyPart(rawClientRef, "clientReference");
     if (!clientRefCheck.ok) {
       return hbError(ctx, 400, "INVALID_DATA", clientRefCheck.error);
     }
   }
-  if (typeof rawRateKey === "string" && rawRateKey.length > 0) {
-    const rateKeyCheck = validateStorageKeyPart(rawRateKey, "rooms[0].rateKey");
-    if (!rateKeyCheck.ok) {
-      return hbError(ctx, 400, "INVALID_DATA", rateKeyCheck.error);
-    }
-  }
-
   const clientRef = typeof rawClientRef === "string" ? rawClientRef.trim() : "";
-  const rateKey = typeof rawRateKey === "string" ? rawRateKey.trim() : "";
-  if (!clientRef || !holderName || !holderSurname || !rateKey) {
+
+  const rawRooms = asArray(body.rooms);
+  if (!clientRef || !holderName || !holderSurname || !rawRooms || rawRooms.length === 0 || rawRooms.length > MAX_ROOMS_PER_REQUEST) {
     return hbError(
       ctx,
       400,
       "INVALID_DATA",
-      "holder.{name,surname}, clientReference, and rooms[0].rateKey are required.",
+      "holder.{name,surname}, clientReference, and non-empty rooms[] with valid rateKey are required.",
     );
+  }
+
+  const requestedRooms: Array<{
+    rateKey: string;
+    paxes: Array<{ roomId: number; type: string; name: string; surname: string; age?: number }>;
+  }> = [];
+
+  for (let i = 0; i < rawRooms.length; i++) {
+    const roomObj = asObject(rawRooms[i]);
+    if (!roomObj) {
+      return hbError(ctx, 400, "INVALID_DATA", `rooms[${i}] must be an object.`);
+    }
+    const rawRateKey = roomObj.rateKey;
+    if (typeof rawRateKey !== "string" || !rawRateKey.trim()) {
+      return hbError(ctx, 400, "INVALID_DATA", `rooms[${i}].rateKey must be a non-empty string.`);
+    }
+    const rateKeyCheck = validateStorageKeyPart(rawRateKey, `rooms[${i}].rateKey`);
+    if (!rateKeyCheck.ok) {
+      return hbError(ctx, 400, "INVALID_DATA", rateKeyCheck.error);
+    }
+
+    let paxes: Array<{ roomId: number; type: string; name: string; surname: string; age?: number }>;
+    if (roomObj.paxes !== undefined && roomObj.paxes !== null) {
+      const rawPaxes = asArray(roomObj.paxes);
+      if (!rawPaxes) {
+        return hbError(ctx, 400, "INVALID_DATA", `rooms[${i}].paxes must be an array.`);
+      }
+      paxes = [];
+      for (let j = 0; j < rawPaxes.length; j++) {
+        const paxObj = asObject(rawPaxes[j]);
+        if (!paxObj) {
+          return hbError(ctx, 400, "INVALID_DATA", `rooms[${i}].paxes[${j}] must be an object.`);
+        }
+        const roomId = paxObj.roomId === undefined ? i + 1 : asPositiveInt(paxObj.roomId, 20);
+        const typeCheck = asOptionalString(paxObj.type);
+        const nameCheck = asOptionalString(paxObj.name);
+        const surnameCheck = asOptionalString(paxObj.surname);
+        if (roomId === null || !typeCheck.ok || !nameCheck.ok || !surnameCheck.ok) {
+          return hbError(
+            ctx,
+            400,
+            "INVALID_DATA",
+            `rooms[${i}].paxes[${j}] fields have invalid types.`,
+          );
+        }
+        let age: number | undefined;
+        if (paxObj.age !== undefined && paxObj.age !== null) {
+          if (typeof paxObj.age !== "number" || !Number.isInteger(paxObj.age) || paxObj.age < 0 || paxObj.age > 120) {
+            return hbError(ctx, 400, "INVALID_DATA", `rooms[${i}].paxes[${j}].age must be an integer between 0 and 120.`);
+          }
+          age = paxObj.age;
+        }
+        paxes.push({
+          roomId,
+          type: typeCheck.value ?? "AD",
+          name: nameCheck.value ?? holderName,
+          surname: surnameCheck.value ?? holderSurname,
+          ...(age !== undefined ? { age } : {}),
+        });
+      }
+      if (paxes.length === 0) {
+        paxes = [{ roomId: i + 1, type: "AD", name: holderName, surname: holderSurname }];
+      }
+    } else {
+      paxes = [{ roomId: i + 1, type: "AD", name: holderName, surname: holderSurname }];
+    }
+
+    requestedRooms.push({ rateKey: rateKeyCheck.value, paxes });
   }
 
   // Idempotency by clientReference
   const existingRef = await ctx.store.get<string>(ctx.sessionId, `hb_cref:${clientRef}`);
-  const rate = await ctx.store.get<StoredHbRate>(ctx.sessionId, `hb_rate:${rateKey}`);
+  const loadedRates: Array<{ rateKey: string; rate: StoredHbRate | null }> = [];
+  for (const reqRoom of requestedRooms) {
+    const rate = await ctx.store.get<StoredHbRate>(ctx.sessionId, `hb_rate:${reqRoom.rateKey}`);
+    loadedRates.push({ rateKey: reqRoom.rateKey, rate });
+  }
 
   if (existingRef) {
     const existing = await ctx.store.get<StoredHbBooking>(ctx.sessionId, `hb_book:${existingRef}`);
-    if (existing && rate?.consumedByReference === existing.reference) {
+    if (
+      existing &&
+      loadedRates.every((entry) => entry.rate?.consumedByReference === existing.reference)
+    ) {
       return jsonResponse({ auditData: auditData(ctx), booking: existing }, hbMeta(ctx));
     }
     return hbError(
@@ -653,16 +830,27 @@ async function handleCreateBooking(ctx: HotelbedsCtx): Promise<Response> {
     );
   }
 
-  if (!rate || ctx.control.scenario === "token-expired") {
+  if (ctx.control.scenario === "token-expired" || loadedRates.some((e) => !e.rate)) {
     return hbError(ctx, 410, "RATEKEY_EXPIRED", "rateKey not found or expired in this session.");
   }
 
-  if (rate.consumedByReference) {
+  const rates = loadedRates.map((e) => e.rate!);
+  if (rates.some((r) => r.consumedByReference)) {
     return hbError(ctx, 409, "RATEKEY_ALREADY_USED", "This rateKey has already been booked.");
   }
 
+  const firstRate = rates[0]!;
+  if (rates.some((r) => r.hotelCode !== firstRate.hotelCode || r.currency !== firstRate.currency)) {
+    return hbError(
+      ctx,
+      400,
+      "INVALID_DATA",
+      "All rooms in a booking must belong to the same hotel and currency.",
+    );
+  }
+
   // Real Hotelbeds rule: RECHECK rateKeys MUST pass through POST /checkrates before booking!
-  if (rate.rateType === "RECHECK") {
+  if (rates.some((r) => r.rateType === "RECHECK")) {
     return hbError(
       ctx,
       400,
@@ -680,18 +868,36 @@ async function handleCreateBooking(ctx: HotelbedsCtx): Promise<Response> {
     });
   }
 
-  const rng = createPrng(hashStringToSeed(`${ctx.sessionId}:${clientRef}:${rateKey}`));
+  const rng = createPrng(
+    hashStringToSeed(`${ctx.sessionId}:${clientRef}:${requestedRooms.map((r) => r.rateKey).join(",")}`),
+  );
   const reference = `${randomDigits(rng, 3)}-${randomDigits(rng, 7)}`;
   const creationDate = todayIsoUtc(new Date(ctx.nowMs));
 
-  const paxes =
-    body.rooms?.[0]?.paxes?.map((p) => ({
-      roomId: p.roomId ?? 1,
-      type: p.type ?? "AD",
-      name: p.name ?? holderName,
-      surname: p.surname ?? holderSurname,
-      ...(typeof p.age === "number" ? { age: p.age } : {}),
-    })) ?? [{ roomId: 1, type: "AD", name: holderName, surname: holderSurname }];
+  let totalNetMinor = 0;
+  const bookedRooms = requestedRooms.map((reqRoom, idx) => {
+    const rate = rates[idx]!;
+    totalNetMinor += rate.netMinor;
+    return {
+      status: "CONFIRMED" as const,
+      id: idx + 1,
+      code: rate.roomCode,
+      name: rate.roomName,
+      paxes: reqRoom.paxes,
+      rates: [
+        {
+          rateClass: rate.refundable ? "NOR" : "NRF",
+          net: rate.net,
+          boardCode: rate.boardCode,
+          boardName: rate.boardName,
+          rooms: rate.rooms,
+          adults: rate.adults,
+          children: rate.children,
+          cancellationPolicies: rate.cancellationPolicies,
+        },
+      ],
+    };
+  });
 
   const booking: StoredHbBooking = {
     reference,
@@ -700,41 +906,27 @@ async function handleCreateBooking(ctx: HotelbedsCtx): Promise<Response> {
     status: "CONFIRMED",
     holder: { name: holderName, surname: holderSurname },
     hotel: {
-      code: rate.hotelCode,
-      name: rate.hotelName,
-      categoryCode: rate.categoryCode,
-      destinationCode: rate.destinationCode,
-      checkIn: rate.checkIn,
-      checkOut: rate.checkOut,
-      currency: rate.currency,
-      rooms: [
-        {
-          status: "CONFIRMED",
-          id: 1,
-          code: rate.roomCode,
-          name: rate.roomName,
-          paxes,
-          rates: [
-            {
-              rateClass: rate.refundable ? "NOR" : "NRF",
-              net: rate.net,
-              boardCode: rate.boardCode,
-              boardName: rate.boardName,
-              rooms: rate.rooms,
-              adults: rate.adults,
-              children: rate.children,
-              cancellationPolicies: rate.cancellationPolicies,
-            },
-          ],
-        },
-      ],
+      code: firstRate.hotelCode,
+      name: firstRate.hotelName,
+      categoryCode: firstRate.categoryCode,
+      destinationCode: firstRate.destinationCode,
+      checkIn: firstRate.checkIn,
+      checkOut: firstRate.checkOut,
+      currency: firstRate.currency,
+      rooms: bookedRooms,
     },
-    totalNet: rate.net,
-    currency: rate.currency,
+    totalNet: formatMinorUnits(totalNetMinor, firstRate.currency),
+    currency: firstRate.currency,
   };
 
-  rate.consumedByReference = reference;
-  await ctx.store.set(ctx.sessionId, `hb_rate:${rateKey}`, rate, RATE_TTL_SECONDS);
+  const uniqueRateMap = new Map<string, StoredHbRate>();
+  for (const r of rates) {
+    r.consumedByReference = reference;
+    uniqueRateMap.set(r.rateKey, r);
+  }
+  for (const [rk, r] of uniqueRateMap.entries()) {
+    await ctx.store.set(ctx.sessionId, `hb_rate:${rk}`, r, RATE_TTL_SECONDS);
+  }
   await ctx.store.set(ctx.sessionId, `hb_book:${reference}`, booking, BOOKING_TTL_SECONDS);
   await ctx.store.set(ctx.sessionId, `hb_cref:${clientRef}`, reference, BOOKING_TTL_SECONDS);
 
@@ -783,6 +975,13 @@ async function handleCancelBooking(ctx: HotelbedsCtx, reference: string): Promis
   }
 
   await ctx.store.set(ctx.sessionId, `hb_book:${reference}`, booking, BOOKING_TTL_SECONDS);
+  await recordSessionWebhookEvent(ctx.store, ctx.sessionId, {
+    provider: "hotelbeds",
+    eventType: "booking.cancelled_by_hotel",
+    resourceId: reference,
+    nowMs: ctx.nowMs,
+    fallbackSessionId: ctx.control.sessionId ? null : "default",
+  });
   return jsonResponse({ auditData: auditData(ctx), booking }, hbMeta(ctx));
 }
 
@@ -796,7 +995,7 @@ export function createHotelbedsHandler(options: HotelbedsAdapterOptions) {
       return buildPreflightResponse();
     }
 
-    const nowMs = nowFn();
+    const realNowMs = nowFn();
     const url = new URL(request.url);
     const path = normalizeHbPath(url.pathname);
     const control = parseMockControlHeaders(request.headers);
@@ -808,10 +1007,24 @@ export function createHotelbedsHandler(options: HotelbedsAdapterOptions) {
       });
     }
 
-    const auth = await verifyHotelbedsAuth(request.headers, {
+    let auth = await verifyHotelbedsAuth(request.headers, {
       authMode: control.authMode,
-      nowMs,
+      nowMs: realNowMs,
     });
+    if (!auth.ok && control.sessionId) {
+      const { nowMs: virtualCheckMs } = await resolveVirtualNowMs(
+        options.sessionStore,
+        control.sessionId,
+        realNowMs,
+        control.clockOffsetSeconds,
+      );
+      if (virtualCheckMs !== realNowMs) {
+        auth = await verifyHotelbedsAuth(request.headers, {
+          authMode: control.authMode,
+          nowMs: virtualCheckMs,
+        });
+      }
+    }
 
     if (!auth.ok) {
       return jsonResponse(
@@ -834,7 +1047,14 @@ export function createHotelbedsHandler(options: HotelbedsAdapterOptions) {
     const rateLimit = await options.sessionStore.checkRateLimit(
       sessionId,
       rateLimitPerMinute,
-      nowMs,
+      realNowMs,
+    );
+    const { nowMs } = await resolveVirtualNowMs(
+      options.sessionStore,
+      sessionId,
+      realNowMs,
+      control.clockOffsetSeconds,
+      control.sessionId ? null : "default",
     );
 
     const ctx: HotelbedsCtx = {

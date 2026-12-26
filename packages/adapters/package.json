@@ -26,6 +26,11 @@
     "airwallex",
     "rail-europe",
     "avis-budget",
+    "amadeus-self-service",
+    "octo",
+    "ratehawk",
+    "airalo",
+    "esim",
     "acriss",
     "ndc",
     "travelkit"
@@ -76,6 +81,22 @@
     "./avis-budget": {
       "types": "./dist/avis-budget/index.d.ts",
       "default": "./dist/avis-budget/index.js"
+    },
+    "./amadeus-self-service": {
+      "types": "./dist/amadeus-self-service/index.d.ts",
+      "default": "./dist/amadeus-self-service/index.js"
+    },
+    "./octo": {
+      "types": "./dist/octo/index.d.ts",
+      "default": "./dist/octo/index.js"
+    },
+    "./ratehawk": {
+      "types": "./dist/ratehawk/index.d.ts",
+      "default": "./dist/ratehawk/index.js"
+    },
+    "./airalo": {
+      "types": "./dist/airalo/index.d.ts",
+      "default": "./dist/airalo/index.js"
     },
     "./webhooks": {
       "types": "./dist/webhooks/index.d.ts",

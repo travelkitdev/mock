@@ -2,6 +2,11 @@ import {
   AIRPORT_MAP,
   MAX_REQUEST_BODY_BYTES,
   applyPercentMinor,
+  asArray,
+  asFiniteNumber,
+  asNonEmptyString,
+  asObject,
+  asOptionalString,
   buildPreflightResponse,
   computePercentMinor,
   computeTimeoutExtraDelayMs,
@@ -19,6 +24,7 @@ import {
   randomDigits,
   randomTokenId,
   readLimitedJsonBody,
+  resolveVirtualNowMs,
   safeDecodePathSegment,
   sleepMs,
   todayIsoUtc,
@@ -31,6 +37,7 @@ import {
   type RateLimitState,
   type SessionStore,
 } from "@travelkit/mock-core";
+import { recordSessionWebhookEvent } from "../webhooks/index.js";
 import { verifyDuffelAuth } from "./auth.js";
 
 const OFFER_TTL_SECONDS = 15 * 60;
@@ -255,6 +262,7 @@ interface StoredDuffelOffer {
   fare_brand_name: string;
   refundable: boolean;
   magicBehavior: "none" | "price-changed" | "sold-out";
+  repriced?: boolean;
   passengers: Array<{ id: string; type: string; age?: number }>;
   slices: unknown[];
   conditions: {
@@ -453,14 +461,10 @@ function randomPnr(rng: () => number): string {
 }
 
 async function handleCreateOfferRequest(ctx: DuffelCtx): Promise<Response> {
-  const parsed = await readLimitedJsonBody<{
-    data?: {
-      slices?: Array<{ origin?: string; destination?: string; departure_date?: string }>;
-      passengers?: Array<{ type?: string; age?: number }>;
-      cabin_class?: string;
-      currency?: string;
-    };
-  }>(ctx.request, MAX_REQUEST_BODY_BYTES);
+  const parsed = await readLimitedJsonBody<Record<string, unknown>>(
+    ctx.request,
+    MAX_REQUEST_BODY_BYTES,
+  );
 
   if (!parsed.ok) {
     return duffelError(ctx, parsed.status, {
@@ -471,7 +475,7 @@ async function handleCreateOfferRequest(ctx: DuffelCtx): Promise<Response> {
     });
   }
 
-  const payload = parsed.data.data;
+  const payload = asObject(parsed.data.data);
   if (!payload) {
     return duffelError(ctx, 422, {
       type: "validation_error",
@@ -482,8 +486,8 @@ async function handleCreateOfferRequest(ctx: DuffelCtx): Promise<Response> {
     });
   }
 
-  const slices = payload.slices;
-  if (!Array.isArray(slices) || slices.length === 0 || slices.length > 6) {
+  const slices = asArray(payload.slices);
+  if (!slices || slices.length === 0 || slices.length > 6) {
     return duffelError(ctx, 422, {
       type: "validation_error",
       code: "validation_required",
@@ -500,8 +504,18 @@ async function handleCreateOfferRequest(ctx: DuffelCtx): Promise<Response> {
     departureDate: string;
   }> = [];
   for (let i = 0; i < slices.length; i++) {
-    const s = slices[i]!;
-    const rawOrigin = s.origin?.trim().toUpperCase() ?? "";
+    const s = asObject(slices[i]);
+    if (!s) {
+      return duffelError(ctx, 422, {
+        type: "validation_error",
+        code: "invalid_slice",
+        title: "Invalid slice object",
+        message: `Slice ${i} must be an object with origin, destination, and departure_date.`,
+        field: `data.slices[${i}]`,
+      });
+    }
+    const rawOriginStr = asNonEmptyString(s.origin);
+    const rawOrigin = rawOriginStr ? rawOriginStr.toUpperCase() : "";
     if (!rawOrigin || !/^[A-Z]{3}$/.test(rawOrigin)) {
       return duffelError(ctx, 422, {
         type: "validation_error",
@@ -522,7 +536,8 @@ async function handleCreateOfferRequest(ctx: DuffelCtx): Promise<Response> {
       });
     }
 
-    const rawDest = s.destination?.trim().toUpperCase() ?? "";
+    const rawDestStr = asNonEmptyString(s.destination);
+    const rawDest = rawDestStr ? rawDestStr.toUpperCase() : "";
     if (!rawDest || !/^[A-Z0-9]{3}$/.test(rawDest)) {
       return duffelError(ctx, 422, {
         type: "validation_error",
@@ -543,7 +558,8 @@ async function handleCreateOfferRequest(ctx: DuffelCtx): Promise<Response> {
       });
     }
 
-    if (!s.departure_date || !parseIsoDate(s.departure_date) || s.departure_date < todayIso) {
+    const depDate = asNonEmptyString(s.departure_date);
+    if (!depDate || !parseIsoDate(depDate) || depDate < todayIso) {
       return duffelError(ctx, 422, {
         type: "validation_error",
         code: "invalid_departure_date",
@@ -555,12 +571,12 @@ async function handleCreateOfferRequest(ctx: DuffelCtx): Promise<Response> {
     resolvedSlicePairs.push({
       origin: originAirport,
       destination: destAirport,
-      departureDate: s.departure_date,
+      departureDate: depDate,
     });
   }
 
-  const passengers = payload.passengers;
-  if (!Array.isArray(passengers) || passengers.length === 0 || passengers.length > 9) {
+  const passengers = asArray(payload.passengers);
+  if (!passengers || passengers.length === 0 || passengers.length > 9) {
     return duffelError(ctx, 422, {
       type: "validation_error",
       code: "validation_required",
@@ -570,17 +586,44 @@ async function handleCreateOfferRequest(ctx: DuffelCtx): Promise<Response> {
     });
   }
 
-  const normalizedPax = passengers.map((p, idx) => {
-    const type = p.type ?? (typeof p.age === "number" && p.age < 12 ? "child" : "adult");
-    return {
-      id: `pas_tk_${idx + 1}`,
-      type,
-      ...(typeof p.age === "number" ? { age: p.age } : {}),
-    };
-  });
-
-  for (let i = 0; i < normalizedPax.length; i++) {
-    if (!ALLOWED_PAX_TYPES.has(normalizedPax[i]!.type)) {
+  const normalizedPax: Array<{ id: string; type: string; age?: number }> = [];
+  for (let i = 0; i < passengers.length; i++) {
+    const p = asObject(passengers[i]);
+    if (!p) {
+      return duffelError(ctx, 422, {
+        type: "validation_error",
+        code: "invalid_passenger",
+        title: "Invalid passenger object",
+        message: `Passenger ${i} must be an object.`,
+        field: `data.passengers[${i}]`,
+      });
+    }
+    const typeCheck = asOptionalString(p.type);
+    if (!typeCheck.ok) {
+      return duffelError(ctx, 422, {
+        type: "validation_error",
+        code: "invalid_passenger_type",
+        title: "Invalid passenger type",
+        message: `Passenger ${i} type must be a string.`,
+        field: `data.passengers[${i}].type`,
+      });
+    }
+    let age: number | undefined;
+    if (p.age !== undefined && p.age !== null) {
+      const parsedAge = asFiniteNumber(p.age);
+      if (parsedAge === null || parsedAge < 0 || parsedAge > 120) {
+        return duffelError(ctx, 422, {
+          type: "validation_error",
+          code: "invalid_passenger_age",
+          title: "Invalid passenger age",
+          message: `Passenger ${i} age must be a finite number between 0 and 120.`,
+          field: `data.passengers[${i}].age`,
+        });
+      }
+      age = parsedAge;
+    }
+    const type = typeCheck.value ?? (age !== undefined && age < 12 ? "child" : "adult");
+    if (!ALLOWED_PAX_TYPES.has(type)) {
       return duffelError(ctx, 422, {
         type: "validation_error",
         code: "invalid_passenger_type",
@@ -589,9 +632,24 @@ async function handleCreateOfferRequest(ctx: DuffelCtx): Promise<Response> {
         field: `data.passengers[${i}].type`,
       });
     }
+    normalizedPax.push({
+      id: `pas_tk_${i + 1}`,
+      type,
+      ...(age !== undefined ? { age } : {}),
+    });
   }
 
-  const cabinClass = (payload.cabin_class ?? "economy").toLowerCase();
+  const cabinCheck = asOptionalString(payload.cabin_class);
+  if (!cabinCheck.ok) {
+    return duffelError(ctx, 422, {
+      type: "validation_error",
+      code: "invalid_cabin_class",
+      title: "Invalid cabin_class",
+      message: "cabin_class must be a string (economy, premium_economy, business, or first).",
+      field: "data.cabin_class",
+    });
+  }
+  const cabinClass = (cabinCheck.value ?? "economy").toLowerCase();
   if (!ALLOWED_CABINS.has(cabinClass)) {
     return duffelError(ctx, 422, {
       type: "validation_error",
@@ -602,7 +660,17 @@ async function handleCreateOfferRequest(ctx: DuffelCtx): Promise<Response> {
     });
   }
 
-  const currency = (payload.currency ?? "EUR").toUpperCase();
+  const currencyCheck = asOptionalString(payload.currency);
+  if (!currencyCheck.ok) {
+    return duffelError(ctx, 422, {
+      type: "validation_error",
+      code: "invalid_currency",
+      title: "Invalid currency",
+      message: "currency must be a 3-letter ISO 4217 string.",
+      field: "data.currency",
+    });
+  }
+  const currency = (currencyCheck.value ?? "EUR").toUpperCase();
   if (!isSupportedCurrency(currency)) {
     return duffelError(ctx, 422, {
       type: "validation_error",
@@ -614,7 +682,7 @@ async function handleCreateOfferRequest(ctx: DuffelCtx): Promise<Response> {
   }
 
   // Magic destination codes (works with official Duffel SDKs without custom headers)
-  const destCodes = slices.map((s) => s.destination!.trim().toUpperCase());
+  const destCodes = resolvedSlicePairs.map((s) => s.destination.iata_code);
   if (destCodes.includes("RL1")) {
     return duffelError(ctx, 429, {
       type: "rate_limit_error",
@@ -672,7 +740,7 @@ async function handleCreateOfferRequest(ctx: DuffelCtx): Promise<Response> {
 
   const seed =
     ctx.control.seed ??
-    hashStringToSeed(`${ctx.sessionId}:${slices.map((s) => `${s.origin}-${s.destination}-${s.departure_date}`).join("|")}:${cabinClass}`);
+    hashStringToSeed(`${ctx.sessionId}:${resolvedSlicePairs.map((s) => `${s.origin.iata_code}-${s.destination.iata_code}-${s.departureDate}`).join("|")}:${cabinClass}`);
   const rng = createPrng(seed);
 
   const cabinMultiplier =
@@ -873,28 +941,10 @@ async function handleGetOffer(ctx: DuffelCtx, offerId: string): Promise<Response
 }
 
 async function handleCreateOrder(ctx: DuffelCtx): Promise<Response> {
-  const parsed = await readLimitedJsonBody<{
-    data?: {
-      type?: "instant" | "hold";
-      selected_offers?: string[];
-      passengers?: Array<{
-        id?: string;
-        given_name?: string;
-        family_name?: string;
-        born_on?: string;
-        email?: string;
-        phone_number?: string;
-        title?: string;
-        gender?: string;
-      }>;
-      payments?: Array<{
-        type?: string;
-        currency?: string;
-        amount?: string;
-      }>;
-      metadata?: Record<string, string>;
-    };
-  }>(ctx.request, MAX_REQUEST_BODY_BYTES);
+  const parsed = await readLimitedJsonBody<Record<string, unknown>>(
+    ctx.request,
+    MAX_REQUEST_BODY_BYTES,
+  );
 
   if (!parsed.ok) {
     return duffelError(ctx, parsed.status, {
@@ -918,16 +968,16 @@ async function handleCreateOrder(ctx: DuffelCtx): Promise<Response> {
   }
   const idempotencyKey = idemCheck.value;
 
-  if (!parsed.data.data) {
+  const payload = asObject(parsed.data.data);
+  if (!payload) {
     return duffelError(ctx, 400, {
       type: "invalid_request_error",
       code: "invalid_json",
       title: "Invalid order payload",
-      message: "Missing top-level 'data' envelope.",
+      message: "Missing top-level 'data' object envelope.",
     });
   }
 
-  const payload = parsed.data.data;
   if (idempotencyKey) {
     const existingOrderId = await ctx.store.get<string>(ctx.sessionId, `df_idem:${idempotencyKey}`);
     if (existingOrderId) {
@@ -941,7 +991,8 @@ async function handleCreateOrder(ctx: DuffelCtx): Promise<Response> {
     }
   }
 
-  const rawOfferId = payload.selected_offers?.[0];
+  const selectedOffers = asArray(payload.selected_offers);
+  const rawOfferId = selectedOffers?.[0];
   if (typeof rawOfferId !== "string" || !rawOfferId.trim()) {
     return duffelError(ctx, 422, {
       type: "validation_error",
@@ -992,19 +1043,38 @@ async function handleCreateOrder(ctx: DuffelCtx): Promise<Response> {
     });
   }
 
-  if (ctx.control.scenario === "price-changed" || offer.magicBehavior === "price-changed") {
-    const newTotal = formatMinorUnits(applyPercentMinor(offer.total_minor, 12), offer.total_currency);
+  if (
+    !offer.repriced &&
+    (ctx.control.scenario === "price-changed" || offer.magicBehavior === "price-changed")
+  ) {
+    const prevTotalAmount = offer.total_amount;
+    const newTotalMinor = applyPercentMinor(offer.total_minor, 12);
+    const newBaseMinor = applyPercentMinor(offer.base_minor, 12);
+    const newTaxMinor = newTotalMinor - newBaseMinor;
+    const newTotal = formatMinorUnits(newTotalMinor, offer.total_currency);
+
+    offer.base_minor = newBaseMinor;
+    offer.base_amount = formatMinorUnits(newBaseMinor, offer.base_currency);
+    offer.tax_minor = newTaxMinor;
+    offer.tax_amount = formatMinorUnits(newTaxMinor, offer.tax_currency);
+    offer.total_minor = newTotalMinor;
+    offer.total_amount = newTotal;
+    offer.magicBehavior = "none";
+    offer.repriced = true;
+
+    await ctx.store.set(ctx.sessionId, `df_offer:${offerId}`, offer, OFFER_TTL_SECONDS);
+
     return duffelError(ctx, 422, {
       type: "airline_error",
       code: "offer_price_changed",
       title: "Offer price changed",
-      message: `Fare repriced by airline from ${offer.total_amount} ${offer.total_currency} to ${newTotal} ${offer.total_currency}. Re-fetch the offer before booking.`,
+      message: `Fare repriced by airline from ${prevTotalAmount} ${offer.total_currency} to ${newTotal} ${offer.total_currency}. Re-fetch the offer before booking.`,
       scenarioApplied: ctx.control.scenario ?? "magic:price-changed",
     });
   }
 
-  const orderType = payload.type ?? "instant";
-  if (orderType !== "instant" && orderType !== "hold") {
+  const orderTypeRaw = payload.type ?? "instant";
+  if (orderTypeRaw !== "instant" && orderTypeRaw !== "hold") {
     return duffelError(ctx, 422, {
       type: "validation_error",
       code: "invalid_order_type",
@@ -1013,9 +1083,10 @@ async function handleCreateOrder(ctx: DuffelCtx): Promise<Response> {
       field: "data.type",
     });
   }
+  const orderType: "instant" | "hold" = orderTypeRaw;
 
-  const passengers = payload.passengers;
-  if (!Array.isArray(passengers) || passengers.length !== offer.passengers.length) {
+  const passengers = asArray(payload.passengers);
+  if (!passengers || passengers.length !== offer.passengers.length) {
     return duffelError(ctx, 422, {
       type: "validation_error",
       code: "passenger_count_mismatch",
@@ -1025,47 +1096,126 @@ async function handleCreateOrder(ctx: DuffelCtx): Promise<Response> {
     });
   }
 
+  const validatedPassengers: Array<{
+    id?: string;
+    given_name: string;
+    family_name: string;
+    born_on: string;
+    email?: string;
+    phone_number?: string;
+    title?: string;
+    gender?: string;
+  }> = [];
+
   for (let i = 0; i < passengers.length; i++) {
-    const p = passengers[i]!;
-    if (!p.given_name?.trim() || !p.family_name?.trim() || !p.born_on || !parseIsoDate(p.born_on)) {
+    const p = asObject(passengers[i]);
+    if (!p) {
       return duffelError(ctx, 422, {
         type: "validation_error",
         code: "invalid_passenger",
         title: "Invalid passenger details",
-        message: `Passenger ${i} requires given_name, family_name, and born_on (YYYY-MM-DD).`,
+        message: `Passenger ${i} must be an object with given_name, family_name, and born_on.`,
         field: `data.passengers[${i}]`,
       });
     }
+    const givenName = asNonEmptyString(p.given_name);
+    const familyName = asNonEmptyString(p.family_name);
+    const bornOn = asNonEmptyString(p.born_on);
+    if (!givenName || !familyName || !bornOn || !parseIsoDate(bornOn)) {
+      return duffelError(ctx, 422, {
+        type: "validation_error",
+        code: "invalid_passenger",
+        title: "Invalid passenger details",
+        message: `Passenger ${i} requires string given_name, family_name, and born_on (YYYY-MM-DD).`,
+        field: `data.passengers[${i}]`,
+      });
+    }
+    const idCheck = asOptionalString(p.id);
+    const emailCheck = asOptionalString(p.email);
+    const phoneCheck = asOptionalString(p.phone_number);
+    const titleCheck = asOptionalString(p.title);
+    const genderCheck = asOptionalString(p.gender);
+    if (!idCheck.ok || !emailCheck.ok || !phoneCheck.ok || !titleCheck.ok || !genderCheck.ok) {
+      return duffelError(ctx, 422, {
+        type: "validation_error",
+        code: "invalid_passenger",
+        title: "Invalid passenger details",
+        message: `Passenger ${i} optional fields (id, email, phone_number, title, gender) must be strings.`,
+        field: `data.passengers[${i}]`,
+      });
+    }
+    validatedPassengers.push({
+      id: idCheck.value,
+      given_name: givenName,
+      family_name: familyName,
+      born_on: bornOn,
+      email: emailCheck.value,
+      phone_number: phoneCheck.value,
+      title: titleCheck.value,
+      gender: genderCheck.value,
+    });
   }
 
   if (orderType === "instant") {
-    const payment = payload.payments?.[0];
-    if (!payment || !payment.amount || !payment.currency) {
+    const payments = asArray(payload.payments);
+    const payment = payments ? asObject(payments[0]) : null;
+    const payAmount = payment ? asNonEmptyString(payment.amount) : null;
+    const payCurrency = payment ? asNonEmptyString(payment.currency) : null;
+    const payTypeCheck = payment ? asOptionalString(payment.type) : { ok: false as const };
+    if (!payment || !payAmount || !payCurrency || !payTypeCheck.ok) {
       return duffelError(ctx, 422, {
         type: "validation_error",
         code: "payment_required",
         title: "Payment required for instant order",
-        message: "Instant orders require payments[0] with type, amount, and currency matching the offer.",
+        message: "Instant orders require payments[0] with string type, amount, and currency matching the offer.",
         field: "data.payments",
       });
     }
     if (
-      payment.currency.toUpperCase() !== offer.total_currency ||
-      payment.amount.trim() !== offer.total_amount
+      payCurrency.toUpperCase() !== offer.total_currency ||
+      payAmount !== offer.total_amount
     ) {
       return duffelError(ctx, 422, {
         type: "validation_error",
         code: "payment_amount_mismatch",
         title: "Payment amount or currency mismatch",
-        message: `Expected ${offer.total_amount} ${offer.total_currency}, received ${payment.amount} ${payment.currency}.`,
+        message: `Expected ${offer.total_amount} ${offer.total_currency}, received ${payAmount} ${payCurrency}.`,
         field: "data.payments[0]",
       });
     }
   }
 
+  let metadata: Record<string, string> = {};
+  if (payload.metadata !== undefined && payload.metadata !== null) {
+    const metaObj = asObject(payload.metadata);
+    if (!metaObj) {
+      return duffelError(ctx, 422, {
+        type: "validation_error",
+        code: "invalid_metadata",
+        title: "Invalid metadata",
+        message: "data.metadata must be a JSON object of string key-value pairs.",
+        field: "data.metadata",
+      });
+    }
+    const cleanMeta: Record<string, string> = {};
+    for (const [k, v] of Object.entries(metaObj)) {
+      if (typeof v !== "string") {
+        return duffelError(ctx, 422, {
+          type: "validation_error",
+          code: "invalid_metadata",
+          title: "Invalid metadata value",
+          message: `data.metadata.${k} must be a string.`,
+          field: `data.metadata.${k}`,
+        });
+      }
+      cleanMeta[k] = v;
+    }
+    metadata = cleanMeta;
+  }
+
   const declined =
     ctx.control.scenario === "payment-failed" ||
-    passengers.some((p) => p.email?.trim().toLowerCase() === "decline@mock.travelkit.dev");
+    validatedPassengers.some((p) => p.email?.trim().toLowerCase() === "decline@mock.travelkit.dev");
   if (declined) {
     return duffelError(ctx, 402, {
       type: "payment_error",
@@ -1081,12 +1231,12 @@ async function handleCreateOrder(ctx: DuffelCtx): Promise<Response> {
   const nowIso = new Date(ctx.nowMs).toISOString();
   const pnr = randomPnr(rng);
 
-  const storedPassengers = passengers.map((p, idx) => ({
+  const storedPassengers = validatedPassengers.map((p, idx) => ({
     id: p.id ?? offer.passengers[idx]!.id,
     type: offer.passengers[idx]!.type,
-    given_name: p.given_name!.trim(),
-    family_name: p.family_name!.trim(),
-    born_on: p.born_on!,
+    given_name: p.given_name,
+    family_name: p.family_name,
+    born_on: p.born_on,
     email: p.email ?? "passenger@example.com",
     phone_number: p.phone_number ?? "+442079460000",
     title: p.title ?? "ms",
@@ -1129,7 +1279,7 @@ async function handleCreateOrder(ctx: DuffelCtx): Promise<Response> {
           }))
         : [],
     conditions: offer.conditions,
-    metadata: payload.metadata ?? {},
+    metadata,
   };
 
   offer.consumedByOrderId = orderId;
@@ -1138,6 +1288,27 @@ async function handleCreateOrder(ctx: DuffelCtx): Promise<Response> {
   if (idempotencyKey) {
     await ctx.store.set(ctx.sessionId, `df_idem:${idempotencyKey}`, orderId, ORDER_TTL_SECONDS);
   }
+
+  await recordSessionWebhookEvent(ctx.store, ctx.sessionId, {
+    provider: "duffel",
+    eventType: "order.created",
+    resourceId: orderId,
+    nowMs: ctx.nowMs,
+    fallbackSessionId: ctx.control.sessionId ? null : "default",
+    payload: {
+      type: "order.created",
+      created_at: nowIso,
+      live_mode: false,
+      api_version: "v2",
+      data: {
+        order_id: orderId,
+        booking_reference: pnr,
+        order_type: orderType,
+        total_amount: offer.total_amount,
+        total_currency: offer.total_currency,
+      },
+    },
+  });
 
   return jsonResponse({ data: order }, { ...duffelMeta(ctx), status: 201 });
 }
@@ -1165,7 +1336,7 @@ async function handleGetOrder(ctx: DuffelCtx, orderId: string): Promise<Response
 }
 
 async function handleCreateCancellation(ctx: DuffelCtx): Promise<Response> {
-  const parsed = await readLimitedJsonBody<{ data?: { order_id?: string } }>(
+  const parsed = await readLimitedJsonBody<Record<string, unknown>>(
     ctx.request,
     MAX_REQUEST_BODY_BYTES,
   );
@@ -1185,7 +1356,8 @@ async function handleCreateCancellation(ctx: DuffelCtx): Promise<Response> {
       message: parsed.error,
     });
   }
-  const rawOrderId = parsed.data.data?.order_id;
+  const dataObj = asObject(parsed.data.data);
+  const rawOrderId = dataObj?.order_id;
   if (typeof rawOrderId !== "string" || !rawOrderId.trim()) {
     return duffelError(ctx, 422, {
       type: "validation_error",
@@ -1286,6 +1458,22 @@ async function handleConfirmCancellation(ctx: DuffelCtx, cancelId: string): Prom
       message: `Order '${cancellation.order_id}' no longer exists in this session.`,
     });
   }
+  if (order.cancelled_at) {
+    return duffelError(ctx, 409, {
+      type: "invalid_state_error",
+      code: "already_cancelled",
+      title: "Order already cancelled",
+      message: `Order '${order.id}' was already cancelled at ${order.cancelled_at}.`,
+    });
+  }
+  if (ctx.nowMs > Date.parse(cancellation.expires_at)) {
+    return duffelError(ctx, 422, {
+      type: "invalid_state_error",
+      code: "cancellation_expired",
+      title: "Order cancellation expired",
+      message: `Cancellation quote '${cancelId}' expired at ${cancellation.expires_at}. Create a new cancellation quote.`,
+    });
+  }
 
   const nowIso = new Date(ctx.nowMs).toISOString();
   cancellation.confirmed_at = nowIso;
@@ -1293,6 +1481,26 @@ async function handleConfirmCancellation(ctx: DuffelCtx, cancelId: string): Prom
 
   await ctx.store.set(ctx.sessionId, `df_cancel:${cancelId}`, cancellation, ORDER_TTL_SECONDS);
   await ctx.store.set(ctx.sessionId, `df_order:${order.id}`, order, ORDER_TTL_SECONDS);
+
+  await recordSessionWebhookEvent(ctx.store, ctx.sessionId, {
+    provider: "duffel",
+    eventType: "order.cancelled",
+    resourceId: order.id,
+    nowMs: ctx.nowMs,
+    fallbackSessionId: ctx.control.sessionId ? null : "default",
+    payload: {
+      type: "order.cancelled",
+      created_at: nowIso,
+      live_mode: false,
+      api_version: "v2",
+      data: {
+        order_id: order.id,
+        order_cancellation_id: cancelId,
+        refund_amount: cancellation.refund_amount,
+        refund_currency: cancellation.refund_currency,
+      },
+    },
+  });
 
   return jsonResponse({ data: cancellation }, duffelMeta(ctx));
 }
@@ -1307,7 +1515,7 @@ export function createDuffelHandler(options: DuffelAdapterOptions) {
       return buildPreflightResponse();
     }
 
-    const nowMs = nowFn();
+    const realNowMs = nowFn();
     const url = new URL(request.url);
     const path = normalizeDuffelPath(url.pathname);
     const control = parseMockControlHeaders(request.headers);
@@ -1347,7 +1555,14 @@ export function createDuffelHandler(options: DuffelAdapterOptions) {
     const rateLimit = await options.sessionStore.checkRateLimit(
       sessionId,
       rateLimitPerMinute,
-      nowMs,
+      realNowMs,
+    );
+    const { nowMs } = await resolveVirtualNowMs(
+      options.sessionStore,
+      sessionId,
+      realNowMs,
+      control.clockOffsetSeconds,
+      control.sessionId ? null : "default",
     );
 
     const ctx: DuffelCtx = {

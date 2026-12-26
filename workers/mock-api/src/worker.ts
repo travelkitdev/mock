@@ -8,9 +8,15 @@ import {
   normalizeIpForRateLimit,
   readLimitedBodyBytes,
   redactLogText,
+  timingSafeEqual,
   type RateLimitState,
   type SessionStore,
 } from "@travelkit/mock-core";
+import {
+  MOCK_PLATFORM_VERSION,
+  PROVIDERS_MANIFEST_COUNT,
+  PROVIDERS_MANIFEST_DIGEST,
+} from "./release-meta.generated.js";
 import { BookingSessionDO, DurableObjectSessionStore, type RateLimitBinding } from "./session-do.js";
 
 export { BookingSessionDO };
@@ -29,6 +35,13 @@ export interface MockWorkerEnv {
   MOCK_SESSION_LIMITER?: RateLimitBinding;
   MOCK_ANALYTICS?: AnalyticsEngineDataset;
   SESSION_HASH_SECRET?: string;
+  BUILD_SHA?: string;
+  BUILD_TIMESTAMP?: string;
+  CF_VERSION_METADATA?: {
+    id?: string;
+    tag?: string;
+    timestamp?: string;
+  };
 }
 
 type AnalyticsProvider =
@@ -119,6 +132,12 @@ const KNOWN_STATIC_SEGMENTS: ReadonlySet<string> = new Set([
   "copy.js",
   "_endpoints",
   "_webhooks",
+  "_control",
+  "advance-time",
+  "reset-time",
+  "clock",
+  "webhooks",
+  "flush-expirations",
   "events",
   "preview",
   // Versions & namespaces
@@ -225,8 +244,8 @@ function classifyAnalyticsProvider(segments: readonly string[]): AnalyticsProvid
   if (segments.length === 2 && second === "_endpoints") {
     return "discovery";
   }
-  if (first === "_webhooks") {
-    return "webhooks";
+  if (first === "_webhooks" || first === "_control") {
+    return first === "_webhooks" ? "webhooks" : "discovery";
   }
   if (KNOWN_PROVIDER_SEGMENTS.has(first)) {
     return first as AnalyticsProvider;
@@ -409,6 +428,10 @@ const MAX_SESSIONS_PER_IP_PER_MINUTE = 20;
 const IP_WINDOW_MS = 60_000;
 const MAX_IP_BUCKETS = 5_000;
 const SESSION_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
+const ANON_COOKIE_NAME = "tk_mock_session";
+const ANON_COOKIE_MAX_AGE_SECONDS = 3600;
+const ANON_COOKIE_ID_RE = /^anon-[a-zA-Z0-9-]{8,48}$/;
+const LOCAL_DEV_COOKIE_FALLBACK_SECRET = "travelkit-local-cookie-dev-secret-v1";
 const ipBuckets = new Map<string, { count: number; sessions: Set<string>; resetAt: number }>();
 
 const textEncoder = new TextEncoder();
@@ -459,6 +482,56 @@ async function hashIp(ip: string, secret?: string): Promise<string> {
   return bytesToHex(new Uint8Array(sig)).slice(0, 24);
 }
 
+async function signCookieSessionId(sessionId: string, secret?: string): Promise<string> {
+  const key = await getSessionHmacKey(secret);
+  const sig = await crypto.subtle.sign("HMAC", key, textEncoder.encode(`cookie:${sessionId}`));
+  return `${sessionId}.${bytesToHex(new Uint8Array(sig)).slice(0, 32)}`;
+}
+
+function extractCookieValue(cookieHeader: string | null, name: string): string | null {
+  if (!cookieHeader) return null;
+  const parts = cookieHeader.split(";");
+  for (const part of parts) {
+    const eqIdx = part.indexOf("=");
+    if (eqIdx <= 0) continue;
+    const k = part.slice(0, eqIdx).trim();
+    if (k === name) {
+      return part.slice(eqIdx + 1).trim();
+    }
+  }
+  return null;
+}
+
+async function verifySignedCookieSession(
+  rawCookieVal: string,
+  secret?: string,
+): Promise<string | null> {
+  const dotIdx = rawCookieVal.lastIndexOf(".");
+  if (dotIdx <= 0 || dotIdx === rawCookieVal.length - 1) return null;
+  const sessionId = rawCookieVal.slice(0, dotIdx);
+  const providedSig = rawCookieVal.slice(dotIdx + 1).toLowerCase();
+  if (!ANON_COOKIE_ID_RE.test(sessionId) || !/^[a-f0-9]{32}$/.test(providedSig)) {
+    return null;
+  }
+  const key = await getSessionHmacKey(secret);
+  const sig = await crypto.subtle.sign("HMAC", key, textEncoder.encode(`cookie:${sessionId}`));
+  const expectedSig = bytesToHex(new Uint8Array(sig)).slice(0, 32);
+  return timingSafeEqual(providedSig, expectedSig) ? sessionId : null;
+}
+
+function isCookieCapableClient(request: Request): boolean {
+  if (request.headers.has("Cookie")) return true;
+  if (request.headers.has("Sec-Fetch-Mode") || request.headers.has("Sec-Fetch-Site")) return true;
+  if (request.headers.has("Origin")) return true;
+  const accept = (request.headers.get("Accept") ?? "").toLowerCase();
+  if (accept.includes("text/html")) return true;
+  const ua = request.headers.get("User-Agent") ?? "";
+  if (/Mozilla\/5\.0/i.test(ua) && !/\b(?:curl|wget|httpie|bot|crawler|spider|slackbot|twitterbot|linkedinbot|discordbot)\b/i.test(ua)) {
+    return true;
+  }
+  return false;
+}
+
 class NamespacedSessionStore implements SessionStore {
   constructor(
     private readonly inner: SessionStore,
@@ -478,8 +551,32 @@ class NamespacedSessionStore implements SessionStore {
     return this.inner.set<T>(this.qualify(sessionId), key, value, ttlSeconds);
   }
 
+  setIfAbsent<T>(sessionId: string, key: string, value: T, ttlSeconds: number): Promise<boolean> {
+    return this.inner.setIfAbsent<T>(this.qualify(sessionId), key, value, ttlSeconds);
+  }
+
   delete(sessionId: string, key: string): Promise<void> {
     return this.inner.delete(this.qualify(sessionId), key);
+  }
+
+  listKeys(sessionId: string, prefix?: string): Promise<string[]> {
+    if (!this.inner.listKeys) return Promise.resolve([]);
+    return this.inner.listKeys(this.qualify(sessionId), prefix);
+  }
+
+  getClockOffsetMs(sessionId: string): Promise<number> {
+    if (!this.inner.getClockOffsetMs) return Promise.resolve(0);
+    return this.inner.getClockOffsetMs(this.qualify(sessionId));
+  }
+
+  setClockOffsetMs(sessionId: string, offsetMs: number): Promise<number> {
+    if (!this.inner.setClockOffsetMs) return Promise.resolve(0);
+    return this.inner.setClockOffsetMs(this.qualify(sessionId), offsetMs);
+  }
+
+  advanceClockMs(sessionId: string, deltaMs: number): Promise<number> {
+    if (!this.inner.advanceClockMs) return Promise.resolve(0);
+    return this.inner.advanceClockMs(this.qualify(sessionId), deltaMs);
   }
 
   checkRateLimit(
@@ -555,18 +652,51 @@ async function executeWorkerRequest(
           { status: 400 },
         );
       }
-      if (/^ip-/i.test(rawSessionHeader)) {
+      if (/^(?:ip|anon)-/i.test(rawSessionHeader)) {
         return jsonResponse(
           {
             type: "invalid_session_id",
-            message: "X-TravelKit-Session cannot use the reserved 'ip-' prefix.",
+            message: "X-TravelKit-Session cannot use the reserved 'ip-' or 'anon-' prefixes.",
           },
           { status: 400 },
         );
       }
     }
 
-    if (rateLimitIp && request.method !== "OPTIONS") {
+    // Resolve signed anonymous cookie session when X-TravelKit-Session is absent.
+    // Browser / cookie-capable clients behind shared NAT each receive an isolated signed
+    // `tk_mock_session` cookie (u:anon-<uuid>), while stateless non-cookie clients fall back
+    // to HMAC-IP isolation (ip:<hash>).
+    const isOptions = request.method === "OPTIONS";
+    const cookieSecret = rateLimitIp
+      ? env.SESSION_HASH_SECRET
+      : (env.SESSION_HASH_SECRET?.trim() || LOCAL_DEV_COOKIE_FALLBACK_SECRET);
+    let cookieSessionId: string | null = null;
+    let issuedSetCookie: string | null = null;
+    let sessionSource: "header" | "cookie" | "cookie-issued" | "ip-fallback" | null = rawSessionHeader
+      ? "header"
+      : null;
+
+    if (!rawSessionHeader && !isOptions) {
+      const rawCookieVal = extractCookieValue(request.headers.get("Cookie"), ANON_COOKIE_NAME);
+      if (rawCookieVal) {
+        cookieSessionId = await verifySignedCookieSession(rawCookieVal, cookieSecret);
+        if (cookieSessionId) {
+          sessionSource = "cookie";
+        }
+      }
+      if (!cookieSessionId && isCookieCapableClient(request)) {
+        const freshAnonId = `anon-${crypto.randomUUID()}`;
+        const signedVal = await signCookieSessionId(freshAnonId, cookieSecret);
+        cookieSessionId = freshAnonId;
+        issuedSetCookie = `${ANON_COOKIE_NAME}=${signedVal}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${ANON_COOKIE_MAX_AGE_SECONDS}`;
+        sessionSource = "cookie-issued";
+      }
+    }
+
+    const cardinalitySessionId = rawSessionHeader ?? cookieSessionId;
+
+    if (rateLimitIp && !isOptions) {
       // 1. Cloudflare edge-level Rate Limiting binding (distributed across isolates in the PoP)
       if (env.MOCK_IP_LIMITER) {
         const edgeRl = await env.MOCK_IP_LIMITER.limit({ key: `ip:${rateLimitIp}` });
@@ -585,7 +715,7 @@ async function executeWorkerRequest(
       }
 
       // 2. Session cardinality & isolate fallback guard (IPv6 normalized to /64)
-      const rl = checkIpLimits(rateLimitIp, rawSessionHeader, nowMs);
+      const rl = checkIpLimits(rateLimitIp, cardinalitySessionId, nowMs);
       if (!rl.allowed) {
         if (rl.reason === "session_cardinality") {
           return jsonResponse(
@@ -632,31 +762,31 @@ async function executeWorkerRequest(
       }
     }
 
-    // Isolate anonymous visitors using shared demo credentials by deriving an HMAC-SHA256
-    // IP-scoped session whenever CF-Connecting-IP is present and X-TravelKit-Session is absent.
-    // Client-supplied sessions ("u:") and IP-derived anonymous sessions ("ip:") live in disjoint
-    // internal storage namespaces (using ':', which SESSION_ID_RE rejects on user headers).
-    // When CF-Connecting-IP and X-TravelKit-Session are both absent (e.g. local unit tests),
-    // the base store is passed through directly.
+    // Isolate anonymous visitors using shared demo credentials:
+    // - Explicit X-TravelKit-Session or signed tk_mock_session cookie -> "u:" namespace.
+    // - Stateless non-cookie requests with CF-Connecting-IP -> HMAC-SHA256 /64 IP-scoped "ip:" namespace.
+    // - Local unit tests without CF-Connecting-IP, header, or cookie -> base store pass-through.
     const baseStore = options?.sessionStore ?? resolveStore(env);
     let store: SessionStore = baseStore;
-    let anonIpHash: string | null = null;
+    let derivedSessionHeader: string | null = null;
 
     if (rawSessionHeader) {
       store = new NamespacedSessionStore(baseStore, "u");
-    } else if (rateLimitIp) {
-      // Hash the /64-normalized IP (IPv4 unchanged, IPv4-mapped collapsed to IPv4, IPv6 -> /64)
-      // so rotating IPv6 interface identifiers within a /64 cannot evade anonymous session
-      // isolation or per-session rate limits.
-      anonIpHash = await hashIp(rateLimitIp, env.SESSION_HASH_SECRET);
+    } else if (cookieSessionId) {
+      store = new NamespacedSessionStore(baseStore, "u", cookieSessionId);
+      derivedSessionHeader = cookieSessionId;
+    } else if (rateLimitIp && !isOptions) {
+      const anonIpHash = await hashIp(rateLimitIp, env.SESSION_HASH_SECRET);
       store = new NamespacedSessionStore(baseStore, "ip", anonIpHash);
+      derivedSessionHeader = `ip-${anonIpHash}`;
+      sessionSource = "ip-fallback";
     }
 
     let scopedRequest = request;
-    if (hasBodyMethod || anonIpHash) {
+    if (hasBodyMethod || derivedSessionHeader) {
       const headers = new Headers(request.headers);
-      if (anonIpHash) {
-        headers.set("X-TravelKit-Session", `ip-${anonIpHash}`);
+      if (derivedSessionHeader) {
+        headers.set("X-TravelKit-Session", derivedSessionHeader);
       }
       scopedRequest = new Request(
         request.url,
@@ -666,13 +796,45 @@ async function executeWorkerRequest(
       );
     }
 
+    const releaseAttestation = {
+      version: MOCK_PLATFORM_VERSION,
+      buildSha: env.BUILD_SHA?.trim() || env.CF_VERSION_METADATA?.id?.trim() || "dev",
+      buildTimestamp:
+        env.BUILD_TIMESTAMP?.trim() || env.CF_VERSION_METADATA?.timestamp?.trim() || null,
+      providerCount: PROVIDERS_MANIFEST_COUNT,
+      providersManifestDigest: PROVIDERS_MANIFEST_DIGEST,
+    };
+
     const handler = createUnifiedMockHandler({
       sessionStore: store,
       rateLimitPerMinute: 120,
       now: options?.now,
       baseOrigin: "https://mock.travelkit.dev",
+      releaseAttestation,
     });
-    return await handler(scopedRequest);
+    const response = await handler(scopedRequest);
+
+    if (!isOptions && (issuedSetCookie || sessionSource)) {
+      const outHeaders = new Headers(response.headers);
+      if (issuedSetCookie) {
+        outHeaders.append("Set-Cookie", issuedSetCookie);
+      }
+      if (sessionSource) {
+        outHeaders.set("X-TravelKit-Session-Source", sessionSource);
+      }
+      if (sessionSource === "ip-fallback") {
+        outHeaders.set(
+          "X-TravelKit-Session-Hint",
+          "Pass X-TravelKit-Session header or accept tk_mock_session cookie to isolate concurrent clients behind shared NAT.",
+        );
+      }
+      return new Response(response.body, {
+        status: response.status,
+        statusText: response.statusText,
+        headers: outHeaders,
+      });
+    }
+    return response;
   } catch (err) {
     if (err instanceof MissingSessionHashSecretError) {
       return jsonResponse(

@@ -74,7 +74,12 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: pnpm exec wrangler deploy --message "deploy.yml run $GITHUB_RUN_ID at ${GITHUB_SHA::12}"
+        run: |
+          BUILD_TIMESTAMP="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          pnpm exec wrangler deploy \
+            --var "BUILD_SHA:${{ github.sha }}" \
+            --var "BUILD_TIMESTAMP:${BUILD_TIMESTAMP}" \
+            --message "deploy.yml run $GITHUB_RUN_ID at ${GITHUB_SHA::12}"
 
       - name: Sync SESSION_HASH_SECRET to Worker (when provided)
         working-directory: workers/mock-api
@@ -92,9 +97,12 @@ jobs:
           fi
 
       - name: Post-deploy HTTP smoke check
+        env:
+          EXPECTED_BUILD_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           node --input-type=module -e '
+            import { createHash } from "node:crypto";
             import { readFileSync } from "node:fs";
             const ORIGIN = "https://mock.travelkit.dev";
             const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -118,20 +126,30 @@ jobs:
               return res;
             }
 
-            // Single source of truth: read expected provider count from providers.json (never hardcoded).
-            const manifest = JSON.parse(readFileSync("providers.json", "utf8"));
+            // Single source of truth: read expected provider count and digest from providers.json.
+            const manifestBytes = readFileSync("providers.json");
+            const manifest = JSON.parse(manifestBytes.toString("utf8"));
             const EXPECTED_PROVIDER_COUNT = manifest.providers.length;
+            const EXPECTED_MANIFEST_DIGEST = createHash("sha256").update(manifestBytes).digest("hex");
+            const EXPECTED_BUILD_SHA = process.env.EXPECTED_BUILD_SHA;
 
-            // 1. /health
+            // 1. /health (including release attestation)
             await verifyWithRetry("/health", async () => {
               const healthRes = await getOk(`${ORIGIN}/health`);
               const health = await healthRes.json();
               if (
                 health?.status !== "ok" ||
                 !Array.isArray(health?.providers) ||
-                health.providers.length !== EXPECTED_PROVIDER_COUNT
+                health.providers.length !== EXPECTED_PROVIDER_COUNT ||
+                health.providerCount !== EXPECTED_PROVIDER_COUNT ||
+                health.buildSha !== EXPECTED_BUILD_SHA ||
+                typeof health.version !== "string" ||
+                !health.version ||
+                health.providersManifestDigest !== EXPECTED_MANIFEST_DIGEST
               ) {
-                throw new Error(`Unexpected /health payload (expected ${EXPECTED_PROVIDER_COUNT} providers): ${JSON.stringify(health)}`);
+                throw new Error(
+                  `Unexpected /health payload (expected ${EXPECTED_PROVIDER_COUNT} providers, buildSha=${EXPECTED_BUILD_SHA}, digest=${EXPECTED_MANIFEST_DIGEST}): ${JSON.stringify(health)}`,
+                );
               }
             });
 

@@ -323,10 +323,15 @@ export const OPENAPI_COMPONENTS_SCHEMAS: Readonly<Record<string, OpenApiSchemaOb
 
   HealthStatus: {
     type: "object",
-    required: ["status", "service", "providers", "webhooks", "timestamp"],
+    required: ["status", "service", "providerCount", "providers", "webhooks", "timestamp"],
     properties: {
       status: { type: "string", enum: ["ok"] },
       service: { type: "string", example: "travelkit-mock-api" },
+      version: { type: "string", example: "0.2.1" },
+      buildSha: { type: "string", example: "dev" },
+      buildTimestamp: { type: ["string", "null"], format: "date-time", example: null },
+      providerCount: { type: "integer", example: 13 },
+      providersManifestDigest: { type: "string", example: "d27867449b578bf4dbcc8d43dcb6cabaad6334701cae6a6e1062f64cfc647f51" },
       providers: { type: "array", items: { type: "string" } },
       webhooks: { type: "boolean", example: true },
       timestamp: { type: "string", format: "date-time" },
@@ -334,7 +339,12 @@ export const OPENAPI_COMPONENTS_SCHEMAS: Readonly<Record<string, OpenApiSchemaOb
     example: {
       status: "ok",
       service: "travelkit-mock-api",
-      providers: ["expedia-rapid", "duffel", "hotelbeds", "booking-com", "getyourguide", "apaleo", "airwallex", "rail-europe", "avis-budget"],
+      version: "0.2.1",
+      buildSha: "dev",
+      buildTimestamp: null,
+      providerCount: 13,
+      providersManifestDigest: "d27867449b578bf4dbcc8d43dcb6cabaad6334701cae6a6e1062f64cfc647f51",
+      providers: ["expedia-rapid", "duffel", "hotelbeds", "booking-com", "getyourguide", "apaleo", "airwallex", "rail-europe", "avis-budget", "amadeus-self-service", "octo", "ratehawk", "airalo"],
       webhooks: true,
       timestamp: "2027-01-15T12:00:00.000Z",
     },

@@ -1,7 +1,9 @@
 import {
+  MAX_CLOCK_OFFSET_MS,
   MAX_STORAGE_KEY_BYTES,
   MAX_STORAGE_VALUE_BYTES,
   StorageValueTooLargeError,
+  clampClockOffsetMs,
   validateStorageValue,
   type RateLimitState,
   type SessionStore,
@@ -12,6 +14,7 @@ export { MAX_STORAGE_VALUE_BYTES };
 const SESSION_INACTIVITY_TTL_MS = 30 * 60 * 1000;
 const ALARM_REFRESH_INTERVAL_MS = 5 * 60 * 1000;
 const MAX_KEYS_PER_SESSION = 200;
+const CLOCK_OFFSET_DO_KEY = "meta:clockOffsetMs";
 const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
 const textEncoder = new TextEncoder();
 
@@ -51,16 +54,22 @@ interface RateBucket {
 type DoRpcRequest =
   | { op: "get"; key: string }
   | { op: "set"; key: string; value: unknown; ttlSeconds: number }
-  | { op: "delete"; key: string };
+  | { op: "setIfAbsent"; key: string; value: unknown; ttlSeconds: number }
+  | { op: "delete"; key: string }
+  | { op: "listKeys"; prefix?: string }
+  | { op: "getClock" }
+  | { op: "setClock"; offsetMs: number }
+  | { op: "advanceClock"; deltaMs: number };
 
 /**
  * Cloudflare Durable Object providing isolated, TTL-bounded session state
- * (price-check tokens, booking tokens, itineraries, idempotency refs)
+ * (price-check tokens, booking tokens, itineraries, idempotency refs, virtual clock)
  * for stateful travel API flows on mock.travelkit.dev.
  */
 export class BookingSessionDO implements DurableObject {
   private readonly state: DurableObjectState;
   private knownKeys: Set<string> | null = null;
+  private readonly pendingSetIfAbsentKeys = new Set<string>();
   private lastAlarmSetMs = 0;
 
   constructor(state: DurableObjectState) {
@@ -73,8 +82,37 @@ export class BookingSessionDO implements DurableObject {
     await this.state.storage.setAlarm(nowMs + SESSION_INACTIVITY_TTL_MS);
   }
 
+  private async ensureKeyCapacity(storageKey: string, nowMs: number): Promise<void> {
+    if (this.knownKeys === null) {
+      const existing = await this.state.storage.list<StoredRecord>({ prefix: "kv:" });
+      this.knownKeys = new Set(existing.keys());
+    }
+    if (!this.knownKeys.has(storageKey) && this.knownKeys.size >= MAX_KEYS_PER_SESSION) {
+      const existingKeys = await this.state.storage.list<StoredRecord>({ prefix: "kv:" });
+      this.knownKeys = new Set(existingKeys.keys());
+      let oldestKey: string | null = null;
+      let oldestExp = Number.POSITIVE_INFINITY;
+      let deletedCount = 0;
+      for (const [k, v] of existingKeys.entries()) {
+        if (v.expiresAtMs <= nowMs) {
+          await this.state.storage.delete(k);
+          this.knownKeys.delete(k);
+          deletedCount += 1;
+        } else if (v.expiresAtMs < oldestExp) {
+          oldestExp = v.expiresAtMs;
+          oldestKey = k;
+        }
+      }
+      if (existingKeys.size - deletedCount >= MAX_KEYS_PER_SESSION && oldestKey) {
+        await this.state.storage.delete(oldestKey);
+        this.knownKeys.delete(oldestKey);
+      }
+    }
+  }
+
   async alarm(): Promise<void> {
     this.knownKeys = null;
+    this.pendingSetIfAbsentKeys.clear();
     this.lastAlarmSetMs = 0;
     await this.state.storage.deleteAll();
   }
@@ -124,39 +162,54 @@ export class BookingSessionDO implements DurableObject {
         return Response.json({ error: valueCheck.error }, { status: valueCheck.status });
       }
       const storageKey = keyCheck.storageKey;
-      if (this.knownKeys === null) {
-        const existing = await this.state.storage.list<StoredRecord>({ prefix: "kv:" });
-        this.knownKeys = new Set(existing.keys());
-      }
-      if (!this.knownKeys.has(storageKey) && this.knownKeys.size >= MAX_KEYS_PER_SESSION) {
-        const existingKeys = await this.state.storage.list<StoredRecord>({ prefix: "kv:" });
-        this.knownKeys = new Set(existingKeys.keys());
-        let oldestKey: string | null = null;
-        let oldestExp = Number.POSITIVE_INFINITY;
-        let deletedCount = 0;
-        for (const [k, v] of existingKeys.entries()) {
-          if (v.expiresAtMs <= nowMs) {
-            await this.state.storage.delete(k);
-            this.knownKeys.delete(k);
-            deletedCount += 1;
-          } else if (v.expiresAtMs < oldestExp) {
-            oldestExp = v.expiresAtMs;
-            oldestKey = k;
-          }
-        }
-        if (existingKeys.size - deletedCount >= MAX_KEYS_PER_SESSION && oldestKey) {
-          await this.state.storage.delete(oldestKey);
-          this.knownKeys.delete(oldestKey);
-        }
-      }
+      await this.ensureKeyCapacity(storageKey, nowMs);
 
       await this.state.storage.put<StoredRecord>(storageKey, {
         value: payload.value,
         expiresAtMs: nowMs + payload.ttlSeconds * 1000,
       });
-      this.knownKeys.add(storageKey);
+      this.knownKeys!.add(storageKey);
       await this.touchAlarm(nowMs);
       return Response.json({ ok: true });
+    }
+
+    if (payload.op === "setIfAbsent") {
+      const keyCheck = buildValidatedStorageKey(payload.key);
+      if (!keyCheck.ok) {
+        return Response.json({ error: keyCheck.error }, { status: 400 });
+      }
+      if (typeof payload.ttlSeconds !== "number" || !Number.isFinite(payload.ttlSeconds)) {
+        return Response.json({ error: "ttlSeconds must be a finite number." }, { status: 400 });
+      }
+      const valueCheck = validateStorageValue(payload.value);
+      if (!valueCheck.ok) {
+        return Response.json({ error: valueCheck.error }, { status: valueCheck.status });
+      }
+      const storageKey = keyCheck.storageKey;
+
+      // Synchronous claim check before any storage await guarantees zero race across
+      // concurrent DO RPC requests without sharing Promises/I/O objects across requests.
+      if (this.pendingSetIfAbsentKeys.has(storageKey)) {
+        return Response.json({ inserted: false });
+      }
+      this.pendingSetIfAbsentKeys.add(storageKey);
+      try {
+        const existing = await this.state.storage.get<StoredRecord>(storageKey);
+        if (existing && existing.expiresAtMs > nowMs) {
+          await this.touchAlarm(nowMs);
+          return Response.json({ inserted: false });
+        }
+        await this.ensureKeyCapacity(storageKey, nowMs);
+        await this.state.storage.put<StoredRecord>(storageKey, {
+          value: payload.value,
+          expiresAtMs: nowMs + payload.ttlSeconds * 1000,
+        });
+        this.knownKeys!.add(storageKey);
+        await this.touchAlarm(nowMs);
+        return Response.json({ inserted: true });
+      } finally {
+        this.pendingSetIfAbsentKeys.delete(storageKey);
+      }
     }
 
     if (payload.op === "delete") {
@@ -167,6 +220,63 @@ export class BookingSessionDO implements DurableObject {
       await this.state.storage.delete(keyCheck.storageKey);
       this.knownKeys?.delete(keyCheck.storageKey);
       return Response.json({ ok: true });
+    }
+
+    if (payload.op === "listKeys") {
+      const rawPrefix = payload.prefix ?? "";
+      if (typeof rawPrefix !== "string" || CONTROL_CHAR_RE.test(rawPrefix)) {
+        return Response.json({ error: "Invalid key prefix." }, { status: 400 });
+      }
+      const fullPrefix = `kv:${rawPrefix}`;
+      const entries = await this.state.storage.list<StoredRecord>({ prefix: fullPrefix });
+      const keys: string[] = [];
+      for (const [k, rec] of entries.entries()) {
+        if (rec.expiresAtMs <= nowMs) {
+          await this.state.storage.delete(k);
+          this.knownKeys?.delete(k);
+        } else {
+          keys.push(k.slice(3));
+        }
+      }
+      return Response.json({ keys });
+    }
+
+    if (payload.op === "getClock") {
+      const stored = await this.state.storage.get<number>(CLOCK_OFFSET_DO_KEY);
+      const offsetMs = typeof stored === "number" ? clampClockOffsetMs(stored) : 0;
+      return Response.json({ offsetMs });
+    }
+
+    if (payload.op === "setClock") {
+      if (typeof payload.offsetMs !== "number" || !Number.isFinite(payload.offsetMs)) {
+        return Response.json({ error: "offsetMs must be a finite number." }, { status: 400 });
+      }
+      const offsetMs = clampClockOffsetMs(payload.offsetMs);
+      if (offsetMs === 0) {
+        await this.state.storage.delete(CLOCK_OFFSET_DO_KEY);
+      } else {
+        await this.state.storage.put<number>(CLOCK_OFFSET_DO_KEY, offsetMs);
+        await this.touchAlarm(nowMs);
+      }
+      return Response.json({ offsetMs });
+    }
+
+    if (payload.op === "advanceClock") {
+      if (
+        typeof payload.deltaMs !== "number" ||
+        !Number.isFinite(payload.deltaMs) ||
+        payload.deltaMs < 0
+      ) {
+        return Response.json({ error: "deltaMs must be a non-negative finite number." }, { status: 400 });
+      }
+      const stored = await this.state.storage.get<number>(CLOCK_OFFSET_DO_KEY);
+      const current = typeof stored === "number" ? clampClockOffsetMs(stored) : 0;
+      const offsetMs = Math.min(MAX_CLOCK_OFFSET_MS, current + Math.trunc(payload.deltaMs));
+      if (offsetMs > 0) {
+        await this.state.storage.put<number>(CLOCK_OFFSET_DO_KEY, offsetMs);
+        await this.touchAlarm(nowMs);
+      }
+      return Response.json({ offsetMs });
     }
 
     return new Response("Unknown DO op", { status: 400 });
@@ -230,6 +340,36 @@ export class DurableObjectSessionStore implements SessionStore {
     }
   }
 
+  async setIfAbsent<T>(
+    sessionId: string,
+    key: string,
+    value: T,
+    ttlSeconds: number,
+  ): Promise<boolean> {
+    this.assertValidKey(key);
+    const valueCheck = validateStorageValue(value);
+    if (!valueCheck.ok) {
+      if (valueCheck.status === 413) {
+        throw new StorageValueTooLargeError(valueCheck.error);
+      }
+      throw new RangeError(valueCheck.error);
+    }
+    const res = await this.stubFor(sessionId).fetch("https://session.internal/rpc", {
+      method: "POST",
+      body: JSON.stringify({ op: "setIfAbsent", key, value, ttlSeconds } satisfies DoRpcRequest),
+    });
+    if (res.status === 413) {
+      throw new StorageValueTooLargeError(
+        `Storage value exceeds ${MAX_STORAGE_VALUE_BYTES}-byte UTF-8 limit.`,
+      );
+    }
+    if (!res.ok) {
+      throw new Error(`BookingSessionDO setIfAbsent RPC failed with HTTP ${res.status}`);
+    }
+    const data = (await res.json()) as { inserted: boolean };
+    return Boolean(data.inserted);
+  }
+
   async delete(sessionId: string, key: string): Promise<void> {
     this.assertValidKey(key);
     const res = await this.stubFor(sessionId).fetch("https://session.internal/rpc", {
@@ -239,6 +379,54 @@ export class DurableObjectSessionStore implements SessionStore {
     if (!res.ok) {
       throw new Error(`BookingSessionDO delete RPC failed with HTTP ${res.status}`);
     }
+  }
+
+  async listKeys(sessionId: string, prefix: string = ""): Promise<string[]> {
+    const res = await this.stubFor(sessionId).fetch("https://session.internal/rpc", {
+      method: "POST",
+      body: JSON.stringify({ op: "listKeys", prefix } satisfies DoRpcRequest),
+    });
+    if (!res.ok) {
+      throw new Error(`BookingSessionDO listKeys RPC failed with HTTP ${res.status}`);
+    }
+    const data = (await res.json()) as { keys: string[] };
+    return Array.isArray(data.keys) ? data.keys : [];
+  }
+
+  async getClockOffsetMs(sessionId: string): Promise<number> {
+    const res = await this.stubFor(sessionId).fetch("https://session.internal/rpc", {
+      method: "POST",
+      body: JSON.stringify({ op: "getClock" } satisfies DoRpcRequest),
+    });
+    if (!res.ok) {
+      throw new Error(`BookingSessionDO getClock RPC failed with HTTP ${res.status}`);
+    }
+    const data = (await res.json()) as { offsetMs: number };
+    return typeof data.offsetMs === "number" ? clampClockOffsetMs(data.offsetMs) : 0;
+  }
+
+  async setClockOffsetMs(sessionId: string, offsetMs: number): Promise<number> {
+    const res = await this.stubFor(sessionId).fetch("https://session.internal/rpc", {
+      method: "POST",
+      body: JSON.stringify({ op: "setClock", offsetMs } satisfies DoRpcRequest),
+    });
+    if (!res.ok) {
+      throw new Error(`BookingSessionDO setClock RPC failed with HTTP ${res.status}`);
+    }
+    const data = (await res.json()) as { offsetMs: number };
+    return typeof data.offsetMs === "number" ? clampClockOffsetMs(data.offsetMs) : 0;
+  }
+
+  async advanceClockMs(sessionId: string, deltaMs: number): Promise<number> {
+    const res = await this.stubFor(sessionId).fetch("https://session.internal/rpc", {
+      method: "POST",
+      body: JSON.stringify({ op: "advanceClock", deltaMs } satisfies DoRpcRequest),
+    });
+    if (!res.ok) {
+      throw new Error(`BookingSessionDO advanceClock RPC failed with HTTP ${res.status}`);
+    }
+    const data = (await res.json()) as { offsetMs: number };
+    return typeof data.offsetMs === "number" ? clampClockOffsetMs(data.offsetMs) : 0;
   }
 
   async checkRateLimit(

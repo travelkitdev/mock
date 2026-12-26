@@ -6,10 +6,17 @@ import {
   DEFAULT_TIMEOUT_SCENARIO_DELAY_MS,
   InMemorySessionStore,
   KNOWN_SCENARIOS,
+  MAX_CLOCK_OFFSET_SECONDS,
   MAX_IDEMPOTENCY_KEY_LENGTH,
   MAX_STORAGE_KEY_BYTES,
   MAX_STORAGE_VALUE_BYTES,
   StorageValueTooLargeError,
+  asArray,
+  asFiniteNumber,
+  asNonEmptyString,
+  asObject,
+  asOptionalString,
+  asPositiveInt,
   computeTimeoutExtraDelayMs,
   createPrng,
   diffNights,
@@ -22,8 +29,10 @@ import {
   normalizeIpForRateLimit,
   parseIsoDurationMinutes,
   parseMockControlHeaders,
+  readFlexibleBody,
   readLimitedBody,
   readLimitedJsonBody,
+  resolveVirtualNowMs,
   safeDecodePathSegment,
   sha512Hex,
   timingSafeEqual,
@@ -299,4 +308,85 @@ test("IANA timezone wall-clock conversion handles DST and overnight rollovers cl
   assert.equal(formatIsoDurationMinutes(45), "PT45M");
   assert.equal(parseIsoDurationMinutes("PT4H5M"), 245);
   assert.equal(parseIsoDurationMinutes("PT7H10M"), 430);
+});
+
+test("InMemorySessionStore setIfAbsent serializes parallel calls atomically and supports listKeys + virtual clock", async () => {
+  const store = new InMemorySessionStore();
+
+  const results = await Promise.all([
+    store.setIfAbsent("s1", "lock:1", { owner: "a" }, 60),
+    store.setIfAbsent("s1", "lock:1", { owner: "b" }, 60),
+    store.setIfAbsent("s1", "lock:1", { owner: "c" }, 60),
+  ]);
+  assert.equal(results.filter(Boolean).length, 1);
+  assert.deepEqual(await store.get("s1", "lock:1"), { owner: "a" });
+
+  // Expired key can be re-claimed via setIfAbsent
+  await store.set("s1", "exp:1", "old", -1);
+  assert.equal(await store.setIfAbsent("s1", "exp:1", "new", 60), true);
+  assert.equal(await store.get("s1", "exp:1"), "new");
+
+  // listKeys filters by prefix
+  const lockKeys = await store.listKeys("s1", "lock:");
+  assert.deepEqual(lockKeys, ["lock:1"]);
+
+  // Virtual clock advances and clamps safely to 365 days
+  assert.equal(await store.getClockOffsetMs("s1"), 0);
+  await store.advanceClockMs("s1", 3_600_000);
+  const resolved = await resolveVirtualNowMs(store, "s1", 1_000_000_000_000, 600);
+  assert.equal(resolved.sessionOffsetMs, 3_600_000);
+  assert.equal(resolved.headerOffsetMs, 600_000);
+  assert.equal(resolved.nowMs, 1_000_004_200_000);
+
+  const clamped = await store.advanceClockMs("s1", MAX_CLOCK_OFFSET_SECONDS * 2000);
+  assert.equal(clamped, MAX_CLOCK_OFFSET_SECONDS * 1000);
+  assert.equal(await store.setClockOffsetMs("s1", 0), 0);
+});
+
+test("readFlexibleBody supports JSON, urlencoded, and multipart/form-data with strict size bounds, and type helpers guard inputs", async () => {
+  const fd = new FormData();
+  fd.set("package_id", "moshi-moshi-7days-1gb");
+  fd.set("quantity", "2");
+  const mpRes = await readFlexibleBody(
+    new Request("https://mock.travelkit.dev/airalo/v2/orders", { method: "POST", body: fd }),
+  );
+  assert.equal(mpRes.ok, true);
+  assert.equal(mpRes.format, "multipart");
+  assert.equal(mpRes.data.package_id, "moshi-moshi-7days-1gb");
+  assert.equal(mpRes.data.quantity, "2");
+
+  const formRes = await readFlexibleBody(
+    new Request("https://mock.travelkit.dev/airalo/v2/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: "grant_type=client_credentials&client_id=tk_test",
+    }),
+  );
+  assert.equal(formRes.ok, true);
+  assert.equal(formRes.format, "urlencoded");
+  assert.equal(formRes.data.client_id, "tk_test");
+
+  const bigFd = new FormData();
+  bigFd.set("blob", "a".repeat(2048));
+  const overRes = await readFlexibleBody(
+    new Request("https://mock.travelkit.dev/airalo/v2/orders", { method: "POST", body: bigFd }),
+    512,
+  );
+  assert.equal(overRes.ok, false);
+  assert.equal(overRes.status, 413);
+
+  assert.deepEqual(asObject({ a: 1 }), { a: 1 });
+  assert.equal(asObject([1]), null);
+  assert.equal(asObject(null), null);
+  assert.deepEqual(asArray([1, 2]), [1, 2]);
+  assert.equal(asArray({}), null);
+  assert.equal(asNonEmptyString(" hi "), "hi");
+  assert.equal(asNonEmptyString(123), null);
+  assert.deepEqual(asOptionalString(undefined), { ok: true, value: undefined });
+  assert.deepEqual(asOptionalString(123), { ok: false });
+  assert.equal(asFiniteNumber(42.5), 42.5);
+  assert.equal(asFiniteNumber(Number.NaN), null);
+  assert.equal(asPositiveInt(3, 10), 3);
+  assert.equal(asPositiveInt(0, 10), null);
+  assert.equal(asPositiveInt("3", 10), null);
 });

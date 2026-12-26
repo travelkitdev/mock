@@ -13,7 +13,7 @@ Build and CI-test your integration before commercial contracts close — then ce
 # 1) Test Duffel Air v2 live right now (no NDA, no signup):
 curl -s -X POST "https://mock.travelkit.dev/duffel/air/offer_requests" \
   -H "Authorization: Bearer duffel_test_tk_demo" -H "Duffel-Version: v2" -H "Content-Type: application/json" \
-  -d '{"data":{"slices":[{"origin":"LHR","destination":"IST","departure_date":"2026-12-28"}],"passengers":[{"type":"adult"}]}}'
+  -d '{"data":{"slices":[{"origin":"LHR","destination":"IST","departure_date":"2027-06-15"}],"passengers":[{"type":"adult"}]}}'
 # -> 201 Created { "data": { "id": "orq_tk_...", "offers": [ ... ] } }
 
 # 2) Or run all 13 sandboxes offline locally (Node.js >= 22.12.0):

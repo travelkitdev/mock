@@ -110,7 +110,7 @@ test("OCTO serializes concurrent POST /bookings sharing the same Idempotency-Key
           "Idempotency-Key": "same-key-123",
         },
         body: JSON.stringify({
-          productId: "prod_tk_bosphorus",
+          productId: "prod_tk_bosphorus_cruise",
           optionId: "opt_standard",
           availabilityId: "2027-07-01T10:00:00Z",
           unitItems: [{ unitId: "unit_adult" }],
@@ -164,7 +164,7 @@ test("Airalo idempotent replay preserves multi-SIM quantity and all SIMs", async
     "X-TravelKit-Session": "airalo-qty-replay",
     "Idempotency-Key": "order-3-sims",
   };
-  const body = JSON.stringify({ package_id: "japan-5gb-30days", quantity: 3 });
+  const body = JSON.stringify({ package_id: "moshi-moshi-7days-1gb", quantity: 3 });
 
   const first = await (
     await platform(new Request("https://mock.travelkit.dev/airalo/v2/orders", { method: "POST", headers, body }))

@@ -2,6 +2,10 @@ import {
   COUNTRY_MAP,
   MAX_REQUEST_BODY_BYTES,
   applyCorsHeaders,
+  asArray,
+  asNonEmptyString,
+  asObject,
+  asOptionalString,
   buildPreflightResponse,
   computeTimeoutExtraDelayMs,
   createPrng,
@@ -15,6 +19,7 @@ import {
   randomDigits,
   randomTokenId,
   readLimitedJsonBody,
+  resolveVirtualNowMs,
   safeDecodePathSegment,
   sha256Hex,
   sleepMs,
@@ -25,6 +30,7 @@ import {
   type RateLimitState,
   type SessionStore,
 } from "@travelkit/mock-core";
+import { recordSessionWebhookEvent } from "../webhooks/index.js";
 import { verifyExpediaRapidAuth } from "./auth.js";
 import {
   conflictError,
@@ -933,7 +939,7 @@ async function handleCreateItinerary(ctx: RequestCtx): Promise<Response> {
     return tokenExpiredError(responseMeta(ctx, "token-expired"));
   }
 
-  const parsedBody = await readLimitedJsonBody<CreateItineraryBody>(
+  const parsedBody = await readLimitedJsonBody<Record<string, unknown>>(
     ctx.request,
     MAX_REQUEST_BODY_BYTES,
   );
@@ -947,7 +953,7 @@ async function handleCreateItinerary(ctx: RequestCtx): Promise<Response> {
     }
     return invalidInputError(parsedBody.error, undefined, responseMeta(ctx));
   }
-  const body = parsedBody.data;
+  const body = parsedBody.data as CreateItineraryBody & Record<string, unknown>;
 
   if (typeof body.affiliate_reference_id === "string" && body.affiliate_reference_id.length > 0) {
     const affiliateRefCheck = validateStorageKeyPart(
@@ -975,33 +981,120 @@ async function handleCreateItinerary(ctx: RequestCtx): Promise<Response> {
   if (typeof body.email !== "string" || !body.email.trim() || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(body.email.trim())) {
     fields.push({ name: "email", type: "body", value: String(body.email ?? "") });
   }
-  if (!Array.isArray(body.rooms) || body.rooms.length !== bookEntry.quote.occupancies.length) {
+  const rawRooms = asArray(body.rooms);
+  if (!rawRooms || rawRooms.length !== bookEntry.quote.occupancies.length) {
     fields.push({
       name: "rooms",
       type: "body",
       value: `Expected ${bookEntry.quote.occupancies.length} room guest entry(s)`,
     });
   } else {
-    body.rooms.forEach((r, idx) => {
-      if (!r || typeof r !== "object" || typeof r.given_name !== "string" || !r.given_name.trim()) {
+    rawRooms.forEach((rawRoom, idx) => {
+      const r = asObject(rawRoom);
+      if (!r || !asNonEmptyString(r.given_name)) {
         fields.push({ name: `rooms[${idx}].given_name`, type: "body" });
       }
-      if (!r || typeof r !== "object" || typeof r.family_name !== "string" || !r.family_name.trim()) {
+      if (!r || !asNonEmptyString(r.family_name)) {
         fields.push({ name: `rooms[${idx}].family_name`, type: "body" });
+      }
+      if (r && !asOptionalString(r.special_request).ok) {
+        fields.push({ name: `rooms[${idx}].special_request`, type: "body" });
       }
     });
   }
 
-  const hold = Boolean(body.hold);
-  if (!hold) {
-    if (!Array.isArray(body.payments) || body.payments.length === 0) {
-      fields.push({ name: "payments", type: "body" });
+  let validatedPhone: { country_code: string; area_code?: string; number: string } | undefined;
+  if (body.phone !== undefined && body.phone !== null) {
+    const phoneObj = asObject(body.phone);
+    if (!phoneObj) {
+      fields.push({ name: "phone", type: "body" });
     } else {
-      const p0 = body.payments[0]!;
-      if (!p0.type) {
-        fields.push({ name: "payments[0].type", type: "body" });
+      const ccCheck = asOptionalString(phoneObj.country_code);
+      const acCheck = asOptionalString(phoneObj.area_code);
+      const numCheck = asOptionalString(phoneObj.number);
+      if (!ccCheck.ok || !acCheck.ok || !numCheck.ok) {
+        fields.push({ name: "phone", type: "body" });
+      } else if (numCheck.value) {
+        validatedPhone = {
+          country_code: ccCheck.value ?? "1",
+          ...(acCheck.value ? { area_code: acCheck.value } : {}),
+          number: numCheck.value,
+        };
       }
     }
+  }
+
+  const hold = Boolean(body.hold);
+  let firstCardNumber = "";
+  let validatedBillingContact:
+    | {
+        given_name: string;
+        family_name: string;
+        address?: { line_1?: string; city?: string; country_code?: string; postal_code?: string };
+      }
+    | undefined;
+
+  if (body.payments !== undefined && body.payments !== null) {
+    const rawPayments = asArray(body.payments);
+    if (!rawPayments) {
+      fields.push({ name: "payments", type: "body" });
+    } else if (rawPayments.length > 0) {
+      const p0 = asObject(rawPayments[0]);
+      if (!p0) {
+        fields.push({ name: "payments[0]", type: "body" });
+      } else {
+        if (!hold && !asNonEmptyString(p0.type)) {
+          fields.push({ name: "payments[0].type", type: "body" });
+        } else if (p0.type !== undefined && p0.type !== null && typeof p0.type !== "string") {
+          fields.push({ name: "payments[0].type", type: "body" });
+        }
+        const numCheck = asOptionalString(p0.number);
+        const secCheck = asOptionalString(p0.security_code);
+        const expMoCheck = asOptionalString(p0.expiration_month);
+        const expYrCheck = asOptionalString(p0.expiration_year);
+        if (!numCheck.ok) fields.push({ name: "payments[0].number", type: "body" });
+        if (!secCheck.ok) fields.push({ name: "payments[0].security_code", type: "body" });
+        if (!expMoCheck.ok) fields.push({ name: "payments[0].expiration_month", type: "body" });
+        if (!expYrCheck.ok) fields.push({ name: "payments[0].expiration_year", type: "body" });
+        if (numCheck.ok && numCheck.value) {
+          firstCardNumber = numCheck.value.replace(/\s+/g, "");
+        }
+        if (p0.billing_contact !== undefined && p0.billing_contact !== null) {
+          const bcObj = asObject(p0.billing_contact);
+          if (!bcObj) {
+            fields.push({ name: "payments[0].billing_contact", type: "body" });
+          } else {
+            const bcGiven = asOptionalString(bcObj.given_name);
+            const bcFamily = asOptionalString(bcObj.family_name);
+            if (!bcGiven.ok || !bcFamily.ok) {
+              fields.push({ name: "payments[0].billing_contact", type: "body" });
+            } else if (bcGiven.value) {
+              const addrObj = bcObj.address !== undefined && bcObj.address !== null ? asObject(bcObj.address) : null;
+              if (bcObj.address !== undefined && bcObj.address !== null && !addrObj) {
+                fields.push({ name: "payments[0].billing_contact.address", type: "body" });
+              } else {
+                validatedBillingContact = {
+                  given_name: bcGiven.value,
+                  family_name: bcFamily.value ?? "",
+                  address: addrObj
+                    ? {
+                        line_1: typeof addrObj.line_1 === "string" ? addrObj.line_1 : undefined,
+                        city: typeof addrObj.city === "string" ? addrObj.city : undefined,
+                        country_code: typeof addrObj.country_code === "string" ? addrObj.country_code : undefined,
+                        postal_code: typeof addrObj.postal_code === "string" ? addrObj.postal_code : undefined,
+                      }
+                    : undefined,
+                };
+              }
+            }
+          }
+        }
+      }
+    } else if (!hold) {
+      fields.push({ name: "payments", type: "body" });
+    }
+  } else if (!hold) {
+    fields.push({ name: "payments", type: "body" });
   }
 
   if (fields.length > 0) {
@@ -1057,7 +1150,6 @@ async function handleCreateItinerary(ctx: RequestCtx): Promise<Response> {
   }
 
   // Magic & header payment failure triggers
-  const firstCardNumber = body.payments?.[0]?.number?.replace(/\s+/g, "") ?? "";
   const paymentDeclined =
     ctx.control.scenario === "payment-failed" ||
     body.email!.trim().toLowerCase() === "decline@mock.travelkit.dev" ||
@@ -1101,7 +1193,7 @@ async function handleCreateItinerary(ctx: RequestCtx): Promise<Response> {
       family_name: guest.family_name!.trim(),
       status: "booked",
       smoking: Boolean(guest.smoking),
-      special_request: guest.special_request,
+      special_request: typeof guest.special_request === "string" ? guest.special_request : undefined,
       rate: {
         id: bookEntry.quote.rateId,
         merchant_of_record: bookEntry.quote.merchantOfRecord,
@@ -1119,20 +1211,8 @@ async function handleCreateItinerary(ctx: RequestCtx): Promise<Response> {
     affiliate_reference_id: affiliateRef,
     creation_date_time: nowIso,
     email: body.email!.trim(),
-    phone: body.phone?.number
-      ? {
-          country_code: body.phone.country_code ?? "1",
-          area_code: body.phone.area_code,
-          number: body.phone.number,
-        }
-      : undefined,
-    billing_contact: body.payments?.[0]?.billing_contact?.given_name
-      ? {
-          given_name: body.payments[0].billing_contact.given_name,
-          family_name: body.payments[0].billing_contact.family_name ?? "",
-          address: body.payments[0].billing_contact.address,
-        }
-      : undefined,
+    phone: validatedPhone,
+    billing_contact: validatedBillingContact,
     hold,
     rooms: storedRooms,
     currency: bookEntry.quote.currency,
@@ -1300,6 +1380,13 @@ async function handleCancelItinerary(
   }
 
   await ctx.store.set(ctx.sessionId, `itinerary:${itineraryId}`, itinerary, ITINERARY_TTL_SECONDS);
+  await recordSessionWebhookEvent(ctx.store, ctx.sessionId, {
+    provider: "expedia-rapid",
+    eventType: "itinerary.hotel.cancel",
+    resourceId: itineraryId,
+    nowMs: ctx.nowMs,
+    fallbackSessionId: ctx.control.sessionId ? null : "default",
+  });
 
   return jsonResponse(null, { ...responseMeta(ctx), status: 204 });
 }
@@ -1314,7 +1401,7 @@ export function createExpediaRapidHandler(options: ExpediaRapidAdapterOptions) {
       return buildPreflightResponse();
     }
 
-    const nowMs = nowFn();
+    const realNowMs = nowFn();
     const url = new URL(request.url);
     const path = normalizeRapidPath(url.pathname);
     const baseOrigin = (options.baseOrigin ?? url.origin).replace(/\/+$/, "");
@@ -1366,11 +1453,26 @@ export function createExpediaRapidHandler(options: ExpediaRapidAdapterOptions) {
       path === "/v3/itineraries" ||
       path.startsWith("/v3/properties/");
 
-    const authResult = await verifyExpediaRapidAuth(request.headers, {
+    let authResult = await verifyExpediaRapidAuth(request.headers, {
       authMode: control.authMode,
       requireCustomerIp: path !== "/v3/properties/content" && requireCustomerIp,
-      nowMs,
+      nowMs: realNowMs,
     });
+    if (!authResult.ok && control.sessionId) {
+      const { nowMs: virtualCheckMs } = await resolveVirtualNowMs(
+        options.sessionStore,
+        control.sessionId,
+        realNowMs,
+        control.clockOffsetSeconds,
+      );
+      if (virtualCheckMs !== realNowMs) {
+        authResult = await verifyExpediaRapidAuth(request.headers, {
+          authMode: control.authMode,
+          requireCustomerIp: path !== "/v3/properties/content" && requireCustomerIp,
+          nowMs: virtualCheckMs,
+        });
+      }
+    }
 
     if (!authResult.ok) {
       if (authResult.status === 400) {
@@ -1389,7 +1491,14 @@ export function createExpediaRapidHandler(options: ExpediaRapidAdapterOptions) {
     const rateLimit = await options.sessionStore.checkRateLimit(
       sessionId,
       rateLimitPerMinute,
-      nowMs,
+      realNowMs,
+    );
+    const { nowMs } = await resolveVirtualNowMs(
+      options.sessionStore,
+      sessionId,
+      realNowMs,
+      control.clockOffsetSeconds,
+      control.sessionId ? null : "default",
     );
 
     const ctx: RequestCtx = {
