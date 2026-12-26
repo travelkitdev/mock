@@ -95,6 +95,7 @@ jobs:
         run: |
           set -euo pipefail
           node --input-type=module -e '
+            import { readFileSync } from "node:fs";
             const ORIGIN = "https://mock.travelkit.dev";
             const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
             // Allow Cloudflare edge propagation to settle after wrangler deploy.
@@ -118,8 +119,7 @@ jobs:
             }
 
             // Single source of truth: read expected provider count from providers.json (never hardcoded).
-            const fs = require("node:fs");
-            const manifest = JSON.parse(fs.readFileSync("providers.json", "utf8"));
+            const manifest = JSON.parse(readFileSync("providers.json", "utf8"));
             const EXPECTED_PROVIDER_COUNT = manifest.providers.length;
 
             // 1. /health
