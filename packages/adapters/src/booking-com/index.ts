@@ -8,6 +8,7 @@ import {
   asObject,
   asPositiveInt,
   buildPreflightResponse,
+  canonicalJsonStringify,
   computeTimeoutExtraDelayMs,
   createPrng,
   diffNights,
@@ -22,11 +23,14 @@ import {
   randomTokenId,
   readLimitedJsonBody,
   resolveVirtualNowMs,
+  sha256Hex,
   sleepMs,
   todayIsoUtc,
   usdToMinorUnits,
   validateOptionalStorageKeyPart,
   validateStorageKeyPart,
+  withSessionLock,
+  withSessionLocks,
   type AuthMode,
   type MockControlHeaders,
   type RateLimitState,
@@ -185,6 +189,7 @@ interface StoredOrder {
   price: { total: number; currency: string };
   created_at: string;
   cancelled_at?: string;
+  payload_hash?: string;
 }
 
 function verifyBookingAuth(
@@ -612,71 +617,145 @@ async function handleOrderCreate(ctx: BookingCtx): Promise<Response> {
     return bkError(ctx, 400, "invalid_input", orderTokenCheck.error);
   }
   const orderToken = orderTokenCheck.value;
+  const idemKey = idemHeaderCheck.value;
+  const payloadHash = await sha256Hex(
+    canonicalJsonStringify({
+      order_token: orderToken,
+      reservation_reference: ref ?? null,
+      booker: { first_name: firstName, last_name: lastName, email },
+    }),
+  );
 
-  const preview = await ctx.store.get<StoredPreview>(ctx.sessionId, `bk_prev:${orderToken}`);
-  if (!preview || ctx.control.scenario === "token-expired") {
-    return bkError(ctx, 410, "order_token_expired", "order_token is invalid or has expired.");
-  }
+  const lockKeys = [
+    ...(idemKey ? [`bk_idem_lk:${idemKey}`] : []),
+    ...(ref ? [`bk_ref_lk:${ref}`] : []),
+    `bk_prev_lk:${orderToken}`,
+  ];
 
-  if (ref) {
-    const existingOrderId = await ctx.store.get<string>(ctx.sessionId, `bk_ref:${ref}`);
-    if (existingOrderId) {
-      const existing = await ctx.store.get<StoredOrder>(ctx.sessionId, `bk_order:${existingOrderId}`);
-      if (existing && preview.consumedByOrderId === existing.order_id) {
-        return jsonResponse({ request_id: ctx.requestId, data: existing }, { ...bkMeta(ctx), status: 201 });
+  return withSessionLocks(
+    ctx.store,
+    ctx.sessionId,
+    lockKeys,
+    async () => {
+      if (idemKey) {
+        const existingIdem = await ctx.store.get<{ orderId: string; payloadHash: string }>(
+          ctx.sessionId,
+          `bk_idem:${idemKey}`,
+        );
+        if (existingIdem) {
+          if (existingIdem.payloadHash !== payloadHash) {
+            return bkError(
+              ctx,
+              409,
+              "idempotency_conflict",
+              `Idempotency-Key '${idemKey}' was already used with a different order payload.`,
+            );
+          }
+          const existing = await ctx.store.get<StoredOrder>(
+            ctx.sessionId,
+            `bk_order:${existingIdem.orderId}`,
+          );
+          if (existing) {
+            const { payload_hash: _omit, ...publicOrder } = existing;
+            return jsonResponse({ request_id: ctx.requestId, data: publicOrder }, { ...bkMeta(ctx), status: 201 });
+          }
+        }
       }
-      return bkError(ctx, 409, "duplicate_reference", `reservation_reference '${ref}' already exists.`);
-    }
-  }
 
-  if (preview.consumedByOrderId) {
-    return bkError(ctx, 409, "order_token_used", "This order_token has already been used.");
-  }
+      const preview = await ctx.store.get<StoredPreview>(ctx.sessionId, `bk_prev:${orderToken}`);
+      if (!preview || ctx.control.scenario === "token-expired") {
+        return bkError(ctx, 410, "order_token_expired", "order_token is invalid or has expired.");
+      }
 
-  if (
-    ctx.control.scenario === "payment-failed" ||
-    email.toLowerCase() === "decline@mock.travelkit.dev"
-  ) {
-    return bkError(ctx, 402, "payment_failed", "Simulated payment authorization failure.", {
-      scenarioApplied: ctx.control.scenario ?? "magic:payment-failed",
-    });
-  }
+      if (ref) {
+        const existingOrderId = await ctx.store.get<string>(ctx.sessionId, `bk_ref:${ref}`);
+        if (existingOrderId) {
+          const existing = await ctx.store.get<StoredOrder>(ctx.sessionId, `bk_order:${existingOrderId}`);
+          if (existing && preview.consumedByOrderId === existing.order_id) {
+            if (existing.payload_hash && existing.payload_hash !== payloadHash) {
+              return bkError(
+                ctx,
+                409,
+                "duplicate_reference",
+                `reservation_reference '${ref}' was already used with a different booking payload.`,
+              );
+            }
+            const { payload_hash: _omit, ...publicOrder } = existing;
+            return jsonResponse({ request_id: ctx.requestId, data: publicOrder }, { ...bkMeta(ctx), status: 201 });
+          }
+          return bkError(ctx, 409, "duplicate_reference", `reservation_reference '${ref}' already exists.`);
+        }
+      }
 
-  const rng = createPrng(hashStringToSeed(`${ctx.sessionId}:${orderToken}`));
-  const orderId = `bk_ord_${randomDigits(rng, 10)}`;
-  const reservationId = Number(randomDigits(rng, 10));
-  const pinCode = randomDigits(rng, 4);
+      if (preview.consumedByOrderId) {
+        return bkError(ctx, 409, "order_token_used", "This order_token has already been used.");
+      }
 
-  const order: StoredOrder = {
-    order_id: orderId,
-    reservation_id: reservationId,
-    pin_code: pinCode,
-    status: "booked",
-    accommodation_id: preview.block.accommodationId,
-    accommodation_name: preview.block.accommodationName,
-    checkin: preview.block.checkin,
-    checkout: preview.block.checkout,
-    number_of_rooms: preview.block.rooms,
-    booker: {
-      first_name: firstName,
-      last_name: lastName,
-      email,
+      if (
+        ctx.control.scenario === "payment-failed" ||
+        email.toLowerCase() === "decline@mock.travelkit.dev"
+      ) {
+        return bkError(ctx, 402, "payment_failed", "Simulated payment authorization failure.", {
+          scenarioApplied: ctx.control.scenario ?? "magic:payment-failed",
+        });
+      }
+
+      const rng = createPrng(hashStringToSeed(`${ctx.sessionId}:${orderToken}`));
+      const orderId = `bk_ord_${randomDigits(rng, 10)}`;
+      const reservationId = Number(randomDigits(rng, 10));
+      const pinCode = randomDigits(rng, 4);
+
+      const order: StoredOrder = {
+        order_id: orderId,
+        reservation_id: reservationId,
+        pin_code: pinCode,
+        status: "booked",
+        accommodation_id: preview.block.accommodationId,
+        accommodation_name: preview.block.accommodationName,
+        checkin: preview.block.checkin,
+        checkout: preview.block.checkout,
+        number_of_rooms: preview.block.rooms,
+        booker: {
+          first_name: firstName,
+          last_name: lastName,
+          email,
+        },
+        price: {
+          total: Number(preview.block.totalFormatted),
+          currency: preview.block.currency,
+        },
+        created_at: new Date(ctx.nowMs).toISOString(),
+        payload_hash: payloadHash,
+      };
+
+      await ctx.store.set(ctx.sessionId, `bk_order:${orderId}`, order, ORDER_TTL_SECONDS);
+      preview.consumedByOrderId = orderId;
+      await ctx.store.set(ctx.sessionId, `bk_prev:${orderToken}`, preview, QUOTE_TTL_SECONDS);
+      if (ref) {
+        await ctx.store.set(ctx.sessionId, `bk_ref:${ref}`, orderId, ORDER_TTL_SECONDS);
+      }
+      if (idemKey) {
+        await ctx.store.set(
+          ctx.sessionId,
+          `bk_idem:${idemKey}`,
+          { orderId, payloadHash },
+          ORDER_TTL_SECONDS,
+        );
+      }
+
+      const { payload_hash: _omit, ...publicOrder } = order;
+      return jsonResponse({ request_id: ctx.requestId, data: publicOrder }, { ...bkMeta(ctx), status: 201 });
     },
-    price: {
-      total: Number(preview.block.totalFormatted),
-      currency: preview.block.currency,
+    {
+      onContention: () =>
+        bkError(
+          ctx,
+          409,
+          "order_in_progress",
+          "Concurrent order creation in progress. Retry shortly.",
+        ),
     },
-    created_at: new Date(ctx.nowMs).toISOString(),
-  };
-
-  preview.consumedByOrderId = orderId;
-  await ctx.store.set(ctx.sessionId, `bk_prev:${orderToken}`, preview, QUOTE_TTL_SECONDS);
-  await ctx.store.set(ctx.sessionId, `bk_order:${orderId}`, order, ORDER_TTL_SECONDS);
-  if (ref) {
-    await ctx.store.set(ctx.sessionId, `bk_ref:${ref}`, orderId, ORDER_TTL_SECONDS);
-  }
-
-  return jsonResponse({ request_id: ctx.requestId, data: order }, { ...bkMeta(ctx), status: 201 });
+  );
 }
 
 async function handleOrderDetailsOrCancel(ctx: BookingCtx, isCancel: boolean): Promise<Response> {
@@ -702,21 +781,38 @@ async function handleOrderDetailsOrCancel(ctx: BookingCtx, isCancel: boolean): P
   }
   const orderId = orderIdCheck.value;
 
-  const order = await ctx.store.get<StoredOrder>(ctx.sessionId, `bk_order:${orderId}`);
-  if (!order) {
-    return bkError(ctx, 404, "not_found", `Order '${orderId}' not found in this session.`);
-  }
-
-  if (isCancel) {
-    if (order.status === "cancelled") {
-      return bkError(ctx, 409, "already_cancelled", `Order '${orderId}' is already cancelled.`);
+  if (!isCancel) {
+    const order = await ctx.store.get<StoredOrder>(ctx.sessionId, `bk_order:${orderId}`);
+    if (!order) {
+      return bkError(ctx, 404, "not_found", `Order '${orderId}' not found in this session.`);
     }
-    order.status = "cancelled";
-    order.cancelled_at = new Date(ctx.nowMs).toISOString();
-    await ctx.store.set(ctx.sessionId, `bk_order:${orderId}`, order, ORDER_TTL_SECONDS);
+    const { payload_hash: _omit, ...publicOrder } = order;
+    return jsonResponse({ request_id: ctx.requestId, data: publicOrder }, bkMeta(ctx));
   }
 
-  return jsonResponse({ request_id: ctx.requestId, data: order }, bkMeta(ctx));
+  return withSessionLock(
+    ctx.store,
+    ctx.sessionId,
+    `bk_ord_lk:${orderId}`,
+    async () => {
+      const order = await ctx.store.get<StoredOrder>(ctx.sessionId, `bk_order:${orderId}`);
+      if (!order) {
+        return bkError(ctx, 404, "not_found", `Order '${orderId}' not found in this session.`);
+      }
+      if (order.status === "cancelled") {
+        return bkError(ctx, 409, "already_cancelled", `Order '${orderId}' is already cancelled.`);
+      }
+      order.status = "cancelled";
+      order.cancelled_at = new Date(ctx.nowMs).toISOString();
+      await ctx.store.set(ctx.sessionId, `bk_order:${orderId}`, order, ORDER_TTL_SECONDS);
+      const { payload_hash: _omit, ...publicOrder } = order;
+      return jsonResponse({ request_id: ctx.requestId, data: publicOrder }, bkMeta(ctx));
+    },
+    {
+      onContention: () =>
+        bkError(ctx, 409, "cancellation_in_progress", `Concurrent cancellation in progress for '${orderId}'.`),
+    },
+  );
 }
 
 export function createBookingComHandler(options: BookingComAdapterOptions) {

@@ -774,52 +774,57 @@ export function createRateHawkHandler(options: RateHawkAdapterOptions) {
         }
       }
 
-      let requestedPayment:
-        | { type?: string; currencyCode: string; amountMinor: number; rawAmount: string }
-        | null = null;
-      if (parsedBody.data.payment_type !== undefined) {
-        const payObj = asObject(parsedBody.data.payment_type);
-        if (!payObj) {
-          return rhError(ctx, 400, "invalid_params", "payment_type must be an object when provided.");
-        }
-        const payTypeCheck = asOptionalString(payObj.type);
-        if (!payTypeCheck.ok) {
-          return rhError(ctx, 400, "invalid_params", "payment_type.type must be a string.");
-        }
-        const payCurrencyRaw = asNonEmptyString(payObj.currency_code);
-        if (!payCurrencyRaw) {
-          return rhError(
-            ctx,
-            400,
-            "invalid_params",
-            "payment_type.currency_code is required and must be a non-empty ISO 4217 currency code.",
-          );
-        }
-        const payCurrency = payCurrencyRaw.toUpperCase();
-        if (!isSupportedCurrency(payCurrency)) {
-          return rhError(
-            ctx,
-            422,
-            "invalid_currency",
-            `Unsupported payment currency '${payCurrency}'.`,
-          );
-        }
-        const parsedAmountMinor = parsePositiveDecimalToMinorUnits(payObj.amount, payCurrency);
-        if (parsedAmountMinor === null) {
-          return rhError(
-            ctx,
-            400,
-            "invalid_params",
-            `payment_type.amount must be a valid positive decimal amount for ${payCurrency}.`,
-          );
-        }
-        requestedPayment = {
-          type: payTypeCheck.value?.trim(),
-          currencyCode: payCurrency,
-          amountMinor: parsedAmountMinor,
-          rawAmount: String(payObj.amount),
-        };
+      const payObj = asObject(parsedBody.data.payment_type);
+      if (!payObj) {
+        return rhError(
+          ctx,
+          400,
+          "invalid_params",
+          "payment_type is required and must be an object containing type, amount, and currency_code.",
+        );
       }
+      const payType = asNonEmptyString(payObj.type);
+      if (!payType) {
+        return rhError(
+          ctx,
+          400,
+          "invalid_params",
+          "payment_type.type is required and must be a non-empty string (e.g. 'deposit').",
+        );
+      }
+      const payCurrencyRaw = asNonEmptyString(payObj.currency_code);
+      if (!payCurrencyRaw) {
+        return rhError(
+          ctx,
+          400,
+          "invalid_params",
+          "payment_type.currency_code is required and must be a non-empty ISO 4217 currency code.",
+        );
+      }
+      const payCurrency = payCurrencyRaw.toUpperCase();
+      if (!isSupportedCurrency(payCurrency)) {
+        return rhError(
+          ctx,
+          422,
+          "invalid_currency",
+          `Unsupported payment currency '${payCurrency}'.`,
+        );
+      }
+      const parsedAmountMinor = parsePositiveDecimalToMinorUnits(payObj.amount, payCurrency);
+      if (parsedAmountMinor === null) {
+        return rhError(
+          ctx,
+          400,
+          "invalid_params",
+          `payment_type.amount must be a valid positive decimal amount for ${payCurrency}.`,
+        );
+      }
+      const requestedPayment = {
+        type: payType,
+        currencyCode: payCurrency,
+        amountMinor: parsedAmountMinor,
+        rawAmount: String(payObj.amount),
+      };
 
       return withSessionLock(
         ctx.store,
@@ -876,36 +881,34 @@ export function createRateHawkHandler(options: RateHawkAdapterOptions) {
             );
           }
 
-          if (requestedPayment) {
-            const expectedType = order.payment_type || "deposit";
-            if (requestedPayment.type && requestedPayment.type !== expectedType) {
-              return rhError(
-                ctx,
-                422,
-                "invalid_payment_type",
-                `Expected payment_type.type '${expectedType}', received '${requestedPayment.type}'.`,
-              );
-            }
-            if (requestedPayment.currencyCode !== order.currency_code) {
-              return rhError(
-                ctx,
-                422,
-                "payment_currency_mismatch",
-                `Expected payment currency '${order.currency_code}', received '${requestedPayment.currencyCode}'.`,
-              );
-            }
-            const expectedMinor =
-              typeof order.amount_minor === "number"
-                ? order.amount_minor
-                : parsePositiveDecimalToMinorUnits(order.amount, order.currency_code);
-            if (expectedMinor === null || requestedPayment.amountMinor !== expectedMinor) {
-              return rhError(
-                ctx,
-                422,
-                "payment_amount_mismatch",
-                `Expected payment amount ${order.amount} ${order.currency_code}, received ${requestedPayment.rawAmount} ${requestedPayment.currencyCode}.`,
-              );
-            }
+          const expectedType = order.payment_type || "deposit";
+          if (requestedPayment.type !== expectedType) {
+            return rhError(
+              ctx,
+              422,
+              "invalid_payment_type",
+              `Expected payment_type.type '${expectedType}', received '${requestedPayment.type}'.`,
+            );
+          }
+          if (requestedPayment.currencyCode !== order.currency_code) {
+            return rhError(
+              ctx,
+              422,
+              "payment_currency_mismatch",
+              `Expected payment currency '${order.currency_code}', received '${requestedPayment.currencyCode}'.`,
+            );
+          }
+          const expectedMinor =
+            typeof order.amount_minor === "number"
+              ? order.amount_minor
+              : parsePositiveDecimalToMinorUnits(order.amount, order.currency_code);
+          if (expectedMinor === null || requestedPayment.amountMinor !== expectedMinor) {
+            return rhError(
+              ctx,
+              422,
+              "payment_amount_mismatch",
+              `Expected payment amount ${order.amount} ${order.currency_code}, received ${requestedPayment.rawAmount} ${requestedPayment.currencyCode}.`,
+            );
           }
 
           if (order.status === "confirmed") {

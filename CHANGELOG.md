@@ -4,6 +4,23 @@ All notable changes to `travelkitdev/mock` (`@travelkit/mock-core`, `@travelkit/
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.2.3] - 2026-12-26
+
+### Added
+- `@travelkit/mock-core`: `SESSION_LOCK_KEY_PREFIX`, `isSessionLockKey`, `isProtectedSessionKey`, `withSessionLocks` (deadlock-free multi-key locking), `canonicalJsonStringify`, `cryptoRandomDigits`, and optional `SessionStore.listSessions` (implemented on `InMemorySessionStore`).
+
+### Fixed
+- **Full-suite concurrency & double-booking/double-refund elimination**: serialized create, confirm, cancel, refund, and top-up mutations across Expedia Rapid, Hotelbeds, Rail Europe, Booking.com, GetYourGuide, Avis Budget, Apaleo, Amadeus Self-Service, Airalo, OCTO, RateHawk, Airwallex, and Duffel using `withSessionLock` / `withSessionLocks` so parallel bursts produce strictly 1 booking and strictly 1 cancel/refund.
+- **Non-evictable session locks**: routed session lock keys into a dedicated `lock:` namespace in `BookingSessionDO` and a separate lock map in `InMemorySessionStore` (plus skipping protected system keys in capacity eviction) so locks can never be evicted when a session hits its 200-entry cap.
+- **Cross-origin cookieless session isolation**: scoped cookieless cross-origin Worker fallback sessions to `origin:<hmac(ip + "|" + normalizedOrigin)>` (`origin-<hash>`) so two sites sharing a client IP cannot read each other's bookings or passenger PII while each site remains consistent across requests.
+- **Cookieless non-Origin client stability**: removed the brittle `Mozilla/5.0` User-Agent heuristic from `isCookieCapableClient()` so non-Origin API clients without cookies fall back cleanly to deterministic HMAC-IP isolation (`POST 201 -> GET 200`) instead of minting fresh random cookies per request, while preserving same-origin browser cookie isolation.
+- **OCTO availability & capacity enforcement**: persisted generated availability slots during `POST /availability`, rejected fabricated/unknown `availabilityId` and past dates (`400`/`422`), enforced remaining slot vacancies atomically under lock (`409` on over-capacity/oversell), and restored vacancies on cancellation or expiry.
+- **RateHawk required `payment_type`**: `POST /hotel/order/booking/finish` now strictly requires a valid `payment_type` object (`type`, `amount`, `currency_code`) matching the formed order instead of confirming orders when `payment_type` is omitted.
+- **Idempotency-Key payload conflict detection**: Amadeus Self-Service, Airalo, and Apaleo (along with Expedia Rapid, Hotelbeds, Booking.com, Rail Europe, and Avis Budget) now hash canonical request payloads and return HTTP `409` (`idempotency_conflict`) when an `Idempotency-Key` is reused with a different payload.
+- **Airalo unique ICCID generation**: replaced timestamp-seeded PRNG ICCID generation with CSPRNG + Luhn check-digit generation backed by atomic `setIfAbsent` reservation so every SIM across sequential and parallel orders receives a guaranteed unique valid 19-digit ICCID.
+- **CLI virtual clock without `X-TravelKit-Session`**: `/_control/advance-time` and `/_control/webhooks/flush-expirations` now flush expirations across active provider-credential default sessions when `X-TravelKit-Session` is omitted (and Duffel `GET /air/orders/{id}` lazily expires overdue hold orders), updating reservations cleanly in the local CLI.
+- **Release versions**: bumped `@travelkit/mock-core`, `@travelkit/mock-adapters`, `@travelkit/mock-cli`, and `@travelkit/mock-api-worker` (plus OpenAPI & release attestation metadata) to `0.2.3`.
+
 ## [0.2.2] - 2026-12-26
 
 ### Added

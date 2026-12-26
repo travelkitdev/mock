@@ -7,6 +7,7 @@ import {
   asOptionalString,
   asPositiveInt,
   buildPreflightResponse,
+  canonicalJsonStringify,
   computeTimeoutExtraDelayMs,
   createPrng,
   diffNights,
@@ -22,6 +23,7 @@ import {
   readLimitedJsonBody,
   resolveVirtualNowMs,
   safeDecodePathSegment,
+  sha256Hex,
   sleepMs,
   timingSafeEqual,
   todayIsoUtc,
@@ -30,6 +32,7 @@ import {
   validateStorageKeyPart,
   verifySignedDemoToken,
   withSessionLock,
+  withSessionLocks,
   type AuthMode,
   type MockControlHeaders,
   type RateLimitState,
@@ -476,28 +479,6 @@ export function createApaleoHandler(options: ApaleoAdapterOptions) {
         return apError(ctx, 400, "Validation Error", [idemCheck.error]);
       }
       const idemKey = idemCheck.value;
-      if (idemKey) {
-        const existingIdem = await ctx.store.get<
-          string | { bookingId: string; reservationIds: string[] }
-        >(sessionId, `ap_idem:${idemKey}`);
-        if (typeof existingIdem === "string") {
-          const existing = await ctx.store.get<StoredApaleoReservation>(sessionId, `ap_res:${existingIdem}`);
-          if (existing) {
-            return jsonResponse(
-              { id: existing.bookingId, reservationIds: [{ id: existing.id }] },
-              { ...apMeta(ctx), status: 201 },
-            );
-          }
-        } else if (existingIdem && typeof existingIdem === "object" && Array.isArray(existingIdem.reservationIds)) {
-          return jsonResponse(
-            {
-              id: existingIdem.bookingId,
-              reservationIds: existingIdem.reservationIds.map((id) => ({ id })),
-            },
-            { ...apMeta(ctx), status: 201 },
-          );
-        }
-      }
 
       const booker = asObject(body.booker);
       const bookerLastName = booker ? asNonEmptyString(booker.lastName) : null;
@@ -606,79 +587,134 @@ export function createApaleoHandler(options: ApaleoAdapterOptions) {
         });
       }
 
-      if (
-        control.scenario === "payment-failed" ||
-        bookerEmailCheck.value?.toLowerCase() === "decline@mock.travelkit.dev" ||
-        validatedItems.some((it) => it.primaryGuest.email?.toLowerCase() === "decline@mock.travelkit.dev")
-      ) {
-        return apError(ctx, 402, "Payment Failed", ["Simulated payment guarantee failure."], {
-          scenarioApplied: control.scenario ?? "magic:payment-failed",
-        });
-      }
+      const payloadHash = await sha256Hex(
+        canonicalJsonStringify({
+          booker: {
+            firstName: bookerFirstCheck.value ?? null,
+            lastName: bookerLastName,
+            email: bookerEmailCheck.value ?? null,
+          },
+          reservations: validatedItems,
+        }),
+      );
 
-      const firstItem = validatedItems[0]!;
-      const seqKey = `ap_seq:${sessionId}`;
-      let seq = ((await ctx.store.get<number>(sessionId, seqKey)) ?? 0) + 1;
-      let bookingId = "";
-      for (let attempt = 0; attempt < 5; attempt++) {
-        const rng = createPrng(
-          hashStringToSeed(
-            `${sessionId}:${firstItem.ratePlanId}:${bookerLastName}:${firstItem.arrival}:${firstItem.departure}:${seq}`,
-          ),
-        );
-        bookingId = `TK${randomDigits(rng, 6)}`;
-        const clash = await ctx.store.get<StoredApaleoReservation>(sessionId, `ap_res:${bookingId}-1`);
-        if (!clash) break;
-        seq += 1;
-      }
-      await ctx.store.set(sessionId, seqKey, seq, RESERVATION_TTL_SECONDS);
+      const lockKeys = [
+        ...(idemKey ? [`ap_idem_lk:${idemKey}`] : []),
+        `ap_seq_lk:${sessionId}`,
+      ];
 
-      const createdResIds: string[] = [];
-      const createdIso = new Date(nowMs).toISOString();
+      return withSessionLocks(
+        ctx.store,
+        sessionId,
+        lockKeys,
+        async () => {
+          if (idemKey) {
+            const existingIdem = await ctx.store.get<
+              string | { bookingId: string; reservationIds: string[]; payloadHash?: string }
+            >(sessionId, `ap_idem:${idemKey}`);
+            if (typeof existingIdem === "string") {
+              const existing = await ctx.store.get<StoredApaleoReservation>(sessionId, `ap_res:${existingIdem}`);
+              if (existing) {
+                return jsonResponse(
+                  { id: existing.bookingId, reservationIds: [{ id: existing.id }] },
+                  { ...apMeta(ctx), status: 201 },
+                );
+              }
+            } else if (existingIdem && typeof existingIdem === "object" && Array.isArray(existingIdem.reservationIds)) {
+              if (existingIdem.payloadHash && existingIdem.payloadHash !== payloadHash) {
+                return apError(ctx, 409, "idempotency_conflict", [
+                  `Idempotency-Key '${idemKey}' was already used with a different booking payload.`,
+                ]);
+              }
+              return jsonResponse(
+                {
+                  id: existingIdem.bookingId,
+                  reservationIds: existingIdem.reservationIds.map((id) => ({ id })),
+                },
+                { ...apMeta(ctx), status: 201 },
+              );
+            }
+          }
 
-      for (let idx = 0; idx < validatedItems.length; idx++) {
-        const item = validatedItems[idx]!;
-        const resId = `${bookingId}-${idx + 1}`;
-        const folioId = `${resId}-1`;
-        // Match GET /booking/v1/offers pricing identically (base EUR + extra adults + TKPC/price-changed bump).
-        const baseMinor = usdToMinorUnits(165 + Math.max(0, item.adults - 2) * 30, "EUR");
-        const totalMinor =
-          item.propId === "TKPC" || control.scenario === "price-changed"
-            ? applyPercentMinor(baseMinor * item.nights, 12)
-            : baseMinor * item.nights;
-        const amount = Number(formatMinorUnits(totalMinor, "EUR"));
+          if (
+            control.scenario === "payment-failed" ||
+            bookerEmailCheck.value?.toLowerCase() === "decline@mock.travelkit.dev" ||
+            validatedItems.some((it) => it.primaryGuest.email?.toLowerCase() === "decline@mock.travelkit.dev")
+          ) {
+            return apError(ctx, 402, "Payment Failed", ["Simulated payment guarantee failure."], {
+              scenarioApplied: control.scenario ?? "magic:payment-failed",
+            });
+          }
 
-        const reservation: StoredApaleoReservation = {
-          id: resId,
-          bookingId,
-          propertyId: item.propId,
-          status: "Confirmed",
-          arrival: item.arrival,
-          departure: item.departure,
-          adults: item.adults,
-          ratePlanId: item.ratePlanId,
-          totalGrossAmount: { amount, currency: "EUR" },
-          primaryGuest: item.primaryGuest,
-          folioId,
-          created: createdIso,
-        };
+          const firstItem = validatedItems[0]!;
+          const seqKey = `ap_seq:${sessionId}`;
+          let seq = ((await ctx.store.get<number>(sessionId, seqKey)) ?? 0) + 1;
+          let bookingId = "";
+          for (let attempt = 0; attempt < 5; attempt++) {
+            const rng = createPrng(
+              hashStringToSeed(
+                `${sessionId}:${firstItem.ratePlanId}:${bookerLastName}:${firstItem.arrival}:${firstItem.departure}:${seq}`,
+              ),
+            );
+            bookingId = `TK${randomDigits(rng, 6)}`;
+            const clash = await ctx.store.get<StoredApaleoReservation>(sessionId, `ap_res:${bookingId}-1`);
+            if (!clash) break;
+            seq += 1;
+          }
 
-        await ctx.store.set(sessionId, `ap_res:${resId}`, reservation, RESERVATION_TTL_SECONDS);
-        createdResIds.push(resId);
-      }
+          const createdResIds: string[] = [];
+          const createdIso = new Date(nowMs).toISOString();
 
-      if (idemKey) {
-        await ctx.store.set(
-          sessionId,
-          `ap_idem:${idemKey}`,
-          { bookingId, reservationIds: createdResIds },
-          RESERVATION_TTL_SECONDS,
-        );
-      }
+          for (let idx = 0; idx < validatedItems.length; idx++) {
+            const item = validatedItems[idx]!;
+            const resId = `${bookingId}-${idx + 1}`;
+            const folioId = `${resId}-1`;
+            // Match GET /booking/v1/offers pricing identically (base EUR + extra adults + TKPC/price-changed bump).
+            const baseMinor = usdToMinorUnits(165 + Math.max(0, item.adults - 2) * 30, "EUR");
+            const totalMinor =
+              item.propId === "TKPC" || control.scenario === "price-changed"
+                ? applyPercentMinor(baseMinor * item.nights, 12)
+                : baseMinor * item.nights;
+            const amount = Number(formatMinorUnits(totalMinor, "EUR"));
 
-      return jsonResponse(
-        { id: bookingId, reservationIds: createdResIds.map((id) => ({ id })) },
-        { ...apMeta(ctx), status: 201 },
+            const reservation: StoredApaleoReservation = {
+              id: resId,
+              bookingId,
+              propertyId: item.propId,
+              status: "Confirmed",
+              arrival: item.arrival,
+              departure: item.departure,
+              adults: item.adults,
+              ratePlanId: item.ratePlanId,
+              totalGrossAmount: { amount, currency: "EUR" },
+              primaryGuest: item.primaryGuest,
+              folioId,
+              created: createdIso,
+            };
+
+            await ctx.store.set(sessionId, `ap_res:${resId}`, reservation, RESERVATION_TTL_SECONDS);
+            createdResIds.push(resId);
+          }
+
+          await ctx.store.set(sessionId, seqKey, seq, RESERVATION_TTL_SECONDS);
+          if (idemKey) {
+            await ctx.store.set(
+              sessionId,
+              `ap_idem:${idemKey}`,
+              { bookingId, reservationIds: createdResIds, payloadHash },
+              RESERVATION_TTL_SECONDS,
+            );
+          }
+
+          return jsonResponse(
+            { id: bookingId, reservationIds: createdResIds.map((id) => ({ id })) },
+            { ...apMeta(ctx), status: 201 },
+          );
+        },
+        {
+          onContention: () =>
+            apError(ctx, 409, "Conflict", ["Concurrent booking creation in progress. Retry shortly."]),
+        },
       );
     }
 

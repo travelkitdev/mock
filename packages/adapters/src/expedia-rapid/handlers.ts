@@ -7,6 +7,7 @@ import {
   asObject,
   asOptionalString,
   buildPreflightResponse,
+  canonicalJsonStringify,
   computeTimeoutExtraDelayMs,
   createPrng,
   diffNights,
@@ -27,6 +28,7 @@ import {
   todayIsoUtc,
   validateStorageKeyPart,
   withSessionLock,
+  withSessionLocks,
   type MockControlHeaders,
   type RateLimitState,
   type SessionStore,
@@ -1103,142 +1105,187 @@ async function handleCreateItinerary(ctx: RequestCtx): Promise<Response> {
   }
 
   const affiliateRef = body.affiliate_reference_id!.trim();
+  const payloadHash = await sha256Hex(
+    canonicalJsonStringify({
+      token,
+      affiliate_reference_id: affiliateRef,
+      email: body.email!.trim(),
+      hold,
+      phone: validatedPhone ?? null,
+      billing_contact: validatedBillingContact ?? null,
+      rooms: (body.rooms ?? []).map((r) => ({
+        given_name: r.given_name!.trim(),
+        family_name: r.family_name!.trim(),
+        smoking: Boolean(r.smoking),
+        special_request: typeof r.special_request === "string" ? r.special_request : null,
+      })),
+    }),
+  );
 
-  // Idempotency by (token, affiliate_reference_id):
-  // - Replaying the exact same booking token with the same `affiliate_reference_id` returns HTTP 201
-  //   with the original itinerary_id and retrieve/cancel links (safe network-retry idempotency).
-  // - Reusing an existing `affiliate_reference_id` with a different booking token returns HTTP 409
-  //   (`duplicate_affiliate_reference_id`).
-  // - Reusing an already-consumed booking token with a different `affiliate_reference_id` returns
-  //   HTTP 409 (`token_already_used`).
-  const existingItineraryId = await ctx.store.get<string>(ctx.sessionId, `ref:${affiliateRef}`);
-  if (existingItineraryId) {
-    const existing = await ctx.store.get<StoredItinerary>(
-      ctx.sessionId,
-      `itinerary:${existingItineraryId}`,
-    );
-    if (existing && bookEntry.consumedByItineraryId === existing.itinerary_id) {
+  return withSessionLocks(
+    ctx.store,
+    ctx.sessionId,
+    [`er_ref_lk:${affiliateRef}`, `er_tok_lk:${token}`],
+    async () => {
+      const freshBookEntry = await ctx.store.get<StoredBookToken>(ctx.sessionId, `book:${token}`);
+      if (!freshBookEntry || freshBookEntry.expiresAtMs <= ctx.nowMs) {
+        return tokenExpiredError(responseMeta(ctx));
+      }
+
+      // Idempotency by (token, affiliate_reference_id):
+      // - Replaying the exact same booking token with the same `affiliate_reference_id` and payload
+      //   returns HTTP 201 with the original itinerary_id and retrieve/cancel links.
+      // - Reusing an existing `affiliate_reference_id` with a different booking token or payload
+      //   returns HTTP 409 (`duplicate_affiliate_reference_id` / `idempotency_conflict`).
+      // - Reusing an already-consumed booking token with a different `affiliate_reference_id` returns
+      //   HTTP 409 (`token_already_used`).
+      const existingItineraryId = await ctx.store.get<string>(ctx.sessionId, `ref:${affiliateRef}`);
+      if (existingItineraryId) {
+        const existing = await ctx.store.get<StoredItinerary>(
+          ctx.sessionId,
+          `itinerary:${existingItineraryId}`,
+        );
+        if (existing && freshBookEntry.consumedByItineraryId === existing.itinerary_id) {
+          if (existing.payload_hash && existing.payload_hash !== payloadHash) {
+            return conflictError(
+              "idempotency_conflict",
+              `affiliate_reference_id '${affiliateRef}' was already used with a different booking payload.`,
+              responseMeta(ctx),
+            );
+          }
+          return jsonResponse(
+            {
+              itinerary_id: existing.itinerary_id,
+              links: {
+                retrieve: {
+                  method: "GET",
+                  href: `/v3/itineraries/${existing.itinerary_id}?token=${encodeURIComponent(existing.retrieve_token)}`,
+                },
+                cancel: {
+                  method: "DELETE",
+                  href: `/v3/itineraries/${existing.itinerary_id}?token=${encodeURIComponent(existing.retrieve_token)}`,
+                },
+              },
+            },
+            { ...responseMeta(ctx), status: 201 },
+          );
+        }
+        return conflictError(
+          "duplicate_affiliate_reference_id",
+          `An itinerary with affiliate_reference_id '${affiliateRef}' already exists in this session.`,
+          responseMeta(ctx),
+        );
+      }
+
+      if (freshBookEntry.consumedByItineraryId) {
+        return conflictError(
+          "token_already_used",
+          "This booking token has already been consumed by another itinerary.",
+          responseMeta(ctx),
+        );
+      }
+
+      // Magic & header payment failure triggers
+      const paymentDeclined =
+        ctx.control.scenario === "payment-failed" ||
+        body.email!.trim().toLowerCase() === "decline@mock.travelkit.dev" ||
+        firstCardNumber.endsWith("0002");
+
+      if (paymentDeclined) {
+        return paymentFailedError(
+          "Payment authorization failed. The reservation was not created.",
+          responseMeta(ctx, ctx.control.scenario ?? "magic:payment-failed"),
+        );
+      }
+
+      const rng = createPrng(
+        ctx.control.seed !== null
+          ? hashStringToSeed(`itn:${ctx.control.seed}:${affiliateRef}:${freshBookEntry.token}`)
+          : hashStringToSeed(`${ctx.sessionId}:${affiliateRef}:${freshBookEntry.token}`),
+      );
+      const itineraryId = `9${randomDigits(rng, 12)}`;
+      const retrieveToken =
+        ctx.control.seed !== null
+          ? `tk_er_it_${(
+              await sha256Hex(
+                `it:${ctx.control.seed}:${freshBookEntry.quote.propertyId}:${freshBookEntry.quote.roomId}:${freshBookEntry.quote.rateId}:${freshBookEntry.quote.checkin}:${freshBookEntry.quote.checkout}:${affiliateRef}:${freshBookEntry.token}`,
+              )
+            ).slice(0, 32)}`
+          : randomTokenId("tk_er_it");
+      const nowIso = new Date(ctx.nowMs).toISOString();
+
+      const storedRooms: StoredItineraryRoom[] = freshBookEntry.quote.occupancies.map((occ, idx) => {
+        const guest = body.rooms![idx]!;
+        const pricing = freshBookEntry.quote.occupancyPricing[occ.raw]!;
+        return {
+          id: freshBookEntry.quote.roomId,
+          confirmation_id: `TK${randomDigits(rng, 8)}`,
+          bed_group_id: freshBookEntry.quote.bedGroupId,
+          checkin: freshBookEntry.quote.checkin,
+          checkout: freshBookEntry.quote.checkout,
+          number_of_adults: occ.adults,
+          child_ages: occ.childAges,
+          given_name: guest.given_name!.trim(),
+          family_name: guest.family_name!.trim(),
+          status: "booked",
+          smoking: Boolean(guest.smoking),
+          special_request: typeof guest.special_request === "string" ? guest.special_request : undefined,
+          rate: {
+            id: freshBookEntry.quote.rateId,
+            merchant_of_record: freshBookEntry.quote.merchantOfRecord,
+            refundable: freshBookEntry.quote.refundable,
+            cancel_penalties: freshBookEntry.quote.cancelPenalties,
+            pricing,
+          },
+        };
+      });
+
+      const itinerary: StoredItinerary = {
+        itinerary_id: itineraryId,
+        retrieve_token: retrieveToken,
+        property_id: freshBookEntry.quote.propertyId,
+        affiliate_reference_id: affiliateRef,
+        creation_date_time: nowIso,
+        email: body.email!.trim(),
+        phone: validatedPhone,
+        billing_contact: validatedBillingContact,
+        hold,
+        rooms: storedRooms,
+        currency: freshBookEntry.quote.currency,
+        payload_hash: payloadHash,
+      };
+
+      // Persist itinerary BEFORE marking book token consumed so 413 never strands the token.
+      await ctx.store.set(ctx.sessionId, `itinerary:${itineraryId}`, itinerary, ITINERARY_TTL_SECONDS);
+      freshBookEntry.consumedByItineraryId = itineraryId;
+      await ctx.store.set(ctx.sessionId, `book:${token}`, freshBookEntry, QUOTE_TTL_SECONDS);
+      await ctx.store.set(ctx.sessionId, `ref:${affiliateRef}`, itineraryId, ITINERARY_TTL_SECONDS);
+
       return jsonResponse(
         {
-          itinerary_id: existing.itinerary_id,
+          itinerary_id: itineraryId,
           links: {
             retrieve: {
               method: "GET",
-              href: `/v3/itineraries/${existing.itinerary_id}?token=${encodeURIComponent(existing.retrieve_token)}`,
+              href: `/v3/itineraries/${itineraryId}?token=${encodeURIComponent(retrieveToken)}`,
             },
             cancel: {
               method: "DELETE",
-              href: `/v3/itineraries/${existing.itinerary_id}?token=${encodeURIComponent(existing.retrieve_token)}`,
+              href: `/v3/itineraries/${itineraryId}?token=${encodeURIComponent(retrieveToken)}`,
             },
           },
         },
         { ...responseMeta(ctx), status: 201 },
       );
-    }
-    return conflictError(
-      "duplicate_affiliate_reference_id",
-      `An itinerary with affiliate_reference_id '${affiliateRef}' already exists in this session.`,
-      responseMeta(ctx),
-    );
-  }
-
-  if (bookEntry.consumedByItineraryId) {
-    return conflictError(
-      "token_already_used",
-      "This booking token has already been consumed by another itinerary.",
-      responseMeta(ctx),
-    );
-  }
-
-  // Magic & header payment failure triggers
-  const paymentDeclined =
-    ctx.control.scenario === "payment-failed" ||
-    body.email!.trim().toLowerCase() === "decline@mock.travelkit.dev" ||
-    firstCardNumber.endsWith("0002");
-
-  if (paymentDeclined) {
-    return paymentFailedError(
-      "Payment authorization failed. The reservation was not created.",
-      responseMeta(ctx, ctx.control.scenario ?? "magic:payment-failed"),
-    );
-  }
-
-  const rng = createPrng(
-    ctx.control.seed !== null
-      ? hashStringToSeed(`itn:${ctx.control.seed}:${affiliateRef}:${bookEntry.token}`)
-      : hashStringToSeed(`${ctx.sessionId}:${affiliateRef}:${bookEntry.token}`),
-  );
-  const itineraryId = `9${randomDigits(rng, 12)}`;
-  const retrieveToken =
-    ctx.control.seed !== null
-      ? `tk_er_it_${(
-          await sha256Hex(
-            `it:${ctx.control.seed}:${bookEntry.quote.propertyId}:${bookEntry.quote.roomId}:${bookEntry.quote.rateId}:${bookEntry.quote.checkin}:${bookEntry.quote.checkout}:${affiliateRef}:${bookEntry.token}`,
-          )
-        ).slice(0, 32)}`
-      : randomTokenId("tk_er_it");
-  const nowIso = new Date(ctx.nowMs).toISOString();
-
-  const storedRooms: StoredItineraryRoom[] = bookEntry.quote.occupancies.map((occ, idx) => {
-    const guest = body.rooms![idx]!;
-    const pricing = bookEntry.quote.occupancyPricing[occ.raw]!;
-    return {
-      id: bookEntry.quote.roomId,
-      confirmation_id: `TK${randomDigits(rng, 8)}`,
-      bed_group_id: bookEntry.quote.bedGroupId,
-      checkin: bookEntry.quote.checkin,
-      checkout: bookEntry.quote.checkout,
-      number_of_adults: occ.adults,
-      child_ages: occ.childAges,
-      given_name: guest.given_name!.trim(),
-      family_name: guest.family_name!.trim(),
-      status: "booked",
-      smoking: Boolean(guest.smoking),
-      special_request: typeof guest.special_request === "string" ? guest.special_request : undefined,
-      rate: {
-        id: bookEntry.quote.rateId,
-        merchant_of_record: bookEntry.quote.merchantOfRecord,
-        refundable: bookEntry.quote.refundable,
-        cancel_penalties: bookEntry.quote.cancelPenalties,
-        pricing,
-      },
-    };
-  });
-
-  const itinerary: StoredItinerary = {
-    itinerary_id: itineraryId,
-    retrieve_token: retrieveToken,
-    property_id: bookEntry.quote.propertyId,
-    affiliate_reference_id: affiliateRef,
-    creation_date_time: nowIso,
-    email: body.email!.trim(),
-    phone: validatedPhone,
-    billing_contact: validatedBillingContact,
-    hold,
-    rooms: storedRooms,
-    currency: bookEntry.quote.currency,
-  };
-
-  bookEntry.consumedByItineraryId = itineraryId;
-  await ctx.store.set(ctx.sessionId, `book:${token}`, bookEntry, QUOTE_TTL_SECONDS);
-  await ctx.store.set(ctx.sessionId, `itinerary:${itineraryId}`, itinerary, ITINERARY_TTL_SECONDS);
-  await ctx.store.set(ctx.sessionId, `ref:${affiliateRef}`, itineraryId, ITINERARY_TTL_SECONDS);
-
-  return jsonResponse(
-    {
-      itinerary_id: itineraryId,
-      links: {
-        retrieve: {
-          method: "GET",
-          href: `/v3/itineraries/${itineraryId}?token=${encodeURIComponent(retrieveToken)}`,
-        },
-        cancel: {
-          method: "DELETE",
-          href: `/v3/itineraries/${itineraryId}?token=${encodeURIComponent(retrieveToken)}`,
-        },
-      },
     },
-    { ...responseMeta(ctx), status: 201 },
+    {
+      onContention: () =>
+        conflictError(
+          "booking_in_progress",
+          `Concurrent booking in progress for affiliate_reference_id '${affiliateRef}'. Retry shortly.`,
+          responseMeta(ctx),
+        ),
+    },
   );
 }
 
@@ -1474,10 +1521,10 @@ export function createExpediaRapidHandler(options: ExpediaRapidAdapterOptions) {
       requireCustomerIp: path !== "/v3/properties/content" && requireCustomerIp,
       nowMs: realNowMs,
     });
-    if (!authResult.ok && control.sessionId) {
+    if (!authResult.ok) {
       const { nowMs: virtualCheckMs } = await resolveVirtualNowMs(
         options.sessionStore,
-        control.sessionId,
+        control.sessionId ?? "default",
         realNowMs,
         control.clockOffsetSeconds,
       );

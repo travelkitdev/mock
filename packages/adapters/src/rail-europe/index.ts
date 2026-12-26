@@ -6,6 +6,7 @@ import {
   asObject,
   asOptionalString,
   buildPreflightResponse,
+  canonicalJsonStringify,
   computeTimeoutExtraDelayMs,
   createPrng,
   formatMinorUnits,
@@ -20,11 +21,15 @@ import {
   readLimitedJsonBody,
   resolveVirtualNowMs,
   safeDecodePathSegment,
+  sha256Hex,
   sleepMs,
   timingSafeEqual,
   usdToMinorUnits,
+  validateOptionalStorageKeyPart,
   validateStorageKeyPart,
   verifySignedDemoToken,
+  withSessionLock,
+  withSessionLocks,
   type AuthMode,
   type MockControlHeaders,
   type RateLimitState,
@@ -563,6 +568,15 @@ export function createRailEuropeHandler(options: RailEuropeAdapterOptions) {
       }
       const location = locationCheck.value;
 
+      const idemCheck = validateOptionalStorageKeyPart(
+        request.headers.get("idempotency-key"),
+        "Idempotency-Key",
+      );
+      if (!idemCheck.ok) {
+        return eraError(ctx, 400, "invalid_input", idemCheck.error);
+      }
+      const idemKey = idemCheck.value;
+
       let validatedTravelers: Array<{ firstName: string; lastName: string; email?: string }> = [
         { firstName: "Ada", lastName: "Lovelace" },
       ];
@@ -599,47 +613,108 @@ export function createRailEuropeHandler(options: RailEuropeAdapterOptions) {
         }
       }
 
-      const offer = await ctx.store.get<StoredEraOffer>(sessionId, `era_off:${location}`);
-      if (!offer || control.scenario === "token-expired") {
-        return eraError(ctx, 410, "offer_expired", "Rail offer expired or not found.");
-      }
-      if (offer.consumedByBookingId) {
-        return eraError(ctx, 409, "offer_already_booked", "This rail offer has already been prebooked.");
-      }
-      if (offer.magic === "sold-out" || control.scenario === "sold-out") {
-        return eraError(ctx, 409, "seats_unavailable", "Selected train seats are sold out.", {
-          scenarioApplied: control.scenario ?? "magic:sold-out",
-        });
-      }
+      const payloadHash = await sha256Hex(
+        canonicalJsonStringify({ location, travelers: validatedTravelers }),
+      );
+      const lockKeys = [
+        ...(idemKey ? [`era_idem_lk:${idemKey}`] : []),
+        `era_off_lk:${location}`,
+      ];
 
-      const priceChanged = offer.magic === "price-changed" || control.scenario === "price-changed";
-      const finalMinor = priceChanged ? applyPercentMinor(offer.amountMinor, 12) : offer.amountMinor;
-      const finalAmount = Number(formatMinorUnits(finalMinor, offer.currency));
-      const rng = createPrng(hashStringToSeed(`${sessionId}:${location}`));
-      const bookingId = randomTokenId("tk_era_bk", 8);
-      const bookingRef = `ERA${randomDigits(rng, 6)}`;
+      return withSessionLocks(
+        ctx.store,
+        sessionId,
+        lockKeys,
+        async () => {
+          if (idemKey) {
+            const existingIdem = await ctx.store.get<{
+              bookingId: string;
+              payloadHash: string;
+              priceChanged: boolean;
+            }>(sessionId, `era_idem:${idemKey}`);
+            if (existingIdem) {
+              if (existingIdem.payloadHash !== payloadHash) {
+                return eraError(
+                  ctx,
+                  409,
+                  "idempotency_conflict",
+                  `Idempotency-Key '${idemKey}' was already used with a different booking payload.`,
+                );
+              }
+              const existingBooking = await ctx.store.get<StoredEraBooking>(
+                sessionId,
+                `era_bk:${existingIdem.bookingId}`,
+              );
+              if (existingBooking) {
+                return jsonResponse(
+                  { ...existingBooking, priceChanged: existingIdem.priceChanged },
+                  { ...eraMeta(ctx), status: 201 },
+                );
+              }
+            }
+          }
 
-      const booking: StoredEraBooking = {
-        id: bookingId,
-        bookingReference: bookingRef,
-        bookingStatus: "PREBOOKED",
-        offerLocation: location,
-        origin: offer.originName,
-        destination: offer.destinationName,
-        departure: offer.departure,
-        trainNumber: offer.trainNumber,
-        totalPrice: { amount: finalAmount, currency: offer.currency },
-        travelers: validatedTravelers,
-        tickets: [],
-        createdAt: new Date(nowMs).toISOString(),
-      };
+          const offer = await ctx.store.get<StoredEraOffer>(sessionId, `era_off:${location}`);
+          if (!offer || control.scenario === "token-expired") {
+            return eraError(ctx, 410, "offer_expired", "Rail offer expired or not found.");
+          }
+          if (offer.consumedByBookingId) {
+            return eraError(ctx, 409, "offer_already_booked", "This rail offer has already been prebooked.");
+          }
+          if (offer.magic === "sold-out" || control.scenario === "sold-out") {
+            return eraError(ctx, 409, "seats_unavailable", "Selected train seats are sold out.", {
+              scenarioApplied: control.scenario ?? "magic:sold-out",
+            });
+          }
 
-      offer.consumedByBookingId = bookingId;
-      await ctx.store.set(sessionId, `era_off:${location}`, offer, OFFER_TTL_SECONDS);
-      await ctx.store.set(sessionId, `era_bk:${bookingId}`, booking, BOOKING_TTL_SECONDS);
-      return jsonResponse(
-        { ...booking, priceChanged },
-        { ...eraMeta(ctx, priceChanged ? (control.scenario ?? "magic:price-changed") : control.scenario), status: 201 },
+          const priceChanged = offer.magic === "price-changed" || control.scenario === "price-changed";
+          const finalMinor = priceChanged ? applyPercentMinor(offer.amountMinor, 12) : offer.amountMinor;
+          const finalAmount = Number(formatMinorUnits(finalMinor, offer.currency));
+          const rng = createPrng(hashStringToSeed(`${sessionId}:${location}`));
+          const bookingId = randomTokenId("tk_era_bk", 8);
+          const bookingRef = `ERA${randomDigits(rng, 6)}`;
+
+          const booking: StoredEraBooking = {
+            id: bookingId,
+            bookingReference: bookingRef,
+            bookingStatus: "PREBOOKED",
+            offerLocation: location,
+            origin: offer.originName,
+            destination: offer.destinationName,
+            departure: offer.departure,
+            trainNumber: offer.trainNumber,
+            totalPrice: { amount: finalAmount, currency: offer.currency },
+            travelers: validatedTravelers,
+            tickets: [],
+            createdAt: new Date(nowMs).toISOString(),
+          };
+
+          // Persist booking BEFORE marking offer consumed so 413 never strands the offer.
+          await ctx.store.set(sessionId, `era_bk:${bookingId}`, booking, BOOKING_TTL_SECONDS);
+          offer.consumedByBookingId = bookingId;
+          await ctx.store.set(sessionId, `era_off:${location}`, offer, OFFER_TTL_SECONDS);
+          if (idemKey) {
+            await ctx.store.set(
+              sessionId,
+              `era_idem:${idemKey}`,
+              { bookingId, payloadHash, priceChanged },
+              BOOKING_TTL_SECONDS,
+            );
+          }
+          return jsonResponse(
+            { ...booking, priceChanged },
+            { ...eraMeta(ctx, priceChanged ? (control.scenario ?? "magic:price-changed") : control.scenario), status: 201 },
+          );
+        },
+        {
+          onContention: () =>
+            eraError(
+              ctx,
+              409,
+              "booking_in_progress",
+              "Concurrent booking in progress for this rail offer. Retry shortly.",
+            ),
+        },
       );
     }
 
@@ -655,31 +730,45 @@ export function createRailEuropeHandler(options: RailEuropeAdapterOptions) {
       if (!idCheck.ok) {
         return eraError(ctx, 400, "invalid_input", idCheck.error);
       }
-      const booking = await ctx.store.get<StoredEraBooking>(sessionId, `era_bk:${id}`);
-      if (!booking) return eraError(ctx, 404, "not_found", `Booking '${id}' not found.`);
-      if (booking.bookingStatus === "REFUNDED") {
-        return eraError(
-          ctx,
-          409,
-          "booking_refunded",
-          `Booking '${id}' has already been refunded and cannot be confirmed.`,
-        );
-      }
-      if (control.scenario === "payment-failed") {
-        return eraError(ctx, 402, "payment_declined", "Simulated rail checkout payment failure.", {
-          scenarioApplied: "payment-failed",
-        });
-      }
-      const rng = createPrng(hashStringToSeed(`${sessionId}:${id}`));
-      booking.bookingStatus = "INVOICED";
-      booking.confirmedAt = new Date(nowMs).toISOString();
-      booking.tickets = booking.travelers.map((_, i) => ({
-        ticketNumber: `TK-RAIL-${randomDigits(rng, 8)}`,
-        coach: String(4 + i),
-        seat: `${12 + i}A`,
-      }));
-      await ctx.store.set(sessionId, `era_bk:${id}`, booking, BOOKING_TTL_SECONDS);
-      return jsonResponse(booking, eraMeta(ctx));
+      return withSessionLock(
+        ctx.store,
+        sessionId,
+        `era_bk_lk:${id}`,
+        async () => {
+          const booking = await ctx.store.get<StoredEraBooking>(sessionId, `era_bk:${id}`);
+          if (!booking) return eraError(ctx, 404, "not_found", `Booking '${id}' not found.`);
+          if (booking.bookingStatus === "REFUNDED") {
+            return eraError(
+              ctx,
+              409,
+              "booking_refunded",
+              `Booking '${id}' has already been refunded and cannot be confirmed.`,
+            );
+          }
+          if (booking.bookingStatus === "INVOICED") {
+            return jsonResponse(booking, eraMeta(ctx));
+          }
+          if (control.scenario === "payment-failed") {
+            return eraError(ctx, 402, "payment_declined", "Simulated rail checkout payment failure.", {
+              scenarioApplied: "payment-failed",
+            });
+          }
+          const rng = createPrng(hashStringToSeed(`${sessionId}:${id}`));
+          booking.bookingStatus = "INVOICED";
+          booking.confirmedAt = new Date(nowMs).toISOString();
+          booking.tickets = booking.travelers.map((_, i) => ({
+            ticketNumber: `TK-RAIL-${randomDigits(rng, 8)}`,
+            coach: String(4 + i),
+            seat: `${12 + i}A`,
+          }));
+          await ctx.store.set(sessionId, `era_bk:${id}`, booking, BOOKING_TTL_SECONDS);
+          return jsonResponse(booking, eraMeta(ctx));
+        },
+        {
+          onContention: () =>
+            eraError(ctx, 409, "booking_in_progress", `Concurrent operation in progress for booking '${id}'.`),
+        },
+      );
     }
 
     // 4. GET /bookings/{id}
@@ -711,22 +800,33 @@ export function createRailEuropeHandler(options: RailEuropeAdapterOptions) {
       if (!idCheck.ok) {
         return eraError(ctx, 400, "invalid_input", idCheck.error);
       }
-      const booking = await ctx.store.get<StoredEraBooking>(sessionId, `era_bk:${id}`);
-      if (!booking) return eraError(ctx, 404, "not_found", `Booking '${id}' not found.`);
-      if (booking.bookingStatus === "REFUNDED") {
-        return eraError(ctx, 409, "already_refunded", `Booking '${id}' is already refunded.`);
-      }
-      booking.bookingStatus = "REFUNDED";
-      booking.refundedAt = new Date(nowMs).toISOString();
-      await ctx.store.set(sessionId, `era_bk:${id}`, booking, BOOKING_TTL_SECONDS);
-      return jsonResponse(
-        {
-          id: randomTokenId("tk_era_ref", 8),
-          bookingId: id,
-          status: "CONFIRMED",
-          refundAmount: booking.totalPrice,
+      return withSessionLock(
+        ctx.store,
+        sessionId,
+        `era_bk_lk:${id}`,
+        async () => {
+          const booking = await ctx.store.get<StoredEraBooking>(sessionId, `era_bk:${id}`);
+          if (!booking) return eraError(ctx, 404, "not_found", `Booking '${id}' not found.`);
+          if (booking.bookingStatus === "REFUNDED") {
+            return eraError(ctx, 409, "already_refunded", `Booking '${id}' is already refunded.`);
+          }
+          booking.bookingStatus = "REFUNDED";
+          booking.refundedAt = new Date(nowMs).toISOString();
+          await ctx.store.set(sessionId, `era_bk:${id}`, booking, BOOKING_TTL_SECONDS);
+          return jsonResponse(
+            {
+              id: randomTokenId("tk_era_ref", 8),
+              bookingId: id,
+              status: "CONFIRMED",
+              refundAmount: booking.totalPrice,
+            },
+            { ...eraMeta(ctx), status: 201 },
+          );
         },
-        { ...eraMeta(ctx), status: 201 },
+        {
+          onContention: () =>
+            eraError(ctx, 409, "refund_in_progress", `Concurrent refund in progress for booking '${id}'.`),
+        },
       );
     }
 

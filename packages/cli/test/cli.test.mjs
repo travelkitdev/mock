@@ -357,3 +357,213 @@ test("TRAVELKIT_MOCK_QUIET=1 suppresses the startup banner", async () => {
   const out = await startupOutput([], { TRAVELKIT_MOCK_QUIET: "1" });
   assert.doesNotMatch(out, /Disclaimer:/);
 });
+
+test("v0.2.3 #9 CLI virtual clock updates OCTO, RateHawk, and Duffel reservations when X-TravelKit-Session header is absent", async () => {
+  const running = await startMockServer({ port: 0, quiet: true });
+
+  const dispatchServer = async (method, reqPath, headers = {}, bodyStr = undefined) => {
+    try {
+      const res = await fetch(`${running.url}${reqPath}`, {
+        method,
+        headers,
+        body: bodyStr,
+      });
+      return { status: res.status, json: await res.json() };
+    } catch (err) {
+      const code = err?.cause?.code ?? err?.code;
+      if (code !== "EPERM" && code !== "EACCES") throw err;
+      // Fallback for sandboxes blocking loopback connect(): invoke the live CLI server listener directly.
+      const lowerHeaders = {};
+      for (const [k, v] of Object.entries(headers)) lowerHeaders[k.toLowerCase()] = v;
+      const bodyBuf = bodyStr !== undefined ? Buffer.from(bodyStr, "utf8") : null;
+      const req = Object.assign(new EventEmitter(), {
+        method,
+        url: reqPath,
+        headers: lowerHeaders,
+        resume() {},
+        destroy() {},
+        async *[Symbol.asyncIterator]() {
+          if (bodyBuf) yield bodyBuf;
+        },
+      });
+      let status = 0;
+      const chunks = [];
+      await new Promise((resolve) => {
+        const res = {
+          headersSent: false,
+          writeHead(codeNum) {
+            status = codeNum;
+            this.headersSent = true;
+          },
+          end(chunk) {
+            if (chunk) chunks.push(Buffer.from(chunk));
+            resolve();
+          },
+        };
+        running.server.emit("request", req, res);
+      });
+      return { status, json: JSON.parse(Buffer.concat(chunks).toString("utf8")) };
+    }
+  };
+
+  try {
+    const futureDate = new Date(Date.now() + 30 * 86_400_000).toISOString().slice(0, 10);
+    const checkoutDate = new Date(Date.now() + 32 * 86_400_000).toISOString().slice(0, 10);
+
+    // 1. Create OCTO ON_HOLD booking WITHOUT X-TravelKit-Session
+    const octoHeaders = {
+      Authorization: "Bearer tk_octo_demo_token",
+      "Content-Type": "application/json",
+    };
+    const octoAvail = await dispatchServer(
+      "POST",
+      "/octo/availability",
+      octoHeaders,
+      JSON.stringify({
+        productId: "prod_tk_bosphorus_cruise",
+        optionId: "opt_standard",
+        localDateStart: futureDate,
+      }),
+    );
+    assert.equal(octoAvail.status, 200);
+    const octoHold = await dispatchServer(
+      "POST",
+      "/octo/bookings",
+      octoHeaders,
+      JSON.stringify({
+        productId: "prod_tk_bosphorus_cruise",
+        optionId: "opt_standard",
+        availabilityId: octoAvail.json[0].id,
+        unitItems: [{ unitId: "unit_adult" }],
+      }),
+    );
+    assert.equal(octoHold.status, 200);
+    assert.equal(octoHold.json.status, "ON_HOLD");
+    const octoUuid = octoHold.json.uuid;
+
+    // 2. Create RateHawk booking form (15-min hold) WITHOUT X-TravelKit-Session
+    const rhHeaders = {
+      Authorization: `Basic ${btoa("tk_etg_key_id:tk_etg_demo_secret")}`,
+      "Content-Type": "application/json",
+    };
+    const rhSerp = await dispatchServer(
+      "POST",
+      "/ratehawk/search/serp/region",
+      rhHeaders,
+      JSON.stringify({ checkin: futureDate, checkout: checkoutDate, region_id: 2395, currency: "EUR" }),
+    );
+    const rhPb = await dispatchServer(
+      "POST",
+      "/ratehawk/hotel/prebook",
+      rhHeaders,
+      JSON.stringify({ hash: rhSerp.json.data.hotels[0].rates[0].book_hash }),
+    );
+    const rhForm = await dispatchServer(
+      "POST",
+      "/ratehawk/hotel/order/booking/form",
+      rhHeaders,
+      JSON.stringify({
+        partner_order_id: "cli-vclock-rh-1",
+        book_hash: rhPb.json.data.hotels[0].rates[0].book_hash,
+      }),
+    );
+    assert.equal(rhForm.status, 200);
+    const rhPayment = rhForm.json.data.payment_types[0];
+
+    // 3. Create Duffel hold order (24h expiry) WITHOUT X-TravelKit-Session
+    const dfHeaders = {
+      Authorization: "Bearer duffel_test_tk_demo",
+      "Duffel-Version": "v2",
+      "Content-Type": "application/json",
+    };
+    const dfOrq = await dispatchServer(
+      "POST",
+      "/duffel/air/offer_requests",
+      dfHeaders,
+      JSON.stringify({
+        data: {
+          slices: [{ origin: "IST", destination: "LHR", departure_date: futureDate }],
+          passengers: [{ type: "adult" }],
+        },
+      }),
+    );
+    const dfOffer = dfOrq.json.data.offers[0];
+    const dfHold = await dispatchServer(
+      "POST",
+      "/duffel/air/orders",
+      dfHeaders,
+      JSON.stringify({
+        data: {
+          type: "hold",
+          selected_offers: [dfOffer.id],
+          passengers: [
+            { id: dfOffer.passengers[0].id, given_name: "Ada", family_name: "Lovelace", born_on: "1990-05-10" },
+          ],
+        },
+      }),
+    );
+    assert.equal(dfHold.status, 201);
+    const dfOrderId = dfHold.json.data.id;
+    assert.equal(dfHold.json.data.cancelled_at, null);
+
+    // 4. Advance virtual clock by 30 minutes WITHOUT X-TravelKit-Session -> OCTO & RateHawk expire immediately!
+    const adv30m = await dispatchServer(
+      "POST",
+      "/_control/advance-time",
+      { "Content-Type": "application/json" },
+      JSON.stringify({ seconds: 1800 }),
+    );
+    assert.equal(adv30m.status, 200);
+    assert.equal(adv30m.json.flushedExpirations, 2, "Expected both OCTO hold and RateHawk form to expire");
+
+    const octoAfter = await dispatchServer("GET", `/octo/bookings/${octoUuid}`, octoHeaders);
+    assert.equal(octoAfter.status, 200);
+    assert.equal(octoAfter.json.status, "EXPIRED");
+
+    const octoConfirmAfter = await dispatchServer(
+      "POST",
+      `/octo/bookings/${octoUuid}/confirm`,
+      octoHeaders,
+      JSON.stringify({ contact: { fullName: "Ada", emailAddress: "ada@example.com" } }),
+    );
+    assert.equal(octoConfirmAfter.status, 409);
+    assert.equal(octoConfirmAfter.json.error, "BOOKING_EXPIRED");
+
+    const rhFinishAfter = await dispatchServer(
+      "POST",
+      "/ratehawk/hotel/order/booking/finish",
+      rhHeaders,
+      JSON.stringify({
+        partner: { partner_order_id: "cli-vclock-rh-1" },
+        payment_type: rhPayment,
+        user: { email: "ada@example.com" },
+      }),
+    );
+    assert.equal(rhFinishAfter.status, 410);
+    assert.equal(rhFinishAfter.json.error, "order_expired");
+
+    // 5. Advance virtual clock another 25 hours WITHOUT X-TravelKit-Session -> Duffel hold order cancels!
+    const adv25h = await dispatchServer(
+      "POST",
+      "/_control/advance-time",
+      { "Content-Type": "application/json" },
+      JSON.stringify({ seconds: 90000 }),
+    );
+    assert.equal(adv25h.status, 200);
+    assert.equal(adv25h.json.flushedExpirations, 1, "Expected Duffel hold order to expire");
+
+    const dfAfter = await dispatchServer("GET", `/duffel/air/orders/${dfOrderId}`, dfHeaders);
+    assert.equal(dfAfter.status, 200);
+    assert.notEqual(dfAfter.json.data.cancelled_at, null);
+    assert.equal(dfAfter.json.data.payment_status.awaiting_payment, false);
+
+    // 6. Control webhooks log (without X-TravelKit-Session) recorded all three expiry events
+    const wh = await dispatchServer("GET", "/_control/webhooks");
+    assert.equal(wh.status, 200);
+    assert.ok(wh.json.events.some((e) => e.provider === "octo" && e.eventType === "booking.expired" && e.resourceId === octoUuid));
+    assert.ok(wh.json.events.some((e) => e.provider === "ratehawk" && e.eventType === "order.expired" && e.resourceId === "cli-vclock-rh-1"));
+    assert.ok(wh.json.events.some((e) => e.provider === "duffel" && e.eventType === "order.cancelled" && e.resourceId === dfOrderId));
+  } finally {
+    await running.close();
+  }
+});

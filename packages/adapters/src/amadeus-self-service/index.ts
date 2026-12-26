@@ -5,6 +5,7 @@ import {
   asObject,
   asOptionalString,
   buildPreflightResponse,
+  canonicalJsonStringify,
   computeTimeoutExtraDelayMs,
   createPrng,
   formatMinorUnits,
@@ -21,6 +22,7 @@ import {
   readLimitedJsonBody,
   resolveVirtualNowMs,
   safeDecodePathSegment,
+  sha256Hex,
   sleepMs,
   timingSafeEqual,
   todayIsoUtc,
@@ -662,77 +664,98 @@ export function createAmadeusSelfServiceHandler(options: AmadeusSelfServiceAdapt
       const idemCheck = validateOptionalStorageKeyPart(request.headers.get("idempotency-key"), "Idempotency-Key");
       if (!idemCheck.ok) return amaError(ctx, 400, 477, "INVALID HEADER", idemCheck.error);
       const idemKey = idemCheck.value;
+
+      const dataObj = asObject(parsedBody.data.data);
+      const rawOffers = dataObj ? asArray(dataObj.flightOffers) : null;
+      const rawTravelers = dataObj ? asArray(dataObj.travelers) : null;
+      if (!rawOffers || rawOffers.length === 0 || !rawTravelers || rawTravelers.length === 0) {
+        return amaError(ctx, 400, 32171, "MANDATORY DATA MISSING", "data.flightOffers and data.travelers are required.");
+      }
+
+      const offerObjects: Record<string, unknown>[] = [];
+      for (let i = 0; i < rawOffers.length; i++) {
+        const obj = asObject(rawOffers[i]);
+        if (!obj) {
+          return amaError(ctx, 400, 477, "INVALID FORMAT", `data.flightOffers[${i}] must be a flight-offer object.`);
+        }
+        const destCheck = extractSafeDestinationCode(obj);
+        if (!destCheck.ok) {
+          return amaError(ctx, 400, 477, "INVALID FORMAT", destCheck.error);
+        }
+        offerObjects.push(obj);
+      }
+
+      const validatedTravelers: StoredFlightOrder["travelers"] = [];
+      for (let i = 0; i < rawTravelers.length; i++) {
+        const t = asObject(rawTravelers[i]);
+        if (!t) {
+          return amaError(ctx, 400, 477, "INVALID FORMAT", `data.travelers[${i}] must be an object.`);
+        }
+        const idCheck = asOptionalString(t.id);
+        if (!idCheck.ok) {
+          return amaError(ctx, 400, 477, "INVALID FORMAT", `data.travelers[${i}].id must be a string.`);
+        }
+        let firstName = "JANE";
+        let lastName = "DOE";
+        if (t.name !== undefined && t.name !== null) {
+          const nameObj = asObject(t.name);
+          if (!nameObj) {
+            return amaError(ctx, 400, 477, "INVALID FORMAT", `data.travelers[${i}].name must be an object.`);
+          }
+          const fnCheck = asOptionalString(nameObj.firstName);
+          const lnCheck = asOptionalString(nameObj.lastName);
+          if (!fnCheck.ok || !lnCheck.ok) {
+            return amaError(ctx, 400, 477, "INVALID FORMAT", `data.travelers[${i}].name fields must be strings.`);
+          }
+          if (fnCheck.value) firstName = fnCheck.value;
+          if (lnCheck.value) lastName = lnCheck.value;
+        }
+        let emailAddress: string | undefined;
+        if (t.contact !== undefined && t.contact !== null) {
+          const contactObj = asObject(t.contact);
+          if (!contactObj) {
+            return amaError(ctx, 400, 477, "INVALID FORMAT", `data.travelers[${i}].contact must be an object.`);
+          }
+          const emailCheck = asOptionalString(contactObj.emailAddress);
+          if (!emailCheck.ok) {
+            return amaError(ctx, 400, 477, "INVALID FORMAT", `data.travelers[${i}].contact.emailAddress must be a string.`);
+          }
+          emailAddress = emailCheck.value;
+        }
+        validatedTravelers.push({
+          id: idCheck.value ?? String(i + 1),
+          name: { firstName, lastName },
+          ...(emailAddress ? { contact: { emailAddress } } : {}),
+        });
+      }
+
+      const payloadHash = await sha256Hex(
+        canonicalJsonStringify({ flightOffers: offerObjects, travelers: validatedTravelers }),
+      );
+
       const createOrderBody = async (): Promise<Response> => {
         if (idemKey) {
-          const existingId = await ctx.store.get<string>(sessionId, `ama_idem:${idemKey}`);
-          if (existingId) {
+          const existingIdem = await ctx.store.get<
+            string | { orderId: string; payloadHash?: string }
+          >(sessionId, `ama_idem:${idemKey}`);
+          if (existingIdem) {
+            if (
+              typeof existingIdem === "object" &&
+              existingIdem.payloadHash &&
+              existingIdem.payloadHash !== payloadHash
+            ) {
+              return amaError(
+                ctx,
+                409,
+                34658,
+                "idempotency_conflict",
+                `Idempotency-Key '${idemKey}' was already used with a different flight order payload.`,
+              );
+            }
+            const existingId = typeof existingIdem === "string" ? existingIdem : existingIdem.orderId;
             const existing = await ctx.store.get<StoredFlightOrder>(sessionId, `ama_ord:${existingId}`);
             if (existing) return jsonResponse({ data: existing }, { ...amaMeta(ctx), status: 201 });
           }
-        }
-
-        const dataObj = asObject(parsedBody.data.data);
-        const rawOffers = dataObj ? asArray(dataObj.flightOffers) : null;
-        const rawTravelers = dataObj ? asArray(dataObj.travelers) : null;
-        if (!rawOffers || rawOffers.length === 0 || !rawTravelers || rawTravelers.length === 0) {
-          return amaError(ctx, 400, 32171, "MANDATORY DATA MISSING", "data.flightOffers and data.travelers are required.");
-        }
-
-        const offerObjects: Record<string, unknown>[] = [];
-        for (let i = 0; i < rawOffers.length; i++) {
-          const obj = asObject(rawOffers[i]);
-          if (!obj) {
-            return amaError(ctx, 400, 477, "INVALID FORMAT", `data.flightOffers[${i}] must be a flight-offer object.`);
-          }
-          const destCheck = extractSafeDestinationCode(obj);
-          if (!destCheck.ok) {
-            return amaError(ctx, 400, 477, "INVALID FORMAT", destCheck.error);
-          }
-          offerObjects.push(obj);
-        }
-
-        const validatedTravelers: StoredFlightOrder["travelers"] = [];
-        for (let i = 0; i < rawTravelers.length; i++) {
-          const t = asObject(rawTravelers[i]);
-          if (!t) {
-            return amaError(ctx, 400, 477, "INVALID FORMAT", `data.travelers[${i}] must be an object.`);
-          }
-          const idCheck = asOptionalString(t.id);
-          if (!idCheck.ok) {
-            return amaError(ctx, 400, 477, "INVALID FORMAT", `data.travelers[${i}].id must be a string.`);
-          }
-          let firstName = "JANE";
-          let lastName = "DOE";
-          if (t.name !== undefined && t.name !== null) {
-            const nameObj = asObject(t.name);
-            if (!nameObj) {
-              return amaError(ctx, 400, 477, "INVALID FORMAT", `data.travelers[${i}].name must be an object.`);
-            }
-            const fnCheck = asOptionalString(nameObj.firstName);
-            const lnCheck = asOptionalString(nameObj.lastName);
-            if (!fnCheck.ok || !lnCheck.ok) {
-              return amaError(ctx, 400, 477, "INVALID FORMAT", `data.travelers[${i}].name fields must be strings.`);
-            }
-            if (fnCheck.value) firstName = fnCheck.value;
-            if (lnCheck.value) lastName = lnCheck.value;
-          }
-          let emailAddress: string | undefined;
-          if (t.contact !== undefined && t.contact !== null) {
-            const contactObj = asObject(t.contact);
-            if (!contactObj) {
-              return amaError(ctx, 400, 477, "INVALID FORMAT", `data.travelers[${i}].contact must be an object.`);
-            }
-            const emailCheck = asOptionalString(contactObj.emailAddress);
-            if (!emailCheck.ok) {
-              return amaError(ctx, 400, 477, "INVALID FORMAT", `data.travelers[${i}].contact.emailAddress must be a string.`);
-            }
-            emailAddress = emailCheck.value;
-          }
-          validatedTravelers.push({
-            id: idCheck.value ?? String(i + 1),
-            name: { firstName, lastName },
-            ...(emailAddress ? { contact: { emailAddress } } : {}),
-          });
         }
 
         const firstDestCheck = extractSafeDestinationCode(offerObjects[0]!);
@@ -773,7 +796,12 @@ export function createAmadeusSelfServiceHandler(options: AmadeusSelfServiceAdapt
 
         await ctx.store.set(sessionId, `ama_ord:${orderId}`, order, ORDER_TTL_SECONDS);
         if (idemKey) {
-          await ctx.store.set(sessionId, `ama_idem:${idemKey}`, orderId, ORDER_TTL_SECONDS);
+          await ctx.store.set(
+            sessionId,
+            `ama_idem:${idemKey}`,
+            { orderId, payloadHash },
+            ORDER_TTL_SECONDS,
+          );
         }
 
         return jsonResponse({ data: order }, { ...amaMeta(ctx), status: 201 });
@@ -799,19 +827,35 @@ export function createAmadeusSelfServiceHandler(options: AmadeusSelfServiceAdapt
       const idCheck = validateStorageKeyPart(id, "flightOrderId");
       if (!idCheck.ok) return amaError(ctx, 400, 477, "INVALID FORMAT", idCheck.error);
 
-      const order = await ctx.store.get<StoredFlightOrder>(sessionId, `ama_ord:${id}`);
-      if (!order) {
-        return amaError(ctx, 404, 1797, "NOT FOUND", `Flight order '${id}' not found in active session.`);
-      }
       if (request.method === "GET") {
+        const order = await ctx.store.get<StoredFlightOrder>(sessionId, `ama_ord:${id}`);
+        if (!order) {
+          return amaError(ctx, 404, 1797, "NOT FOUND", `Flight order '${id}' not found in active session.`);
+        }
         return jsonResponse({ data: order }, amaMeta(ctx));
       }
-      if (order.status === "CANCELLED") {
-        return amaError(ctx, 409, 34656, "ALREADY CANCELLED", `Flight order '${id}' is already cancelled.`);
-      }
-      order.status = "CANCELLED";
-      await ctx.store.set(sessionId, `ama_ord:${id}`, order, ORDER_TTL_SECONDS);
-      return jsonResponse(null, { ...amaMeta(ctx), status: 204 });
+
+      return withSessionLock(
+        ctx.store,
+        sessionId,
+        `ama_ord_lk:${id}`,
+        async () => {
+          const order = await ctx.store.get<StoredFlightOrder>(sessionId, `ama_ord:${id}`);
+          if (!order) {
+            return amaError(ctx, 404, 1797, "NOT FOUND", `Flight order '${id}' not found in active session.`);
+          }
+          if (order.status === "CANCELLED") {
+            return amaError(ctx, 409, 34656, "ALREADY CANCELLED", `Flight order '${id}' is already cancelled.`);
+          }
+          order.status = "CANCELLED";
+          await ctx.store.set(sessionId, `ama_ord:${id}`, order, ORDER_TTL_SECONDS);
+          return jsonResponse(null, { ...amaMeta(ctx), status: 204 });
+        },
+        {
+          onContention: () =>
+            amaError(ctx, 409, 34657, "IN PROGRESS", `Concurrent cancellation in progress for flight order '${id}'.`),
+        },
+      );
     }
 
     return amaError(ctx, 404, 38196, "RESOURCE NOT FOUND", `Unsupported Amadeus Self-Service compatibility endpoint: ${request.method} ${path}.`);

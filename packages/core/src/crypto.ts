@@ -53,6 +53,51 @@ export function randomTokenId(prefix: string, byteLength = 16): string {
   return `${prefix}_${bytesToHex(bytes)}`;
 }
 
+/**
+ * Generates cryptographically random decimal digits via Web Crypto CSPRNG
+ * using rejection sampling to eliminate modulo bias.
+ */
+export function cryptoRandomDigits(length: number, leadingNonZero = false): string {
+  let out = "";
+  const buf = new Uint8Array(Math.max(16, length * 2));
+  while (out.length < length) {
+    crypto.getRandomValues(buf);
+    for (let i = 0; i < buf.length && out.length < length; i++) {
+      const b = buf[i]!;
+      if (out.length === 0 && leadingNonZero) {
+        if (b >= 243) continue; // 243 = 27 * 9 -> uniform 1..9
+        out += String((b % 9) + 1);
+      } else {
+        if (b >= 250) continue; // 250 = 25 * 10 -> uniform 0..9
+        out += String(b % 10);
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Canonical JSON serialization with sorted object keys so semantically identical
+ * payloads hash identically regardless of property insertion order.
+ */
+export function canonicalJsonStringify(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => (item === undefined ? "null" : canonicalJsonStringify(item))).join(",")}]`;
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  const pairs: string[] = [];
+  for (const k of keys) {
+    const v = obj[k];
+    if (v === undefined) continue;
+    pairs.push(`${JSON.stringify(k)}:${canonicalJsonStringify(v)}`);
+  }
+  return `{${pairs.join(",")}}`;
+}
+
 const DEFAULT_DEMO_TOKEN_SIGNING_KEY = "travelkit-sandbox-stateless-token-v1";
 
 function toBase64Url(input: string): string {

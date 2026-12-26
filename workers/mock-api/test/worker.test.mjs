@@ -1466,6 +1466,26 @@ test("#1 BookingSessionDO setIfAbsent is atomic under parallel calls and dedupli
 
   // Full Worker + DO parallel OCTO POST /bookings test
   const env = { BOOKING_SESSIONS: namespace, SESSION_HASH_SECRET: "do-conc-secret" };
+  const availRes = await handleWorkerRequest(
+    new Request("https://mock.travelkit.dev/octo/availability", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${OCTO_DEMO_TOKEN}`,
+        "Content-Type": "application/json",
+        "X-TravelKit-Session": "worker-octo-conc",
+      },
+      body: JSON.stringify({
+        productId: "prod_tk_bosphorus_cruise",
+        optionId: "opt_standard",
+        localDateStart: "2027-07-01",
+      }),
+    }),
+    env,
+    { now: () => FIXED_NOW_MS },
+  );
+  assert.equal(availRes.status, 200);
+  const availSlots = await availRes.json();
+
   const makeReq = () =>
     handleWorkerRequest(
       new Request("https://mock.travelkit.dev/octo/bookings", {
@@ -1479,7 +1499,7 @@ test("#1 BookingSessionDO setIfAbsent is atomic under parallel calls and dedupli
         body: JSON.stringify({
           productId: "prod_tk_bosphorus_cruise",
           optionId: "opt_standard",
-          availabilityId: "2027-07-01T10:00:00Z",
+          availabilityId: availSlots[0].id,
           unitItems: [{ unitId: "unit_adult" }],
         }),
       }),
@@ -1502,7 +1522,33 @@ test("#10 Anonymous cookie session isolation keeps two browser clients behind th
   const env = { SESSION_HASH_SECRET: "cookie-isolation-secret" };
   const sharedIp = "203.0.113.80";
 
-  // 1. Browser Client A creates an OCTO booking (no X-TravelKit-Session, no Cookie yet -> receives Set-Cookie)
+  // 1. Same-origin Browser Client A fetches availability (receives Set-Cookie) and creates an OCTO booking
+  const clientAAvailRes = await handleWorkerRequest(
+    new Request("https://mock.travelkit.dev/octo/availability", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${OCTO_DEMO_TOKEN}`,
+        "Content-Type": "application/json",
+        "CF-Connecting-IP": sharedIp,
+        "Sec-Fetch-Site": "same-origin",
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+      },
+      body: JSON.stringify({
+        productId: "prod_tk_bosphorus_cruise",
+        optionId: "opt_standard",
+        localDateStart: "2027-07-01",
+      }),
+    }),
+    env,
+    { sessionStore: store, now: () => FIXED_NOW_MS },
+  );
+  assert.equal(clientAAvailRes.status, 200);
+  assert.equal(clientAAvailRes.headers.get("X-TravelKit-Session-Source"), "cookie-issued");
+  const setCookieA = clientAAvailRes.headers.get("Set-Cookie") ?? "";
+  assert.match(setCookieA, /^tk_mock_session=anon-[a-zA-Z0-9-]+\.[a-f0-9]{32}; Path=\/; HttpOnly; Secure; SameSite=None; Max-Age=3600$/);
+  const cookiePairA = setCookieA.split(";")[0];
+  const clientASlots = await clientAAvailRes.json();
+
   const clientABookRes = await handleWorkerRequest(
     new Request("https://mock.travelkit.dev/octo/bookings", {
       method: "POST",
@@ -1510,12 +1556,14 @@ test("#10 Anonymous cookie session isolation keeps two browser clients behind th
         Authorization: `Bearer ${OCTO_DEMO_TOKEN}`,
         "Content-Type": "application/json",
         "CF-Connecting-IP": sharedIp,
+        "Sec-Fetch-Site": "same-origin",
+        Cookie: cookiePairA,
         "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
       },
       body: JSON.stringify({
         productId: "prod_tk_bosphorus_cruise",
         optionId: "opt_standard",
-        availabilityId: "2027-07-01T10:00:00Z",
+        availabilityId: clientASlots[0].id,
         unitItems: [{ unitId: "unit_adult" }],
       }),
     }),
@@ -1523,18 +1571,15 @@ test("#10 Anonymous cookie session isolation keeps two browser clients behind th
     { sessionStore: store, now: () => FIXED_NOW_MS },
   );
   assert.equal(clientABookRes.status, 200);
-  assert.equal(clientABookRes.headers.get("X-TravelKit-Session-Source"), "cookie-issued");
-  const setCookieA = clientABookRes.headers.get("Set-Cookie") ?? "";
-  assert.match(setCookieA, /^tk_mock_session=anon-[a-zA-Z0-9-]+\.[a-f0-9]{32}; Path=\/; HttpOnly; Secure; SameSite=None; Max-Age=3600$/);
-  const cookiePairA = setCookieA.split(";")[0];
   const bookingA = await clientABookRes.json();
 
-  // 2. Browser Client B behind the EXACT SAME IP gets a DIFFERENT cookie and CANNOT read Client A's booking
+  // 2. Same-origin Browser Client B behind the EXACT SAME IP gets a DIFFERENT cookie and CANNOT read Client A's booking
   const clientBReadRes = await handleWorkerRequest(
     new Request(`https://mock.travelkit.dev/octo/bookings/${bookingA.uuid}`, {
       headers: {
         Authorization: `Bearer ${OCTO_DEMO_TOKEN}`,
         "CF-Connecting-IP": sharedIp,
+        "Sec-Fetch-Site": "same-origin",
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
       },
     }),
@@ -1601,7 +1646,23 @@ test("#11 BookingSessionDO persists virtual clock offset and flushes expired hol
     "X-TravelKit-Session": "do-clock-e2e",
   };
 
-  // Create hold
+  // Fetch availability & create hold
+  const availRes = await handleWorkerRequest(
+    new Request("https://mock.travelkit.dev/octo/availability", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        productId: "prod_tk_bosphorus_cruise",
+        optionId: "opt_standard",
+        localDateStart: "2027-07-01",
+      }),
+    }),
+    env,
+    { now: () => FIXED_NOW_MS },
+  );
+  assert.equal(availRes.status, 200);
+  const availSlots = await availRes.json();
+
   const holdRes = await handleWorkerRequest(
     new Request("https://mock.travelkit.dev/octo/bookings", {
       method: "POST",
@@ -1609,7 +1670,7 @@ test("#11 BookingSessionDO persists virtual clock offset and flushes expired hol
       body: JSON.stringify({
         productId: "prod_tk_bosphorus_cruise",
         optionId: "opt_standard",
-        availabilityId: "2027-07-01T10:00:00Z",
+        availabilityId: availSlots[0].id,
         unitItems: [{ unitId: "unit_adult" }],
       }),
     }),
@@ -1752,9 +1813,9 @@ test("v0.2.2 Issue #1: Cross-origin browser requests with Origin keep stable ses
   assert.equal(searchRes.headers.get("Access-Control-Allow-Credentials"), "true");
   assert.match(searchRes.headers.get("Vary") ?? "", /\bOrigin\b/);
   assert.equal(searchRes.headers.get("Set-Cookie"), null, "Cookieless cross-origin fetch must not mint ephemeral cookie");
-  assert.equal(searchRes.headers.get("X-TravelKit-Session-Source"), "ip-fallback");
+  assert.equal(searchRes.headers.get("X-TravelKit-Session-Source"), "origin-ip-fallback");
   const session1 = searchRes.headers.get("X-TravelKit-Session");
-  assert.match(session1 ?? "", /^ip-[a-f0-9]{24}$/);
+  assert.match(session1 ?? "", /^origin-[a-f0-9]{24}$/);
   const offerId = (await searchRes.json()).data.offers[0].id;
 
   const getOfferRes = await handleWorkerRequest(
@@ -1876,7 +1937,7 @@ test("v0.2.2 Issue #1: Cross-origin browser requests with Origin keep stable ses
   // 6. Plain HTTP localhost same-origin browser gets SameSite=Lax (no Secure)
   const localHttpRes = await handleWorkerRequest(
     new Request("http://127.0.0.1:8787/health", {
-      headers: { "User-Agent": browserUa, "CF-Connecting-IP": clientIp },
+      headers: { "Sec-Fetch-Site": "same-origin", "User-Agent": browserUa, "CF-Connecting-IP": clientIp },
     }),
     env,
     { now: () => FIXED_NOW_MS },
@@ -2015,6 +2076,22 @@ test("v0.2.2 Issues #3 & #4: Worker + BookingSessionDO serializes 4 parallel Duf
       "Content-Type": "application/json",
       "X-TravelKit-Session": whSession,
     };
+    const octoAvail = await handleWorkerRequest(
+      new Request("https://mock.travelkit.dev/octo/availability", {
+        method: "POST",
+        headers: octoHeaders,
+        body: JSON.stringify({
+          productId: "prod_tk_bosphorus_cruise",
+          optionId: "opt_standard",
+          localDateStart: "2027-07-01",
+        }),
+      }),
+      env,
+      { now: () => FIXED_NOW_MS },
+    );
+    assert.equal(octoAvail.status, 200);
+    const octoSlots = await octoAvail.json();
+
     const tenBookings = await Promise.all(
       Array.from({ length: 10 }, (_, i) =>
         handleWorkerRequest(
@@ -2024,7 +2101,7 @@ test("v0.2.2 Issues #3 & #4: Worker + BookingSessionDO serializes 4 parallel Duf
             body: JSON.stringify({
               productId: "prod_tk_bosphorus_cruise",
               optionId: "opt_standard",
-              availabilityId: "2027-07-01T10:00:00Z",
+              availabilityId: octoSlots[0].id,
               unitItems: [{ unitId: "unit_adult" }],
               resellerReference: `do-wh-${i + 1}`,
             }),
@@ -2055,4 +2132,288 @@ test("v0.2.2 Issues #3 & #4: Worker + BookingSessionDO serializes 4 parallel Duf
       assert.ok(recordedIds.has(bk.uuid), `Missing DO webhook for ${bk.uuid}`);
     }
   }
+});
+
+test("v0.2.3 #2: Full 200-entry BookingSessionDO session NEVER evicts lock keys during 5 parallel RateHawk cancellations", async () => {
+  const { namespace, instances } = createMockDurableObjectNamespace({ delayMs: 2 });
+  const doStore = new DurableObjectSessionStore(namespace);
+  const env = { BOOKING_SESSIONS: namespace, SESSION_HASH_SECRET: "do-lock-evict-secret" };
+  const session = "rh-full-200-session";
+  const basic = `Basic ${btoa("tk_etg_key_id:tk_etg_demo_secret")}`;
+  const rhHeaders = {
+    Authorization: basic,
+    "Content-Type": "application/json",
+    "X-TravelKit-Session": session,
+  };
+
+  // 1. Pre-fill the DO session to 200 entries (1200s-1400s TTLs) so the session is at full capacity
+  for (let i = 1; i <= 200; i++) {
+    await doStore.set(`u:${session}`, `filler:${i}`, { idx: i }, 1200 + i);
+  }
+
+  // 2. Create and confirm a RateHawk order on the full 200-entry session (1800s TTL)
+  const serp = await (
+    await handleWorkerRequest(
+      new Request("https://mock.travelkit.dev/ratehawk/search/serp/region", {
+        method: "POST",
+        headers: rhHeaders,
+        body: JSON.stringify({ checkin: "2027-06-10", checkout: "2027-06-12", region_id: 2395, currency: "EUR" }),
+      }),
+      env,
+      { now: () => FIXED_NOW_MS },
+    )
+  ).json();
+  const pb = await (
+    await handleWorkerRequest(
+      new Request("https://mock.travelkit.dev/ratehawk/hotel/prebook", {
+        method: "POST",
+        headers: rhHeaders,
+        body: JSON.stringify({ hash: serp.data.hotels[0].rates[0].book_hash }),
+      }),
+      env,
+      { now: () => FIXED_NOW_MS },
+    )
+  ).json();
+  const form = await (
+    await handleWorkerRequest(
+      new Request("https://mock.travelkit.dev/ratehawk/hotel/order/booking/form", {
+        method: "POST",
+        headers: rhHeaders,
+        body: JSON.stringify({
+          partner_order_id: "rh-full-sess-ord-1",
+          book_hash: pb.data.hotels[0].rates[0].book_hash,
+        }),
+      }),
+      env,
+      { now: () => FIXED_NOW_MS },
+    )
+  ).json();
+  const finishRes = await handleWorkerRequest(
+    new Request("https://mock.travelkit.dev/ratehawk/hotel/order/booking/finish", {
+      method: "POST",
+      headers: rhHeaders,
+      body: JSON.stringify({
+        partner: { partner_order_id: "rh-full-sess-ord-1" },
+        payment_type: form.data.payment_types[0],
+        user: { email: "ada@example.test" },
+      }),
+    }),
+    env,
+    { now: () => FIXED_NOW_MS },
+  );
+  assert.equal(finishRes.status, 200);
+
+  // Confirm DO session is at exact 200-key capacity and RateHawk order is intact
+  const kvKeysBefore = await doStore.listKeys(`u:${session}`);
+  assert.equal(kvKeysBefore.length, 200, "DO session must be full at 200 kv entries");
+  const ordVal = await doStore.get(`u:${session}`, "rh_ord:rh-full-sess-ord-1");
+  assert.ok(ordVal, "RateHawk order must exist before parallel cancel burst");
+
+  // Direct verification: a 5s lock cannot be evicted by 10 writes into a full 200-entry DO session
+  assert.equal(await doStore.setIfAbsent(`u:${session}`, "rh_ord_lk:probe", { t: 1 }, 5), true);
+  for (let i = 1; i <= 10; i++) {
+    await doStore.set(`u:${session}`, `filler:post-${i}`, { idx: i }, 7200);
+  }
+  assert.deepEqual(await doStore.get(`u:${session}`, "rh_ord_lk:probe"), { t: 1 });
+  assert.equal(await doStore.setIfAbsent(`u:${session}`, "rh_ord_lk:probe", { t: 2 }, 5), false);
+  await doStore.delete(`u:${session}`, "rh_ord_lk:probe");
+
+  // 3. Fire 5 parallel RateHawk cancellations AND concurrent filler writes that trigger capacity eviction
+  const cancelPromises = Array.from({ length: 5 }, () =>
+    handleWorkerRequest(
+      new Request("https://mock.travelkit.dev/ratehawk/hotel/order/cancel", {
+        method: "POST",
+        headers: rhHeaders,
+        body: JSON.stringify({ partner_order_id: "rh-full-sess-ord-1" }),
+      }),
+      env,
+      { now: () => FIXED_NOW_MS },
+    ),
+  );
+  const fillerWrites = Array.from({ length: 5 }, (_, i) =>
+    doStore.set(`u:${session}`, `filler:burst-${i}`, { burst: i }, 7200),
+  );
+  const [cancelResponses] = await Promise.all([Promise.all(cancelPromises), Promise.all(fillerWrites)]);
+
+  assert.equal(
+    cancelResponses.filter((r) => r.status === 200).length,
+    1,
+    "Strictly 1 of 5 parallel RateHawk cancellations must succeed in a 200-entry full DO session",
+  );
+  assert.equal(
+    cancelResponses.filter((r) => r.status === 409).length,
+    4,
+    "Remaining 4 parallel cancellations must return 409 conflict",
+  );
+
+  // Verify lock keys were stored outside kv: and cleaned up properly
+  const doEntry = instances.get(`u:${session}`);
+  const remainingLocks = Array.from(doEntry.mock.kv.keys()).filter((k) => k.startsWith("lock:"));
+  assert.equal(remainingLocks.length, 0, "Released lock keys should be cleaned up");
+});
+
+test("v0.2.3 #3: Cookieless cross-origin sites sharing an IP are isolated by Origin and cannot read each other's passenger data", async () => {
+  const { namespace } = createMockDurableObjectNamespace();
+  const env = { BOOKING_SESSIONS: namespace, SESSION_HASH_SECRET: "cross-origin-iso-secret" };
+  const sharedIp = "203.0.113.210";
+  const browserUa =
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36";
+
+  const siteAHeaders = {
+    Authorization: `Bearer ${DUFFEL_DEMO_TOKEN}`,
+    "Duffel-Version": "v2",
+    "Content-Type": "application/json",
+    Origin: "https://site-a.example",
+    "Sec-Fetch-Site": "cross-site",
+    "User-Agent": browserUa,
+    "CF-Connecting-IP": sharedIp,
+  };
+  const siteBHeaders = {
+    Authorization: `Bearer ${DUFFEL_DEMO_TOKEN}`,
+    "Duffel-Version": "v2",
+    "Content-Type": "application/json",
+    Origin: "https://site-b.example",
+    "Sec-Fetch-Site": "cross-site",
+    "User-Agent": browserUa,
+    "CF-Connecting-IP": sharedIp,
+  };
+
+  // 1. Site A creates a Duffel offer request & books an order with sensitive passenger name
+  const orqRes = await handleWorkerRequest(
+    new Request("https://mock.travelkit.dev/duffel/air/offer_requests", {
+      method: "POST",
+      headers: siteAHeaders,
+      body: JSON.stringify({
+        data: {
+          slices: [{ origin: "IST", destination: "LHR", departure_date: "2027-06-15" }],
+          passengers: [{ type: "adult" }],
+        },
+      }),
+    }),
+    env,
+    { now: () => FIXED_NOW_MS },
+  );
+  assert.equal(orqRes.status, 201);
+  assert.equal(orqRes.headers.get("X-TravelKit-Session-Source"), "origin-ip-fallback");
+  const siteASession = orqRes.headers.get("X-TravelKit-Session") ?? "";
+  assert.match(siteASession, /^origin-[a-f0-9]{24}$/);
+  const offer = (await orqRes.json()).data.offers[0];
+
+  const ordRes = await handleWorkerRequest(
+    new Request("https://mock.travelkit.dev/duffel/air/orders", {
+      method: "POST",
+      headers: siteAHeaders,
+      body: JSON.stringify({
+        data: {
+          type: "instant",
+          selected_offers: [offer.id],
+          passengers: [
+            {
+              id: offer.passengers[0].id,
+              given_name: "SecretPassenger",
+              family_name: "Lovelace",
+              born_on: "1990-05-10",
+            },
+          ],
+          payments: [{ type: "balance", amount: offer.total_amount, currency: offer.total_currency }],
+        },
+      }),
+    }),
+    env,
+    { now: () => FIXED_NOW_MS },
+  );
+  assert.equal(ordRes.status, 201);
+  const orderId = (await ordRes.json()).data.id;
+
+  // 2. Site A CAN read its own order (200) across cookieless requests
+  const siteARead = await handleWorkerRequest(
+    new Request(`https://mock.travelkit.dev/duffel/air/orders/${orderId}`, {
+      headers: siteAHeaders,
+    }),
+    env,
+    { now: () => FIXED_NOW_MS },
+  );
+  assert.equal(siteARead.status, 200);
+  assert.equal(siteARead.headers.get("X-TravelKit-Session"), siteASession);
+  assert.equal((await siteARead.json()).data.passengers[0].given_name, "SecretPassenger");
+
+  // 3. Site B on the EXACT SAME IP gets 404 and CANNOT read Site A's order or passenger PII!
+  const siteBRead = await handleWorkerRequest(
+    new Request(`https://mock.travelkit.dev/duffel/air/orders/${orderId}`, {
+      headers: siteBHeaders,
+    }),
+    env,
+    { now: () => FIXED_NOW_MS },
+  );
+  assert.equal(siteBRead.status, 404, "Site B sharing IP must NOT read Site A's Duffel order");
+  const siteBSession = siteBRead.headers.get("X-TravelKit-Session") ?? "";
+  assert.match(siteBSession, /^origin-[a-f0-9]{24}$/);
+  assert.notEqual(siteBSession, siteASession);
+
+  // 4. Explicit X-TravelKit-Session with reserved 'origin-' prefix is rejected with 400
+  const spoofOrigin = await handleWorkerRequest(
+    new Request(`https://mock.travelkit.dev/duffel/air/orders/${orderId}`, {
+      headers: {
+        Authorization: `Bearer ${DUFFEL_DEMO_TOKEN}`,
+        "Duffel-Version": "v2",
+        "CF-Connecting-IP": sharedIp,
+        "X-TravelKit-Session": siteASession,
+      },
+    }),
+    env,
+    { now: () => FIXED_NOW_MS },
+  );
+  assert.equal(spoofOrigin.status, 400);
+});
+
+test("v0.2.3 #4: Cookieless non-Origin clients with User-Agent: Mozilla/5.0 (without Sec-Fetch-Site: same-origin) keep stable HMAC-IP session (POST 201 -> GET 200)", async () => {
+  const { namespace } = createMockDurableObjectNamespace();
+  const env = { BOOKING_SESSIONS: namespace, SESSION_HASH_SECRET: "non-origin-ua-secret" };
+  const clientIp = "203.0.113.225";
+  const spoofedUaHeaders = {
+    Authorization: `Bearer ${DUFFEL_DEMO_TOKEN}`,
+    "Duffel-Version": "v2",
+    "Content-Type": "application/json",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0",
+    Accept: "*/*",
+    "CF-Connecting-IP": clientIp,
+  };
+
+  // 1. POST without Origin, without Cookie, without Sec-Fetch-Site -> uses ip-fallback (NO Set-Cookie)
+  const searchRes = await handleWorkerRequest(
+    new Request("https://mock.travelkit.dev/duffel/air/offer_requests", {
+      method: "POST",
+      headers: spoofedUaHeaders,
+      body: JSON.stringify({
+        data: {
+          slices: [{ origin: "IST", destination: "LHR", departure_date: "2027-06-15" }],
+          passengers: [{ type: "adult" }],
+        },
+      }),
+    }),
+    env,
+    { now: () => FIXED_NOW_MS },
+  );
+  assert.equal(searchRes.status, 201);
+  assert.equal(searchRes.headers.get("Set-Cookie"), null);
+  assert.equal(searchRes.headers.get("X-TravelKit-Session-Source"), "ip-fallback");
+  const sessionId = searchRes.headers.get("X-TravelKit-Session");
+  assert.match(sessionId ?? "", /^ip-[a-f0-9]{24}$/);
+  const offerId = (await searchRes.json()).data.offers[0].id;
+
+  // 2. Follow-up GET with NO cookie jar and even with browser-like Accept: text/html, */* -> 200 (NOT 404!)
+  const getRes = await handleWorkerRequest(
+    new Request(`https://mock.travelkit.dev/duffel/air/offers/${offerId}`, {
+      headers: {
+        ...spoofedUaHeaders,
+        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+      },
+    }),
+    env,
+    { now: () => FIXED_NOW_MS },
+  );
+  assert.equal(getRes.status, 200, "Cookieless non-Origin client with Mozilla/5.0 UA must get 200 (not 404)");
+  assert.equal(getRes.headers.get("X-TravelKit-Session"), sessionId);
+  assert.equal(getRes.headers.get("Set-Cookie"), null);
+  assert.equal((await getRes.json()).data.id, offerId);
 });

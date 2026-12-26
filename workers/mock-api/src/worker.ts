@@ -488,6 +488,36 @@ async function hashIp(ip: string, secret?: string): Promise<string> {
   return bytesToHex(new Uint8Array(sig)).slice(0, 24);
 }
 
+async function hashOriginSession(ip: string, normalizedOrigin: string, secret?: string): Promise<string> {
+  const key = await getSessionHmacKey(secret);
+  const sig = await crypto.subtle.sign("HMAC", key, textEncoder.encode(`${ip}|${normalizedOrigin}`));
+  return bytesToHex(new Uint8Array(sig)).slice(0, 24);
+}
+
+function normalizeOriginForSession(rawOrigin: string | null): string | null {
+  if (!rawOrigin) return null;
+  const trimmed = rawOrigin.trim();
+  if (!trimmed) return null;
+  if (trimmed === "null") return "null";
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+      return parsed.origin;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function getCrossOriginScope(request: Request, requestOrigin: string | null): string | null {
+  const normalizedOrigin = normalizeOriginForSession(request.headers.get("Origin"));
+  if (normalizedOrigin && (!requestOrigin || normalizedOrigin !== requestOrigin)) {
+    return normalizedOrigin;
+  }
+  return null;
+}
+
 async function signCookieSessionId(sessionId: string, secret?: string): Promise<string> {
   const key = await getSessionHmacKey(secret);
   const sig = await crypto.subtle.sign("HMAC", key, textEncoder.encode(`cookie:${sessionId}`));
@@ -532,34 +562,43 @@ function isCrossOriginRequest(request: Request, requestOrigin: string | null): b
   }
   const rawOrigin = request.headers.get("Origin")?.trim();
   if (rawOrigin) {
-    if (!requestOrigin || rawOrigin !== requestOrigin) {
+    const normalized = normalizeOriginForSession(rawOrigin);
+    if (!requestOrigin || normalized !== requestOrigin) {
       return true;
     }
   }
   return false;
 }
 
-function isCookieCapableClient(request: Request, requestOrigin: string | null): boolean {
+function isCookieCapableClient(
+  request: Request,
+  requestOrigin: string | null,
+  pathname: string | null,
+): boolean {
   // Never mint an ephemeral random cookie session for cookieless cross-origin requests:
   // default browser fetch() uses `credentials: "same-origin"` (silently ignores Set-Cookie
   // and omits Cookie on subsequent requests), and third-party cookie blockers also suppress
-  // cross-site cookies. Requests carrying an already-signed `tk_mock_session` cookie are
-  // resolved before this check; cookieless cross-origin requests fall back cleanly to
-  // deterministic HMAC-IP isolation so search -> read flows stay in one session.
+  // cross-site cookies. Cookieless cross-origin requests instead use deterministic
+  // IP+Origin HMAC isolation (`origin:<hmac(ip|origin)>`) so each site stays consistent
+  // across its own requests while remaining isolated from other sites sharing the same IP.
   if (isCrossOriginRequest(request, requestOrigin)) {
     return false;
   }
+  // If the client already sent a Cookie header, it participates in cookie storage.
   if (request.headers.has("Cookie")) return true;
+  // Require unambiguous browser same-origin / top-level navigation signals rather than
+  // heuristic User-Agent matching so cookieless API clients (including tools or scripts
+  // sending `User-Agent: Mozilla/5.0` without Origin or a cookie jar) fall back cleanly
+  // to deterministic HMAC-IP isolation instead of minting a fresh session on every call.
   const secFetchSite = request.headers.get("Sec-Fetch-Site")?.trim().toLowerCase();
   if (secFetchSite === "same-origin" || secFetchSite === "none") return true;
+  const secFetchMode = request.headers.get("Sec-Fetch-Mode")?.trim().toLowerCase();
+  if (secFetchMode === "navigate") return true;
   const accept = (request.headers.get("Accept") ?? "").toLowerCase();
-  if (accept.includes("text/html")) return true;
-  const ua = request.headers.get("User-Agent") ?? "";
   if (
-    /Mozilla\/5\.0/i.test(ua) &&
-    !/\b(?:curl|wget|httpie|node|undici|python|bot|crawler|spider|slackbot|twitterbot|linkedinbot|discordbot)\b/i.test(
-      ua,
-    )
+    (request.method === "GET" || request.method === "HEAD") &&
+    pathname === "/" &&
+    accept.includes("text/html")
   ) {
     return true;
   }
@@ -587,7 +626,7 @@ function applyWorkerCorsForOrigin(request: Request, response: Response): Respons
 class NamespacedSessionStore implements SessionStore {
   constructor(
     private readonly inner: SessionStore,
-    private readonly namespace: "u" | "ip",
+    private readonly namespace: "u" | "ip" | "origin",
     private readonly fixedId?: string,
   ) {}
 
@@ -728,11 +767,11 @@ async function executeWorkerRequest(
           { status: 400 },
         );
       }
-      if (/^(?:ip|anon)-/i.test(rawSessionHeader)) {
+      if (/^(?:ip|anon|origin)-/i.test(rawSessionHeader)) {
         return jsonResponse(
           {
             type: "invalid_session_id",
-            message: "X-TravelKit-Session cannot use the reserved 'ip-' or 'anon-' prefixes.",
+            message: "X-TravelKit-Session cannot use the reserved 'ip-', 'anon-', or 'origin-' prefixes.",
           },
           { status: 400 },
         );
@@ -752,15 +791,21 @@ async function executeWorkerRequest(
       requestUrl = null;
     }
     const requestOrigin = requestUrl?.origin ?? null;
+    const requestPathname = requestUrl?.pathname.replace(/\/+$/, "") || "/";
     const isHttpsRequest = requestUrl?.protocol === "https:";
+    const crossOriginScope = getCrossOriginScope(request, requestOrigin);
     const cookieSecret = rateLimitIp
       ? env.SESSION_HASH_SECRET
       : (env.SESSION_HASH_SECRET?.trim() || LOCAL_DEV_COOKIE_FALLBACK_SECRET);
     let cookieSessionId: string | null = null;
     let issuedSetCookie: string | null = null;
-    let sessionSource: "header" | "cookie" | "cookie-issued" | "ip-fallback" | null = rawSessionHeader
-      ? "header"
-      : null;
+    let sessionSource:
+      | "header"
+      | "cookie"
+      | "cookie-issued"
+      | "ip-fallback"
+      | "origin-ip-fallback"
+      | null = rawSessionHeader ? "header" : null;
 
     if (!rawSessionHeader && !isOptions) {
       const rawCookieVal = extractCookieValue(request.headers.get("Cookie"), ANON_COOKIE_NAME);
@@ -770,7 +815,7 @@ async function executeWorkerRequest(
           sessionSource = "cookie";
         }
       }
-      if (!cookieSessionId && isCookieCapableClient(request, requestOrigin)) {
+      if (!cookieSessionId && isCookieCapableClient(request, requestOrigin, requestPathname)) {
         const freshAnonId = `anon-${crypto.randomUUID()}`;
         const signedVal = await signCookieSessionId(freshAnonId, cookieSecret);
         cookieSessionId = freshAnonId;
@@ -863,6 +908,15 @@ async function executeWorkerRequest(
     } else if (cookieSessionId) {
       store = new NamespacedSessionStore(baseStore, "u", cookieSessionId);
       derivedSessionHeader = cookieSessionId;
+    } else if (crossOriginScope && !isOptions) {
+      const originHash = await hashOriginSession(
+        rateLimitIp ?? "no-ip",
+        crossOriginScope,
+        rateLimitIp ? env.SESSION_HASH_SECRET : cookieSecret,
+      );
+      store = new NamespacedSessionStore(baseStore, "origin", originHash);
+      derivedSessionHeader = `origin-${originHash}`;
+      sessionSource = "origin-ip-fallback";
     } else if (rateLimitIp && !isOptions) {
       const anonIpHash = await hashIp(rateLimitIp, env.SESSION_HASH_SECRET);
       store = new NamespacedSessionStore(baseStore, "ip", anonIpHash);
@@ -910,7 +964,7 @@ async function executeWorkerRequest(
       if (sessionSource) {
         outHeaders.set("X-TravelKit-Session-Source", sessionSource);
       }
-      if (sessionSource === "ip-fallback") {
+      if (sessionSource === "ip-fallback" || sessionSource === "origin-ip-fallback") {
         outHeaders.set(
           "X-TravelKit-Session-Hint",
           "Pass X-TravelKit-Session header or accept tk_mock_session cookie to isolate concurrent clients behind shared NAT.",

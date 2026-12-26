@@ -5,6 +5,8 @@ import {
   StorageValueTooLargeError,
   appendItemToBoundedList,
   clampClockOffsetMs,
+  isProtectedSessionKey,
+  isSessionLockKey,
   validateStorageValue,
   type AppendToListOptions,
   type RateLimitState,
@@ -22,21 +24,22 @@ const textEncoder = new TextEncoder();
 
 function buildValidatedStorageKey(
   rawKey: unknown,
-): { ok: true; storageKey: string } | { ok: false; error: string } {
+): { ok: true; storageKey: string; isLock: boolean } | { ok: false; error: string } {
   if (typeof rawKey !== "string" || rawKey.length === 0) {
     return { ok: false, error: "Storage key must be a non-empty string." };
   }
   if (CONTROL_CHAR_RE.test(rawKey)) {
     return { ok: false, error: "Storage key must not contain control characters." };
   }
-  const storageKey = `kv:${rawKey}`;
+  const isLock = isSessionLockKey(rawKey);
+  const storageKey = isLock ? `lock:${rawKey}` : `kv:${rawKey}`;
   if (textEncoder.encode(storageKey).byteLength > MAX_STORAGE_KEY_BYTES) {
     return {
       ok: false,
       error: `Storage key exceeds ${MAX_STORAGE_KEY_BYTES}-byte UTF-8 limit.`,
     };
   }
-  return { ok: true, storageKey };
+  return { ok: true, storageKey, isLock };
 }
 
 export interface RateLimitBinding {
@@ -119,22 +122,33 @@ export class BookingSessionDO implements DurableObject {
     if (!this.knownKeys.has(storageKey) && this.knownKeys.size >= MAX_KEYS_PER_SESSION) {
       const existingKeys = await this.state.storage.list<StoredRecord>({ prefix: "kv:" });
       this.knownKeys = new Set(existingKeys.keys());
-      let oldestKey: string | null = null;
-      let oldestExp = Number.POSITIVE_INFINITY;
+      let oldestEvictableKey: string | null = null;
+      let oldestEvictableExp = Number.POSITIVE_INFINITY;
+      let oldestFallbackKey: string | null = null;
+      let oldestFallbackExp = Number.POSITIVE_INFINITY;
       let deletedCount = 0;
       for (const [k, v] of existingKeys.entries()) {
         if (v.expiresAtMs <= nowMs) {
           await this.state.storage.delete(k);
           this.knownKeys.delete(k);
           deletedCount += 1;
-        } else if (v.expiresAtMs < oldestExp) {
-          oldestExp = v.expiresAtMs;
-          oldestKey = k;
+          continue;
+        }
+        const rawKey = k.startsWith("kv:") ? k.slice(3) : k;
+        if (!isProtectedSessionKey(rawKey)) {
+          if (v.expiresAtMs < oldestEvictableExp) {
+            oldestEvictableExp = v.expiresAtMs;
+            oldestEvictableKey = k;
+          }
+        } else if (v.expiresAtMs < oldestFallbackExp) {
+          oldestFallbackExp = v.expiresAtMs;
+          oldestFallbackKey = k;
         }
       }
-      if (existingKeys.size - deletedCount >= MAX_KEYS_PER_SESSION && oldestKey) {
-        await this.state.storage.delete(oldestKey);
-        this.knownKeys.delete(oldestKey);
+      const victimKey = oldestEvictableKey ?? oldestFallbackKey;
+      if (existingKeys.size - deletedCount >= MAX_KEYS_PER_SESSION && victimKey) {
+        await this.state.storage.delete(victimKey);
+        this.knownKeys.delete(victimKey);
       }
     }
   }
@@ -166,6 +180,7 @@ export class BookingSessionDO implements DurableObject {
         return Response.json({ error: keyCheck.error }, { status: 400 });
       }
       const storageKey = keyCheck.storageKey;
+      const isLock = keyCheck.isLock;
       const rec = await this.state.storage.get<StoredRecord>(storageKey);
       if (!rec) {
         return Response.json({ found: false, value: null });
@@ -175,7 +190,7 @@ export class BookingSessionDO implements DurableObject {
           const current = await this.state.storage.get<StoredRecord>(storageKey);
           if (current && current.expiresAtMs <= nowMs) {
             await this.state.storage.delete(storageKey);
-            this.knownKeys?.delete(storageKey);
+            if (!isLock) this.knownKeys?.delete(storageKey);
           }
         });
         return Response.json({ found: false, value: null });
@@ -197,16 +212,21 @@ export class BookingSessionDO implements DurableObject {
         return Response.json({ error: valueCheck.error }, { status: valueCheck.status });
       }
       const storageKey = keyCheck.storageKey;
+      const isLock = keyCheck.isLock;
       const ttlSeconds = payload.ttlSeconds;
       const value = payload.value;
 
       await this.runSerialized(async () => {
-        await this.ensureKeyCapacity(storageKey, nowMs);
+        if (!isLock) {
+          await this.ensureKeyCapacity(storageKey, nowMs);
+        }
         await this.state.storage.put<StoredRecord>(storageKey, {
           value,
           expiresAtMs: nowMs + ttlSeconds * 1000,
         });
-        this.knownKeys!.add(storageKey);
+        if (!isLock) {
+          this.knownKeys!.add(storageKey);
+        }
         await this.touchAlarm(nowMs);
       });
       return Response.json({ ok: true });
@@ -225,6 +245,7 @@ export class BookingSessionDO implements DurableObject {
         return Response.json({ error: valueCheck.error }, { status: valueCheck.status });
       }
       const storageKey = keyCheck.storageKey;
+      const isLock = keyCheck.isLock;
       const ttlSeconds = payload.ttlSeconds;
       const value = payload.value;
 
@@ -234,12 +255,16 @@ export class BookingSessionDO implements DurableObject {
           await this.touchAlarm(nowMs);
           return false;
         }
-        await this.ensureKeyCapacity(storageKey, nowMs);
+        if (!isLock) {
+          await this.ensureKeyCapacity(storageKey, nowMs);
+        }
         await this.state.storage.put<StoredRecord>(storageKey, {
           value,
           expiresAtMs: nowMs + ttlSeconds * 1000,
         });
-        this.knownKeys!.add(storageKey);
+        if (!isLock) {
+          this.knownKeys!.add(storageKey);
+        }
         await this.touchAlarm(nowMs);
         return true;
       });
@@ -296,9 +321,10 @@ export class BookingSessionDO implements DurableObject {
         return Response.json({ error: keyCheck.error }, { status: 400 });
       }
       const storageKey = keyCheck.storageKey;
+      const isLock = keyCheck.isLock;
       await this.runSerialized(async () => {
         await this.state.storage.delete(storageKey);
-        this.knownKeys?.delete(storageKey);
+        if (!isLock) this.knownKeys?.delete(storageKey);
       });
       return Response.json({ ok: true });
     }

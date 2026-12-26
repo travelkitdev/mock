@@ -327,7 +327,7 @@ export const OPENAPI_COMPONENTS_SCHEMAS: Readonly<Record<string, OpenApiSchemaOb
     properties: {
       status: { type: "string", enum: ["ok"] },
       service: { type: "string", example: "travelkit-mock-api" },
-      version: { type: "string", example: "0.2.2" },
+      version: { type: "string", example: "0.2.3" },
       buildSha: { type: "string", example: "dev" },
       buildTimestamp: { type: ["string", "null"], format: "date-time", example: null },
       providerCount: { type: "integer", example: 13 },
@@ -339,7 +339,7 @@ export const OPENAPI_COMPONENTS_SCHEMAS: Readonly<Record<string, OpenApiSchemaOb
     example: {
       status: "ok",
       service: "travelkit-mock-api",
-      version: "0.2.2",
+      version: "0.2.3",
       buildSha: "dev",
       buildTimestamp: null,
       providerCount: 13,

@@ -9,6 +9,7 @@ import {
   asOptionalString,
   asPositiveInt,
   buildPreflightResponse,
+  canonicalJsonStringify,
   computeTimeoutExtraDelayMs,
   createPrng,
   diffNights,
@@ -25,12 +26,15 @@ import {
   readLimitedJsonBody,
   resolveVirtualNowMs,
   safeDecodePathSegment,
+  sha256Hex,
   sleepMs,
   timingSafeEqual,
   usdToMinorUnits,
   validateOptionalStorageKeyPart,
   validateStorageKeyPart,
   verifySignedDemoToken,
+  withSessionLock,
+  withSessionLocks,
   type AuthMode,
   type MockControlHeaders,
   type RateLimitState,
@@ -101,6 +105,7 @@ interface StoredCarReservation {
   driver: { first_name: string; last_name: string; email: string; age?: number };
   createdAt: string;
   cancelledAt?: string;
+  payloadHash?: string;
 }
 
 const DAILY_BASE_USD_BY_CATEGORY: Record<string, number> = {
@@ -592,122 +597,203 @@ async function handleCreateReservation(ctx: AbgCtx): Promise<Response> {
     );
   }
 
-  const quote = await ctx.store.get<StoredCarQuote>(ctx.sessionId, `abg_quote:${rateCode}`);
-  if (!quote) {
-    return abgError(
-      ctx,
-      410,
-      "QUOTE_EXPIRED",
-      `Rate code '${rateCode}' was not found or expired in this session. Search vehicles again.`,
-      { scenarioApplied: "token-expired" },
-    );
-  }
-
-  if (quote.magic === "sold-out" || ctx.control.scenario === "sold-out") {
-    return abgError(
-      ctx,
-      409,
-      "VEHICLE_UNAVAILABLE",
-      `ACRISS class ${quote.acrissCode} is no longer available at ${quote.pickupLocation}.`,
-      { scenarioApplied: "sold-out" },
-    );
-  }
-
-  if (
-    !quote.repriced &&
-    (quote.magic === "price-changed" || ctx.control.scenario === "price-changed")
-  ) {
-    const prevTotal = formatMinorUnits(quote.totalMinor, quote.currency);
-    const newTotalMinor = applyPercentMinor(quote.totalMinor, 15);
-    const newDailyMinor = applyPercentMinor(quote.dailyRateMinor, 15);
-    quote.totalMinor = newTotalMinor;
-    quote.dailyRateMinor = newDailyMinor;
-    quote.magic = "none";
-    quote.repriced = true;
-    await ctx.store.set(ctx.sessionId, `abg_quote:${rateCode}`, quote, QUOTE_TTL_SECONDS);
-
-    return abgError(
-      ctx,
-      409,
-      "RATE_CHANGED",
-      `Rate changed by +15% from ${prevTotal} to ${formatMinorUnits(newTotalMinor, quote.currency)} ${quote.currency}.`,
-      {
-        scenarioApplied: "price-changed",
-        details: {
-          previous_total: prevTotal,
-          updated_total: formatMinorUnits(newTotalMinor, quote.currency),
-          currency: quote.currency,
-        },
-      },
-    );
-  }
-
-  if (quote.consumedByConfirmation) {
-    const existing = await ctx.store.get<StoredCarReservation>(
-      ctx.sessionId,
-      `abg_res:${quote.consumedByConfirmation}`,
-    );
-    if (existing) {
-      return jsonResponse({ reservation: existing }, abgMeta(ctx));
-    }
-  }
-
   if (body.vehicle_class_code !== undefined && typeof body.vehicle_class_code !== "string") {
     return abgError(ctx, 400, "INVALID_PARAM", "vehicle_class_code must be a string.");
   }
-  if (body.vehicle_class_code && body.vehicle_class_code.toUpperCase() !== quote.acrissCode) {
-    return abgError(
-      ctx,
-      400,
-      "CLASS_MISMATCH",
-      `Requested vehicle_class_code '${body.vehicle_class_code}' does not match rate_code ACRISS class '${quote.acrissCode}'.`,
-    );
-  }
+  const vehicleClassCode = typeof body.vehicle_class_code === "string" ? body.vehicle_class_code : undefined;
 
-  const rng = createPrng(hashStringToSeed(`${rateCode}|${ctx.nowMs}`));
-  const confirmationNumber = `ABG${randomDigits(rng, 8)}TR`;
-  const reservation: StoredCarReservation = {
-    confirmationNumber,
-    status: "Confirmed",
-    brand: quote.brand,
-    pickupLocation: quote.pickupLocation,
-    dropoffLocation: quote.dropoffLocation,
-    pickupDate: quote.pickupDate,
-    dropoffDate: quote.dropoffDate,
-    vehicleClassCode: quote.acrissCode,
-    category: quote.category,
-    exampleModel: quote.exampleModel,
-    rateCode: quote.rateCode,
-    total: {
-      amount: formatMinorUnits(quote.totalMinor, quote.currency),
-      currency: quote.currency,
-    },
-    driver: {
-      first_name: firstName,
-      last_name: lastName,
-      email,
-      ...(driverAge !== undefined ? { age: driverAge } : {}),
-    },
-    createdAt: new Date(ctx.nowMs).toISOString(),
-  };
-
-  quote.consumedByConfirmation = confirmationNumber;
-  await ctx.store.set(ctx.sessionId, `abg_quote:${rateCode}`, quote, QUOTE_TTL_SECONDS);
-  await ctx.store.set(
-    ctx.sessionId,
-    `abg_res:${confirmationNumber}`,
-    reservation,
-    RESERVATION_TTL_SECONDS,
+  const idemKey = idemHeaderCheck.value ?? idemBodyCheck.value;
+  const payloadHash = await sha256Hex(
+    canonicalJsonStringify({
+      rateCode,
+      vehicleClassCode: vehicleClassCode ? vehicleClassCode.toUpperCase() : null,
+      driver: {
+        first_name: firstName,
+        last_name: lastName,
+        email,
+        age: driverAge ?? null,
+      },
+    }),
   );
-  await recordSessionWebhookEvent(ctx.store, ctx.sessionId, {
-    provider: "avis-budget",
-    eventType: "car.reservation.confirmed",
-    resourceId: confirmationNumber,
-    nowMs: ctx.nowMs,
-    fallbackSessionId: ctx.control.sessionId ? null : "default",
-  });
 
-  return jsonResponse({ reservation }, { ...abgMeta(ctx), status: 201 });
+  const lockKeys = [
+    ...(idemKey ? [`abg_idem_lk:${idemKey}`] : []),
+    `abg_quote_lk:${rateCode}`,
+  ];
+
+  return withSessionLocks(
+    ctx.store,
+    ctx.sessionId,
+    lockKeys,
+    async () => {
+      if (idemKey) {
+        const existingIdem = await ctx.store.get<{ confirmationNumber: string; payloadHash: string }>(
+          ctx.sessionId,
+          `abg_idem:${idemKey}`,
+        );
+        if (existingIdem) {
+          if (existingIdem.payloadHash !== payloadHash) {
+            return abgError(
+              ctx,
+              409,
+              "IDEMPOTENCY_CONFLICT",
+              `Idempotency key '${idemKey}' was already used with a different reservation payload.`,
+            );
+          }
+          const existing = await ctx.store.get<StoredCarReservation>(
+            ctx.sessionId,
+            `abg_res:${existingIdem.confirmationNumber}`,
+          );
+          if (existing) {
+            const { payloadHash: _omit, ...publicRes } = existing;
+            return jsonResponse({ reservation: publicRes }, abgMeta(ctx));
+          }
+        }
+      }
+
+      const quote = await ctx.store.get<StoredCarQuote>(ctx.sessionId, `abg_quote:${rateCode}`);
+      if (!quote) {
+        return abgError(
+          ctx,
+          410,
+          "QUOTE_EXPIRED",
+          `Rate code '${rateCode}' was not found or expired in this session. Search vehicles again.`,
+          { scenarioApplied: "token-expired" },
+        );
+      }
+
+      if (quote.magic === "sold-out" || ctx.control.scenario === "sold-out") {
+        return abgError(
+          ctx,
+          409,
+          "VEHICLE_UNAVAILABLE",
+          `ACRISS class ${quote.acrissCode} is no longer available at ${quote.pickupLocation}.`,
+          { scenarioApplied: "sold-out" },
+        );
+      }
+
+      if (
+        !quote.repriced &&
+        (quote.magic === "price-changed" || ctx.control.scenario === "price-changed")
+      ) {
+        const prevTotal = formatMinorUnits(quote.totalMinor, quote.currency);
+        const newTotalMinor = applyPercentMinor(quote.totalMinor, 15);
+        const newDailyMinor = applyPercentMinor(quote.dailyRateMinor, 15);
+        quote.totalMinor = newTotalMinor;
+        quote.dailyRateMinor = newDailyMinor;
+        quote.magic = "none";
+        quote.repriced = true;
+        await ctx.store.set(ctx.sessionId, `abg_quote:${rateCode}`, quote, QUOTE_TTL_SECONDS);
+
+        return abgError(
+          ctx,
+          409,
+          "RATE_CHANGED",
+          `Rate changed by +15% from ${prevTotal} to ${formatMinorUnits(newTotalMinor, quote.currency)} ${quote.currency}.`,
+          {
+            scenarioApplied: "price-changed",
+            details: {
+              previous_total: prevTotal,
+              updated_total: formatMinorUnits(newTotalMinor, quote.currency),
+              currency: quote.currency,
+            },
+          },
+        );
+      }
+
+      if (quote.consumedByConfirmation) {
+        const existing = await ctx.store.get<StoredCarReservation>(
+          ctx.sessionId,
+          `abg_res:${quote.consumedByConfirmation}`,
+        );
+        if (existing) {
+          if (existing.payloadHash && existing.payloadHash !== payloadHash) {
+            return abgError(
+              ctx,
+              409,
+              "QUOTE_ALREADY_USED",
+              `Rate code '${rateCode}' has already been booked with different details.`,
+            );
+          }
+          const { payloadHash: _omit, ...publicRes } = existing;
+          return jsonResponse({ reservation: publicRes }, abgMeta(ctx));
+        }
+      }
+
+      if (vehicleClassCode && vehicleClassCode.toUpperCase() !== quote.acrissCode) {
+        return abgError(
+          ctx,
+          400,
+          "CLASS_MISMATCH",
+          `Requested vehicle_class_code '${vehicleClassCode}' does not match rate_code ACRISS class '${quote.acrissCode}'.`,
+        );
+      }
+
+      const rng = createPrng(hashStringToSeed(`${rateCode}|${ctx.nowMs}`));
+      const confirmationNumber = `ABG${randomDigits(rng, 8)}TR`;
+      const reservation: StoredCarReservation = {
+        confirmationNumber,
+        status: "Confirmed",
+        brand: quote.brand,
+        pickupLocation: quote.pickupLocation,
+        dropoffLocation: quote.dropoffLocation,
+        pickupDate: quote.pickupDate,
+        dropoffDate: quote.dropoffDate,
+        vehicleClassCode: quote.acrissCode,
+        category: quote.category,
+        exampleModel: quote.exampleModel,
+        rateCode: quote.rateCode,
+        total: {
+          amount: formatMinorUnits(quote.totalMinor, quote.currency),
+          currency: quote.currency,
+        },
+        driver: {
+          first_name: firstName,
+          last_name: lastName,
+          email,
+          ...(driverAge !== undefined ? { age: driverAge } : {}),
+        },
+        createdAt: new Date(ctx.nowMs).toISOString(),
+        payloadHash,
+      };
+
+      await ctx.store.set(
+        ctx.sessionId,
+        `abg_res:${confirmationNumber}`,
+        reservation,
+        RESERVATION_TTL_SECONDS,
+      );
+      quote.consumedByConfirmation = confirmationNumber;
+      await ctx.store.set(ctx.sessionId, `abg_quote:${rateCode}`, quote, QUOTE_TTL_SECONDS);
+      if (idemKey) {
+        await ctx.store.set(
+          ctx.sessionId,
+          `abg_idem:${idemKey}`,
+          { confirmationNumber, payloadHash },
+          RESERVATION_TTL_SECONDS,
+        );
+      }
+      await recordSessionWebhookEvent(ctx.store, ctx.sessionId, {
+        provider: "avis-budget",
+        eventType: "car.reservation.confirmed",
+        resourceId: confirmationNumber,
+        nowMs: ctx.nowMs,
+        fallbackSessionId: ctx.control.sessionId ? null : "default",
+      });
+
+      const { payloadHash: _omit, ...publicRes } = reservation;
+      return jsonResponse({ reservation: publicRes }, { ...abgMeta(ctx), status: 201 });
+    },
+    {
+      onContention: () =>
+        abgError(
+          ctx,
+          409,
+          "RESERVATION_IN_PROGRESS",
+          `Concurrent reservation in progress for rate_code '${rateCode}'. Retry shortly.`,
+        ),
+    },
+  );
 }
 
 async function handleGetReservation(ctx: AbgCtx, confirmationNumber: string): Promise<Response> {
@@ -727,7 +813,8 @@ async function handleGetReservation(ctx: AbgCtx, confirmationNumber: string): Pr
       `Reservation '${confirmationNumber}' was not found in this session.`,
     );
   }
-  return jsonResponse({ reservation: res }, abgMeta(ctx));
+  const { payloadHash: _omit, ...publicRes } = res;
+  return jsonResponse({ reservation: publicRes }, abgMeta(ctx));
 }
 
 async function handleCancelReservation(ctx: AbgCtx, confirmationNumber: string): Promise<Response> {
@@ -735,37 +822,54 @@ async function handleCancelReservation(ctx: AbgCtx, confirmationNumber: string):
   if (!confCheck.ok) {
     return abgError(ctx, 400, "INVALID_INPUT", confCheck.error);
   }
-  const res = await ctx.store.get<StoredCarReservation>(
+  return withSessionLock(
+    ctx.store,
     ctx.sessionId,
-    `abg_res:${confirmationNumber}`,
+    `abg_res_lk:${confirmationNumber}`,
+    async () => {
+      const res = await ctx.store.get<StoredCarReservation>(
+        ctx.sessionId,
+        `abg_res:${confirmationNumber}`,
+      );
+      if (!res) {
+        return abgError(
+          ctx,
+          404,
+          "RESERVATION_NOT_FOUND",
+          `Reservation '${confirmationNumber}' was not found in this session.`,
+        );
+      }
+      if (res.status === "Cancelled") {
+        return abgError(
+          ctx,
+          409,
+          "ALREADY_CANCELLED",
+          `Reservation '${confirmationNumber}' is already cancelled.`,
+        );
+      }
+      res.status = "Cancelled";
+      res.cancelledAt = new Date(ctx.nowMs).toISOString();
+      await ctx.store.set(ctx.sessionId, `abg_res:${confirmationNumber}`, res, RESERVATION_TTL_SECONDS);
+      await recordSessionWebhookEvent(ctx.store, ctx.sessionId, {
+        provider: "avis-budget",
+        eventType: "car.reservation.cancelled",
+        resourceId: confirmationNumber,
+        nowMs: ctx.nowMs,
+        fallbackSessionId: ctx.control.sessionId ? null : "default",
+      });
+      const { payloadHash: _omit, ...publicRes } = res;
+      return jsonResponse({ reservation: publicRes }, abgMeta(ctx));
+    },
+    {
+      onContention: () =>
+        abgError(
+          ctx,
+          409,
+          "CANCELLATION_IN_PROGRESS",
+          `Concurrent cancellation in progress for '${confirmationNumber}'. Retry shortly.`,
+        ),
+    },
   );
-  if (!res) {
-    return abgError(
-      ctx,
-      404,
-      "RESERVATION_NOT_FOUND",
-      `Reservation '${confirmationNumber}' was not found in this session.`,
-    );
-  }
-  if (res.status === "Cancelled") {
-    return abgError(
-      ctx,
-      409,
-      "ALREADY_CANCELLED",
-      `Reservation '${confirmationNumber}' is already cancelled.`,
-    );
-  }
-  res.status = "Cancelled";
-  res.cancelledAt = new Date(ctx.nowMs).toISOString();
-  await ctx.store.set(ctx.sessionId, `abg_res:${confirmationNumber}`, res, RESERVATION_TTL_SECONDS);
-  await recordSessionWebhookEvent(ctx.store, ctx.sessionId, {
-    provider: "avis-budget",
-    eventType: "car.reservation.cancelled",
-    resourceId: confirmationNumber,
-    nowMs: ctx.nowMs,
-    fallbackSessionId: ctx.control.sessionId ? null : "default",
-  });
-  return jsonResponse({ reservation: res }, abgMeta(ctx));
 }
 
 export function createAvisBudgetHandler(options: AvisBudgetAdapterOptions) {

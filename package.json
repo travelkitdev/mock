@@ -1,6 +1,6 @@
 {
   "name": "travelkit-mock-monorepo",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "private": true,
   "description": "Independent contract-shaped stateful travel API sandboxes and mock runtime powering mock.travelkit.dev",
   "license": "MIT",

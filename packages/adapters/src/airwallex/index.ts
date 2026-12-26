@@ -47,7 +47,6 @@ const TOKEN_TTL_SECONDS = 30 * 60;
 const CARD_TTL_SECONDS = 30 * 60;
 const MAX_CARD_TRANSACTIONS = 50;
 const ALLOWED_CARD_STATUSES = new Set(["ACTIVE", "INACTIVE", "CLOSED"]);
-const LOCK_TTL_SECONDS = 5;
 const LOCK_POLL_ATTEMPTS = 40;
 const LOCK_POLL_DELAY_MS = 5;
 
@@ -596,133 +595,128 @@ export function createAirwallexHandler(options: AirwallexAdapterOptions) {
         return awxError(ctx, 400, "invalid_argument", `Unsupported currency '${reqCur}'.`);
       }
 
-      // Acquire atomic per-card lock so parallel authorizations on SINGLE_USE or MULTI_USE cards
-      // serialize cleanly with zero double-spend across isolates or concurrent requests.
-      const lockKey = `awx_lock:${cardId}`;
-      const lockToken = randomTokenId("lk", 6);
-      let lockAcquired = false;
-      for (let attempt = 0; attempt < LOCK_POLL_ATTEMPTS; attempt++) {
-        lockAcquired = await ctx.store.setIfAbsent(sessionId, lockKey, { lockToken }, LOCK_TTL_SECONDS);
-        if (lockAcquired) break;
-        await sleepMs(LOCK_POLL_DELAY_MS);
-      }
-      if (!lockAcquired) {
-        return awxError(
-          ctx,
-          409,
-          "concurrent_authorization_conflict",
-          `Concurrent authorization in progress for card '${cardId}'. Retry shortly.`,
-        );
-      }
+      // Acquire atomic per-card lock so parallel authorizations and status updates on
+      // SINGLE_USE or MULTI_USE cards serialize cleanly with zero double-spend.
+      return withSessionLock(
+        ctx.store,
+        sessionId,
+        `awx_lock:${cardId}`,
+        async () => {
+          const card = await ctx.store.get<StoredVirtualCard>(sessionId, `awx_card:${cardId}`);
+          if (!card) return awxError(ctx, 404, "not_found", `Virtual card '${cardId}' not found.`);
 
-      try {
-        const card = await ctx.store.get<StoredVirtualCard>(sessionId, `awx_card:${cardId}`);
-        if (!card) return awxError(ctx, 404, "not_found", `Virtual card '${cardId}' not found.`);
+          // Convert authorization amount into the card's limit currency minor units so cross-currency limits stay accurate.
+          const billingAmountMinor = convertAmountToMinorUnits(amount, reqCur, card.currency);
+          let status: "APPROVED" | "DECLINED" = "APPROVED";
+          let declineReason: string | undefined;
 
-        // Convert authorization amount into the card's limit currency minor units so cross-currency limits stay accurate.
-        const billingAmountMinor = convertAmountToMinorUnits(amount, reqCur, card.currency);
-        let status: "APPROVED" | "DECLINED" = "APPROVED";
-        let declineReason: string | undefined;
-
-        if (card.card_status !== "ACTIVE") {
-          status = "DECLINED";
-          declineReason = "CARD_CLOSED";
-        } else if (!card.allowed_currencies.includes(reqCur)) {
-          status = "DECLINED";
-          declineReason = "CURRENCY_NOT_ALLOWED";
-        } else if (billingAmountMinor > card.remaining_minor) {
-          status = "DECLINED";
-          declineReason = "LIMIT_EXCEEDED";
-        } else if (control.scenario === "payment-failed") {
-          status = "DECLINED";
-          declineReason = "SCENARIO_DECLINED";
-        }
-
-        if (status === "APPROVED" && card.usage === "SINGLE_USE") {
-          const singleClaimed = await ctx.store.setIfAbsent(
-            sessionId,
-            `awx_single_used:${cardId}`,
-            { usedAt: new Date(nowMs).toISOString() },
-            CARD_TTL_SECONDS,
-          );
-          if (!singleClaimed) {
+          if (card.card_status !== "ACTIVE") {
             status = "DECLINED";
             declineReason = "CARD_CLOSED";
+          } else if (!card.allowed_currencies.includes(reqCur)) {
+            status = "DECLINED";
+            declineReason = "CURRENCY_NOT_ALLOWED";
+          } else if (billingAmountMinor > card.remaining_minor) {
+            status = "DECLINED";
+            declineReason = "LIMIT_EXCEEDED";
+          } else if (control.scenario === "payment-failed") {
+            status = "DECLINED";
+            declineReason = "SCENARIO_DECLINED";
           }
-        }
 
-        const safeMerchant =
-          merchantCheck.value && merchantCheck.value.trim()
-            ? merchantCheck.value.trim().slice(0, 128)
-            : "TK Demo Hotel Merchant";
-
-        const tx = {
-          transaction_id: randomTokenId("tk_tx", 8),
-          merchant_name: safeMerchant,
-          amount,
-          currency: reqCur,
-          ...(reqCur !== card.currency
-            ? {
-                billing_amount: Number(formatMinorUnits(billingAmountMinor, card.currency)),
-                billing_currency: card.currency,
-              }
-            : {}),
-          status,
-          ...(declineReason ? { decline_reason: declineReason } : {}),
-          created_at: new Date(nowMs).toISOString(),
-        };
-
-        if (status === "APPROVED") {
-          card.remaining_minor = Math.max(0, card.remaining_minor - billingAmountMinor);
-          if (card.usage === "SINGLE_USE") {
-            card.card_status = "CLOSED";
+          if (status === "APPROVED" && card.usage === "SINGLE_USE") {
+            const singleClaimed = await ctx.store.setIfAbsent(
+              sessionId,
+              `awx_single_used:${cardId}`,
+              { usedAt: new Date(nowMs).toISOString() },
+              CARD_TTL_SECONDS,
+            );
+            if (!singleClaimed) {
+              status = "DECLINED";
+              declineReason = "CARD_CLOSED";
+            }
           }
-        }
-        card.transactions.push(tx);
-        if (card.transactions.length > MAX_CARD_TRANSACTIONS) {
-          card.transactions = card.transactions.slice(-MAX_CARD_TRANSACTIONS);
-        }
-        await ctx.store.set(sessionId, `awx_card:${cardId}`, card, CARD_TTL_SECONDS);
 
-        await recordSessionWebhookEvent(ctx.store, sessionId, {
-          provider: "airwallex",
-          eventType:
-            status === "APPROVED"
-              ? "issuing.card.transaction.authorized"
-              : "issuing.card.transaction.declined",
-          resourceId: card.card_id,
-          nowMs,
-          fallbackSessionId: control.sessionId ? null : "default",
-          payload: {
-            id: tx.transaction_id,
-            name:
+          const safeMerchant =
+            merchantCheck.value && merchantCheck.value.trim()
+              ? merchantCheck.value.trim().slice(0, 128)
+              : "TK Demo Hotel Merchant";
+
+          const tx = {
+            transaction_id: randomTokenId("tk_tx", 8),
+            merchant_name: safeMerchant,
+            amount,
+            currency: reqCur,
+            ...(reqCur !== card.currency
+              ? {
+                  billing_amount: Number(formatMinorUnits(billingAmountMinor, card.currency)),
+                  billing_currency: card.currency,
+                }
+              : {}),
+            status,
+            ...(declineReason ? { decline_reason: declineReason } : {}),
+            created_at: new Date(nowMs).toISOString(),
+          };
+
+          if (status === "APPROVED") {
+            card.remaining_minor = Math.max(0, card.remaining_minor - billingAmountMinor);
+            if (card.usage === "SINGLE_USE") {
+              card.card_status = "CLOSED";
+            }
+          }
+          card.transactions.push(tx);
+          if (card.transactions.length > MAX_CARD_TRANSACTIONS) {
+            card.transactions = card.transactions.slice(-MAX_CARD_TRANSACTIONS);
+          }
+          await ctx.store.set(sessionId, `awx_card:${cardId}`, card, CARD_TTL_SECONDS);
+
+          await recordSessionWebhookEvent(ctx.store, sessionId, {
+            provider: "airwallex",
+            eventType:
               status === "APPROVED"
                 ? "issuing.card.transaction.authorized"
                 : "issuing.card.transaction.declined",
-            created_at: tx.created_at,
-            data: {
-              card_id: card.card_id,
-              merchant_name: safeMerchant,
-              amount,
-              currency: reqCur,
-              status,
-              ...(declineReason ? { decline_reason: declineReason } : {}),
+            resourceId: card.card_id,
+            nowMs,
+            fallbackSessionId: control.sessionId ? null : "default",
+            payload: {
+              id: tx.transaction_id,
+              name:
+                status === "APPROVED"
+                  ? "issuing.card.transaction.authorized"
+                  : "issuing.card.transaction.declined",
+              created_at: tx.created_at,
+              data: {
+                card_id: card.card_id,
+                merchant_name: safeMerchant,
+                amount,
+                currency: reqCur,
+                status,
+                ...(declineReason ? { decline_reason: declineReason } : {}),
+              },
             },
-          },
-        });
+          });
 
-        return jsonResponse(
-          {
-            ...tx,
-            card_id: card.card_id,
-            card_status: card.card_status,
-            remaining_limit: Number(formatMinorUnits(card.remaining_minor, card.currency)),
-          },
-          { ...awxMeta(ctx), status: status === "APPROVED" ? 200 : 402 },
-        );
-      } finally {
-        await ctx.store.delete(sessionId, lockKey).catch(() => {});
-      }
+          return jsonResponse(
+            {
+              ...tx,
+              card_id: card.card_id,
+              card_status: card.card_status,
+              remaining_limit: Number(formatMinorUnits(card.remaining_minor, card.currency)),
+            },
+            { ...awxMeta(ctx), status: status === "APPROVED" ? 200 : 402 },
+          );
+        },
+        {
+          onContention: () =>
+            awxError(
+              ctx,
+              409,
+              "concurrent_authorization_conflict",
+              `Concurrent authorization in progress for card '${cardId}'. Retry shortly.`,
+            ),
+        },
+      );
     }
 
     // 3. GET /api/v1/issuing/cards/{card_id}

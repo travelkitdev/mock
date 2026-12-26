@@ -470,3 +470,33 @@ test("CORS origin validation and origin-aware headers echo valid origins with cr
   assert.equal(withoutOrigin.get("Access-Control-Allow-Origin"), "*");
   assert.equal(withoutOrigin.get("Access-Control-Allow-Credentials"), null);
 });
+
+test("InMemorySessionStore isolates lock keys from 200-entry capacity eviction and protects webhook logs", async () => {
+  const store = new InMemorySessionStore({ maxKeysPerSession: 200 });
+  const sid = "full-session-lock-test";
+
+  // Seed webhook log and fill session to 200 entries
+  await store.appendToList(sid, "tk_webhook_log", { id: "evt_1" }, 1800);
+  for (let i = 1; i <= 200; i++) {
+    await store.set(sid, `item:${i}`, { n: i }, 1800);
+  }
+
+  // Acquire a short-TTL lock and perform additional data writes at 200 capacity
+  const acquired = await store.setIfAbsent(sid, "rh_ord_lk:order-1", { lockToken: "t1" }, 5);
+  assert.equal(acquired, true);
+
+  for (let i = 201; i <= 215; i++) {
+    await store.set(sid, `item:${i}`, { n: i }, 1800);
+  }
+
+  // Lock must still be held (NOT evicted) and re-acquiring must fail
+  assert.deepEqual(await store.get(sid, "rh_ord_lk:order-1"), { lockToken: "t1" });
+  assert.equal(await store.setIfAbsent(sid, "rh_ord_lk:order-1", { lockToken: "t2" }, 5), false);
+
+  // Webhook log must also have been spared while evictable keys existed
+  const whLog = await store.get(sid, "tk_webhook_log");
+  assert.equal(Array.isArray(whLog) && whLog.length, 1);
+
+  await store.delete(sid, "rh_ord_lk:order-1");
+  assert.equal(await store.setIfAbsent(sid, "rh_ord_lk:order-1", { lockToken: "t3" }, 5), true);
+});

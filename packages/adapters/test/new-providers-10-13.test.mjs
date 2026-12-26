@@ -229,6 +229,8 @@ test("RateHawk / ETG v3 mock: Basic Auth -> SERP -> HP -> Prebook -> Form -> Fin
     }),
   );
   assert.equal(formRes.status, 200);
+  const formBody = await formRes.json();
+  const paymentType = formBody.data.payment_types[0];
 
   const finishRes = await handler(
     new Request("https://mock.travelkit.dev/ratehawk/hotel/order/booking/finish", {
@@ -236,6 +238,7 @@ test("RateHawk / ETG v3 mock: Basic Auth -> SERP -> HP -> Prebook -> Form -> Fin
       headers,
       body: JSON.stringify({
         partner: { partner_order_id: "etg-ord-1" },
+        payment_type: paymentType,
         user: { email: "ada@example.test" },
         rooms: [{ guests: [{ first_name: "Ada", last_name: "Lovelace" }] }],
       }),
@@ -332,6 +335,20 @@ test("OCTO preserves €54 Colosseum product pricing and rejects confirming an e
     "Content-Type": "application/json",
   };
 
+  const availRes = await handler(
+    new Request("https://mock.travelkit.dev/octo/availability", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        productId: "prod_tk_colosseum_guided",
+        optionId: "opt_morning",
+        localDateStart: "2027-06-15",
+      }),
+    }),
+  );
+  assert.equal(availRes.status, 200);
+  const availSlots = await availRes.json();
+
   const holdRes = await handler(
     new Request("https://mock.travelkit.dev/octo/bookings", {
       method: "POST",
@@ -339,7 +356,7 @@ test("OCTO preserves €54 Colosseum product pricing and rejects confirming an e
       body: JSON.stringify({
         productId: "prod_tk_colosseum_guided",
         optionId: "opt_morning",
-        availabilityId: "2027-06-15T10:00:00Z",
+        availabilityId: availSlots[0].id,
         unitItems: [{ unitId: "unit_adult" }, { unitId: "unit_child" }],
       }),
     }),
@@ -417,7 +434,11 @@ test("RateHawk preserves Galata hotel & price through prebook/form and blocks re
     new Request("https://mock.travelkit.dev/ratehawk/hotel/order/booking/finish", {
       method: "POST",
       headers,
-      body: JSON.stringify({ partner: { partner_order_id: "etg-galata-1" }, user: { email: "ada@example.test" } }),
+      body: JSON.stringify({
+        partner: { partner_order_id: "etg-galata-1" },
+        payment_type: form.data.payment_types[0],
+        user: { email: "ada@example.test" },
+      }),
     }),
   );
   assert.equal(finish1.status, 200);
@@ -439,7 +460,11 @@ test("RateHawk preserves Galata hotel & price through prebook/form and blocks re
     new Request("https://mock.travelkit.dev/ratehawk/hotel/order/booking/finish", {
       method: "POST",
       headers,
-      body: JSON.stringify({ partner: { partner_order_id: "etg-galata-1" }, user: { email: "ada@example.test" } }),
+      body: JSON.stringify({
+        partner: { partner_order_id: "etg-galata-1" },
+        payment_type: form.data.payment_types[0],
+        user: { email: "ada@example.test" },
+      }),
     }),
   );
   assert.equal(finishAfterCancel.status, 409);

@@ -1464,6 +1464,37 @@ async function handleGetOrder(ctx: DuffelCtx, orderId: string): Promise<Response
       message: `Order '${orderId}' was not found in this session.`,
     });
   }
+  if (
+    order.type === "hold" &&
+    !order.cancelled_at &&
+    order.payment_status.awaiting_payment &&
+    order.payment_status.payment_required_by &&
+    Date.parse(order.payment_status.payment_required_by) <= ctx.nowMs
+  ) {
+    const nowIso = new Date(ctx.nowMs).toISOString();
+    order.cancelled_at = nowIso;
+    order.synced_at = nowIso;
+    order.payment_status.awaiting_payment = false;
+    await ctx.store.set(ctx.sessionId, `df_order:${orderId}`, order, ORDER_TTL_SECONDS);
+    await recordSessionWebhookEvent(ctx.store, ctx.sessionId, {
+      provider: "duffel",
+      eventType: "order.cancelled",
+      resourceId: order.id,
+      nowMs: ctx.nowMs,
+      fallbackSessionId: ctx.control.sessionId ? null : "default",
+      payload: {
+        type: "order.cancelled",
+        created_at: nowIso,
+        live_mode: false,
+        api_version: "v2",
+        data: {
+          order_id: order.id,
+          reason: "hold_payment_expired",
+          payment_required_by: order.payment_status.payment_required_by,
+        },
+      },
+    });
+  }
   return jsonResponse({ data: order }, duffelMeta(ctx));
 }
 

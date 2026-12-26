@@ -22,6 +22,7 @@ import {
   todayIsoUtc,
   usdToMinorUnits,
   validateStorageKeyPart,
+  withSessionLock,
   type AuthMode,
   type MockControlHeaders,
   type RateLimitState,
@@ -488,43 +489,54 @@ export function createGetYourGuideHandler(options: GetYourGuideAdapterOptions) {
         return gygError(ctx, 400, "INVALID_INPUT", cartIdCheck.error);
       }
       const cartId = cartIdCheck.value;
-      const cart = await ctx.store.get<StoredCart>(sessionId, `gyg_cart:${cartId}`);
-      if (
-        !cart ||
-        control.scenario === "token-expired" ||
-        (typeof cart.expiresAtMs === "number" && cart.expiresAtMs <= nowMs)
-      ) {
-        return gygError(ctx, 410, "CART_EXPIRED", "Shopping cart expired or not found.");
-      }
-      if (cart.consumedByBookingId) {
-        return gygError(ctx, 409, "CART_ALREADY_BOOKED", "This cart has already been confirmed.");
-      }
-      if (control.scenario === "payment-failed" || email.toLowerCase() === "decline@mock.travelkit.dev") {
-        return gygError(ctx, 402, "PAYMENT_FAILED", "Simulated payment failure.", {
-          scenarioApplied: control.scenario ?? "magic:payment-failed",
-        });
-      }
+      return withSessionLock(
+        ctx.store,
+        sessionId,
+        `gyg_cart_lk:${cartId}`,
+        async () => {
+          const cart = await ctx.store.get<StoredCart>(sessionId, `gyg_cart:${cartId}`);
+          if (
+            !cart ||
+            control.scenario === "token-expired" ||
+            (typeof cart.expiresAtMs === "number" && cart.expiresAtMs <= nowMs)
+          ) {
+            return gygError(ctx, 410, "CART_EXPIRED", "Shopping cart expired or not found.");
+          }
+          if (cart.consumedByBookingId) {
+            return gygError(ctx, 409, "CART_ALREADY_BOOKED", "This cart has already been confirmed.");
+          }
+          if (control.scenario === "payment-failed" || email.toLowerCase() === "decline@mock.travelkit.dev") {
+            return gygError(ctx, 402, "PAYMENT_FAILED", "Simulated payment failure.", {
+              scenarioApplied: control.scenario ?? "magic:payment-failed",
+            });
+          }
 
-      const rng = createPrng(hashStringToSeed(`${sessionId}:${cartId}`));
-      const bookingId = `GYG${randomDigits(rng, 9)}`;
-      const booking: StoredGygBooking = {
-        booking_id: bookingId,
-        booking_hash: randomTokenId("tk_gyg_h", 6),
-        status: "confirmed",
-        tour_id: cart.tour_id,
-        tour_title: cart.tour_title,
-        start_time: cart.start_time,
-        participants: cart.participants,
-        traveler: { first_name: firstName, last_name: lastName, email },
-        total_price: cart.total_price,
-        currency: cart.currency,
-        voucher_code: `TK-VCH-${randomDigits(rng, 6)}`,
-        created_at: new Date(nowMs).toISOString(),
-      };
-      cart.consumedByBookingId = bookingId;
-      await ctx.store.set(sessionId, `gyg_cart:${cartId}`, cart, CART_TTL_SECONDS);
-      await ctx.store.set(sessionId, `gyg_book:${bookingId}`, booking, BOOKING_TTL_SECONDS);
-      return jsonResponse({ data: { booking } }, { ...gygMeta(ctx), status: 201 });
+          const rng = createPrng(hashStringToSeed(`${sessionId}:${cartId}`));
+          const bookingId = `GYG${randomDigits(rng, 9)}`;
+          const booking: StoredGygBooking = {
+            booking_id: bookingId,
+            booking_hash: randomTokenId("tk_gyg_h", 6),
+            status: "confirmed",
+            tour_id: cart.tour_id,
+            tour_title: cart.tour_title,
+            start_time: cart.start_time,
+            participants: cart.participants,
+            traveler: { first_name: firstName, last_name: lastName, email },
+            total_price: cart.total_price,
+            currency: cart.currency,
+            voucher_code: `TK-VCH-${randomDigits(rng, 6)}`,
+            created_at: new Date(nowMs).toISOString(),
+          };
+          await ctx.store.set(sessionId, `gyg_book:${bookingId}`, booking, BOOKING_TTL_SECONDS);
+          cart.consumedByBookingId = bookingId;
+          await ctx.store.set(sessionId, `gyg_cart:${cartId}`, cart, CART_TTL_SECONDS);
+          return jsonResponse({ data: { booking } }, { ...gygMeta(ctx), status: 201 });
+        },
+        {
+          onContention: () =>
+            gygError(ctx, 409, "BOOKING_IN_PROGRESS", `Concurrent booking in progress for cart '${cartId}'.`),
+        },
+      );
     }
 
     // 5. GET / DELETE /1/bookings/{booking_id}
@@ -541,20 +553,33 @@ export function createGetYourGuideHandler(options: GetYourGuideAdapterOptions) {
       if (!bookingIdCheck.ok) {
         return gygError(ctx, 400, "INVALID_INPUT", bookingIdCheck.error);
       }
-      const booking = await ctx.store.get<StoredGygBooking>(sessionId, `gyg_book:${bookingId}`);
-      if (!booking) return gygError(ctx, 404, "BOOKING_NOT_FOUND", `Booking '${bookingId}' not found.`);
 
       if (request.method === "GET") {
+        const booking = await ctx.store.get<StoredGygBooking>(sessionId, `gyg_book:${bookingId}`);
+        if (!booking) return gygError(ctx, 404, "BOOKING_NOT_FOUND", `Booking '${bookingId}' not found.`);
         return jsonResponse({ data: { booking } }, gygMeta(ctx));
       }
       if (request.method === "DELETE") {
-        if (booking.status === "cancelled") {
-          return gygError(ctx, 409, "ALREADY_CANCELLED", `Booking '${bookingId}' is already cancelled.`);
-        }
-        booking.status = "cancelled";
-        booking.cancelled_at = new Date(nowMs).toISOString();
-        await ctx.store.set(sessionId, `gyg_book:${bookingId}`, booking, BOOKING_TTL_SECONDS);
-        return jsonResponse({ data: { booking } }, gygMeta(ctx));
+        return withSessionLock(
+          ctx.store,
+          sessionId,
+          `gyg_bk_lk:${bookingId}`,
+          async () => {
+            const booking = await ctx.store.get<StoredGygBooking>(sessionId, `gyg_book:${bookingId}`);
+            if (!booking) return gygError(ctx, 404, "BOOKING_NOT_FOUND", `Booking '${bookingId}' not found.`);
+            if (booking.status === "cancelled") {
+              return gygError(ctx, 409, "ALREADY_CANCELLED", `Booking '${bookingId}' is already cancelled.`);
+            }
+            booking.status = "cancelled";
+            booking.cancelled_at = new Date(nowMs).toISOString();
+            await ctx.store.set(sessionId, `gyg_book:${bookingId}`, booking, BOOKING_TTL_SECONDS);
+            return jsonResponse({ data: { booking } }, gygMeta(ctx));
+          },
+          {
+            onContention: () =>
+              gygError(ctx, 409, "CANCELLATION_IN_PROGRESS", `Concurrent cancellation in progress for '${bookingId}'.`),
+          },
+        );
       }
     }
 

@@ -145,4 +145,5 @@ export interface StoredItinerary {
   hold: boolean;
   rooms: StoredItineraryRoom[];
   currency: string;
+  payload_hash?: string;
 }

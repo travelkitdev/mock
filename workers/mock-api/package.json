@@ -1,6 +1,6 @@
 {
   "name": "@travelkit/mock-api-worker",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "private": true,
   "description": "Cloudflare Worker + Durable Objects hosting mock.travelkit.dev contract-shaped travel API sandboxes.",
   "license": "MIT",

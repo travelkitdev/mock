@@ -42,6 +42,25 @@ test("#1 OCTO POST /bookings atomically deduplicates 5 parallel requests via set
   const store = new InMemorySessionStore();
   const handler = createUnifiedMockHandler({ sessionStore: store, now: () => FIXED_NOW_MS });
 
+  const availRes = await handler(
+    new Request("https://mock.travelkit.dev/octo/availability", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${OCTO_DEMO_TOKEN}`,
+        "Octo-Capabilities": "octo/pricing",
+        "Content-Type": "application/json",
+        "X-TravelKit-Session": "octo-atomic-conc",
+      },
+      body: JSON.stringify({
+        productId: "prod_tk_bosphorus_cruise",
+        optionId: "opt_standard",
+        localDateStart: "2027-07-01",
+      }),
+    }),
+  );
+  assert.equal(availRes.status, 200);
+  const availSlots = await availRes.json();
+
   const makeReq = (unitId = "unit_adult") =>
     handler(
       new Request("https://mock.travelkit.dev/octo/bookings", {
@@ -56,7 +75,7 @@ test("#1 OCTO POST /bookings atomically deduplicates 5 parallel requests via set
         body: JSON.stringify({
           productId: "prod_tk_bosphorus_cruise",
           optionId: "opt_standard",
-          availabilityId: "2027-07-01T10:00:00Z",
+          availabilityId: availSlots[0].id,
           unitItems: [{ unitId }],
         }),
       }),
@@ -985,7 +1004,21 @@ test("#9 OCTO rejects unknown productId/optionId/unitId and Airalo rejects unkno
   assert.equal(badBookUnit.status, 400);
   assert.equal((await badBookUnit.json()).error, "INVALID_UNIT_ID");
 
-  // Magic fixture prod_tk_pricechange still works!
+  // Magic fixture prod_tk_pricechange still works when booked from /availability!
+  const magicAvail = await handler(
+    new Request("https://mock.travelkit.dev/octo/availability", {
+      method: "POST",
+      headers: octoHeaders,
+      body: JSON.stringify({
+        productId: "prod_tk_pricechange",
+        optionId: "opt_standard",
+        localDateStart: "2027-06-15",
+      }),
+    }),
+  );
+  assert.equal(magicAvail.status, 200);
+  const magicSlots = await magicAvail.json();
+
   const magicPc = await handler(
     new Request("https://mock.travelkit.dev/octo/bookings", {
       method: "POST",
@@ -993,7 +1026,7 @@ test("#9 OCTO rejects unknown productId/optionId/unitId and Airalo rejects unkno
       body: JSON.stringify({
         productId: "prod_tk_pricechange",
         optionId: "opt_standard",
-        availabilityId: "2027-06-15T10:00:00Z",
+        availabilityId: magicSlots[0].id,
         unitItems: [{ unitId: "unit_adult" }],
       }),
     }),
@@ -1050,7 +1083,21 @@ test("#11 Virtual clock advance-time expires OCTO hold and Duffel hold order and
   assert.equal(clk0.offsetSeconds, 0);
   assert.equal(clk0.virtualNow, new Date(FIXED_NOW_MS).toISOString());
 
-  // 2. Create OCTO ON_HOLD booking (15-min TTL)
+  // 2. Fetch availability & create OCTO ON_HOLD booking (15-min TTL)
+  const availRes = await handler(
+    new Request("https://mock.travelkit.dev/octo/availability", {
+      method: "POST",
+      headers: { ...baseHeaders, Authorization: `Bearer ${OCTO_DEMO_TOKEN}` },
+      body: JSON.stringify({
+        productId: "prod_tk_bosphorus_cruise",
+        optionId: "opt_standard",
+        localDateStart: "2027-07-01",
+      }),
+    }),
+  );
+  assert.equal(availRes.status, 200);
+  const availSlots = await availRes.json();
+
   const holdRes = await handler(
     new Request("https://mock.travelkit.dev/octo/bookings", {
       method: "POST",
@@ -1058,7 +1105,7 @@ test("#11 Virtual clock advance-time expires OCTO hold and Duffel hold order and
       body: JSON.stringify({
         productId: "prod_tk_bosphorus_cruise",
         optionId: "opt_standard",
-        availabilityId: "2027-07-01T10:00:00Z",
+        availabilityId: availSlots[0].id,
         unitItems: [{ unitId: "unit_adult" }],
       }),
     }),

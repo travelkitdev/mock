@@ -8,6 +8,7 @@ import {
   asOptionalString,
   asPositiveInt,
   buildPreflightResponse,
+  canonicalJsonStringify,
   computeTimeoutExtraDelayMs,
   createPrng,
   diffNights,
@@ -22,11 +23,13 @@ import {
   readLimitedJsonBody,
   resolveVirtualNowMs,
   safeDecodePathSegment,
+  sha256Hex,
   sleepMs,
   todayIsoUtc,
   usdToMinorUnits,
   validateStorageKeyPart,
   withSessionLock,
+  withSessionLocks,
   type MockControlHeaders,
   type RateLimitState,
   type SessionStore,
@@ -254,6 +257,7 @@ interface StoredHbBooking {
   };
   totalNet: string;
   currency: string;
+  payloadHash?: string;
 }
 
 function auditData(ctx: HotelbedsCtx) {
@@ -807,131 +811,172 @@ async function handleCreateBooking(ctx: HotelbedsCtx): Promise<Response> {
     requestedRooms.push({ rateKey: rateKeyCheck.value, paxes });
   }
 
-  // Idempotency by clientReference
-  const existingRef = await ctx.store.get<string>(ctx.sessionId, `hb_cref:${clientRef}`);
-  const loadedRates: Array<{ rateKey: string; rate: StoredHbRate | null }> = [];
-  for (const reqRoom of requestedRooms) {
-    const rate = await ctx.store.get<StoredHbRate>(ctx.sessionId, `hb_rate:${reqRoom.rateKey}`);
-    loadedRates.push({ rateKey: reqRoom.rateKey, rate });
-  }
-
-  if (existingRef) {
-    const existing = await ctx.store.get<StoredHbBooking>(ctx.sessionId, `hb_book:${existingRef}`);
-    if (
-      existing &&
-      loadedRates.every((entry) => entry.rate?.consumedByReference === existing.reference)
-    ) {
-      return jsonResponse({ auditData: auditData(ctx), booking: existing }, hbMeta(ctx));
-    }
-    return hbError(
-      ctx,
-      409,
-      "DUPLICATE_CLIENT_REFERENCE",
-      `clientReference '${clientRef}' was already used in this session.`,
-    );
-  }
-
-  if (ctx.control.scenario === "token-expired" || loadedRates.some((e) => !e.rate)) {
-    return hbError(ctx, 410, "RATEKEY_EXPIRED", "rateKey not found or expired in this session.");
-  }
-
-  const rates = loadedRates.map((e) => e.rate!);
-  if (rates.some((r) => r.consumedByReference)) {
-    return hbError(ctx, 409, "RATEKEY_ALREADY_USED", "This rateKey has already been booked.");
-  }
-
-  const firstRate = rates[0]!;
-  if (rates.some((r) => r.hotelCode !== firstRate.hotelCode || r.currency !== firstRate.currency)) {
-    return hbError(
-      ctx,
-      400,
-      "INVALID_DATA",
-      "All rooms in a booking must belong to the same hotel and currency.",
-    );
-  }
-
-  // Real Hotelbeds rule: RECHECK rateKeys MUST pass through POST /checkrates before booking!
-  if (rates.some((r) => r.rateType === "RECHECK")) {
-    return hbError(
-      ctx,
-      400,
-      "RATE_RECHECK_REQUIRED",
-      "This rate has rateType='RECHECK'. Call POST /hotel-api/1.0/checkrates first and submit the returned BOOKABLE rateKey.",
-    );
-  }
-
-  if (
-    ctx.control.scenario === "payment-failed" ||
-    holderSurname.toUpperCase() === "DECLINE"
-  ) {
-    return hbError(ctx, 402, "PAYMENT_ERROR", "Simulated Hotelbeds credit/payment failure.", {
-      scenarioApplied: ctx.control.scenario ?? "magic:payment-failed",
-    });
-  }
-
-  const rng = createPrng(
-    hashStringToSeed(`${ctx.sessionId}:${clientRef}:${requestedRooms.map((r) => r.rateKey).join(",")}`),
+  const payloadHash = await sha256Hex(
+    canonicalJsonStringify({
+      holder: { name: holderName, surname: holderSurname },
+      clientReference: clientRef,
+      rooms: requestedRooms,
+    }),
   );
-  const reference = `${randomDigits(rng, 3)}-${randomDigits(rng, 7)}`;
-  const creationDate = todayIsoUtc(new Date(ctx.nowMs));
 
-  let totalNetMinor = 0;
-  const bookedRooms = requestedRooms.map((reqRoom, idx) => {
-    const rate = rates[idx]!;
-    totalNetMinor += rate.netMinor;
-    return {
-      status: "CONFIRMED" as const,
-      id: idx + 1,
-      code: rate.roomCode,
-      name: rate.roomName,
-      paxes: reqRoom.paxes,
-      rates: [
-        {
-          rateClass: rate.refundable ? "NOR" : "NRF",
-          net: rate.net,
-          boardCode: rate.boardCode,
-          boardName: rate.boardName,
-          rooms: rate.rooms,
-          adults: rate.adults,
-          children: rate.children,
-          cancellationPolicies: rate.cancellationPolicies,
+  const lockKeys = [
+    `hb_cref_lk:${clientRef}`,
+    ...requestedRooms.map((r) => `hb_rk_lk:${r.rateKey}`),
+  ];
+
+  return withSessionLocks(
+    ctx.store,
+    ctx.sessionId,
+    lockKeys,
+    async () => {
+      // Idempotency by clientReference
+      const existingRef = await ctx.store.get<string>(ctx.sessionId, `hb_cref:${clientRef}`);
+      const loadedRates: Array<{ rateKey: string; rate: StoredHbRate | null }> = [];
+      for (const reqRoom of requestedRooms) {
+        const rate = await ctx.store.get<StoredHbRate>(ctx.sessionId, `hb_rate:${reqRoom.rateKey}`);
+        loadedRates.push({ rateKey: reqRoom.rateKey, rate });
+      }
+
+      if (existingRef) {
+        const existing = await ctx.store.get<StoredHbBooking>(ctx.sessionId, `hb_book:${existingRef}`);
+        if (
+          existing &&
+          loadedRates.every((entry) => entry.rate?.consumedByReference === existing.reference)
+        ) {
+          if (existing.payloadHash && existing.payloadHash !== payloadHash) {
+            return hbError(
+              ctx,
+              409,
+              "DUPLICATE_CLIENT_REFERENCE",
+              `clientReference '${clientRef}' was already used with a different booking payload.`,
+            );
+          }
+          const { payloadHash: _omit, ...publicBooking } = existing;
+          return jsonResponse({ auditData: auditData(ctx), booking: publicBooking }, hbMeta(ctx));
+        }
+        return hbError(
+          ctx,
+          409,
+          "DUPLICATE_CLIENT_REFERENCE",
+          `clientReference '${clientRef}' was already used in this session.`,
+        );
+      }
+
+      if (ctx.control.scenario === "token-expired" || loadedRates.some((e) => !e.rate)) {
+        return hbError(ctx, 410, "RATEKEY_EXPIRED", "rateKey not found or expired in this session.");
+      }
+
+      const rates = loadedRates.map((e) => e.rate!);
+      if (rates.some((r) => r.consumedByReference)) {
+        return hbError(ctx, 409, "RATEKEY_ALREADY_USED", "This rateKey has already been booked.");
+      }
+
+      const firstRate = rates[0]!;
+      if (rates.some((r) => r.hotelCode !== firstRate.hotelCode || r.currency !== firstRate.currency)) {
+        return hbError(
+          ctx,
+          400,
+          "INVALID_DATA",
+          "All rooms in a booking must belong to the same hotel and currency.",
+        );
+      }
+
+      // Real Hotelbeds rule: RECHECK rateKeys MUST pass through POST /checkrates before booking!
+      if (rates.some((r) => r.rateType === "RECHECK")) {
+        return hbError(
+          ctx,
+          400,
+          "RATE_RECHECK_REQUIRED",
+          "This rate has rateType='RECHECK'. Call POST /hotel-api/1.0/checkrates first and submit the returned BOOKABLE rateKey.",
+        );
+      }
+
+      if (
+        ctx.control.scenario === "payment-failed" ||
+        holderSurname.toUpperCase() === "DECLINE"
+      ) {
+        return hbError(ctx, 402, "PAYMENT_ERROR", "Simulated Hotelbeds credit/payment failure.", {
+          scenarioApplied: ctx.control.scenario ?? "magic:payment-failed",
+        });
+      }
+
+      const rng = createPrng(
+        hashStringToSeed(`${ctx.sessionId}:${clientRef}:${requestedRooms.map((r) => r.rateKey).join(",")}`),
+      );
+      const reference = `${randomDigits(rng, 3)}-${randomDigits(rng, 7)}`;
+      const creationDate = todayIsoUtc(new Date(ctx.nowMs));
+
+      let totalNetMinor = 0;
+      const bookedRooms = requestedRooms.map((reqRoom, idx) => {
+        const rate = rates[idx]!;
+        totalNetMinor += rate.netMinor;
+        return {
+          status: "CONFIRMED" as const,
+          id: idx + 1,
+          code: rate.roomCode,
+          name: rate.roomName,
+          paxes: reqRoom.paxes,
+          rates: [
+            {
+              rateClass: rate.refundable ? "NOR" : "NRF",
+              net: rate.net,
+              boardCode: rate.boardCode,
+              boardName: rate.boardName,
+              rooms: rate.rooms,
+              adults: rate.adults,
+              children: rate.children,
+              cancellationPolicies: rate.cancellationPolicies,
+            },
+          ],
+        };
+      });
+
+      const booking: StoredHbBooking = {
+        reference,
+        clientReference: clientRef,
+        creationDate,
+        status: "CONFIRMED",
+        holder: { name: holderName, surname: holderSurname },
+        hotel: {
+          code: firstRate.hotelCode,
+          name: firstRate.hotelName,
+          categoryCode: firstRate.categoryCode,
+          destinationCode: firstRate.destinationCode,
+          checkIn: firstRate.checkIn,
+          checkOut: firstRate.checkOut,
+          currency: firstRate.currency,
+          rooms: bookedRooms,
         },
-      ],
-    };
-  });
+        totalNet: formatMinorUnits(totalNetMinor, firstRate.currency),
+        currency: firstRate.currency,
+        payloadHash,
+      };
 
-  const booking: StoredHbBooking = {
-    reference,
-    clientReference: clientRef,
-    creationDate,
-    status: "CONFIRMED",
-    holder: { name: holderName, surname: holderSurname },
-    hotel: {
-      code: firstRate.hotelCode,
-      name: firstRate.hotelName,
-      categoryCode: firstRate.categoryCode,
-      destinationCode: firstRate.destinationCode,
-      checkIn: firstRate.checkIn,
-      checkOut: firstRate.checkOut,
-      currency: firstRate.currency,
-      rooms: bookedRooms,
+      // Persist booking BEFORE marking rateKeys consumed so 413 never strands rateKeys.
+      await ctx.store.set(ctx.sessionId, `hb_book:${reference}`, booking, BOOKING_TTL_SECONDS);
+      const uniqueRateMap = new Map<string, StoredHbRate>();
+      for (const r of rates) {
+        r.consumedByReference = reference;
+        uniqueRateMap.set(r.rateKey, r);
+      }
+      for (const [rk, r] of uniqueRateMap.entries()) {
+        await ctx.store.set(ctx.sessionId, `hb_rate:${rk}`, r, RATE_TTL_SECONDS);
+      }
+      await ctx.store.set(ctx.sessionId, `hb_cref:${clientRef}`, reference, BOOKING_TTL_SECONDS);
+
+      const { payloadHash: _omit, ...publicBooking } = booking;
+      return jsonResponse({ auditData: auditData(ctx), booking: publicBooking }, hbMeta(ctx));
     },
-    totalNet: formatMinorUnits(totalNetMinor, firstRate.currency),
-    currency: firstRate.currency,
-  };
-
-  const uniqueRateMap = new Map<string, StoredHbRate>();
-  for (const r of rates) {
-    r.consumedByReference = reference;
-    uniqueRateMap.set(r.rateKey, r);
-  }
-  for (const [rk, r] of uniqueRateMap.entries()) {
-    await ctx.store.set(ctx.sessionId, `hb_rate:${rk}`, r, RATE_TTL_SECONDS);
-  }
-  await ctx.store.set(ctx.sessionId, `hb_book:${reference}`, booking, BOOKING_TTL_SECONDS);
-  await ctx.store.set(ctx.sessionId, `hb_cref:${clientRef}`, reference, BOOKING_TTL_SECONDS);
-
-  return jsonResponse({ auditData: auditData(ctx), booking }, hbMeta(ctx));
+    {
+      onContention: () =>
+        hbError(
+          ctx,
+          409,
+          "BOOKING_IN_PROGRESS",
+          `Concurrent booking in progress for clientReference '${clientRef}'. Retry shortly.`,
+        ),
+    },
+  );
 }
 
 async function handleGetBooking(ctx: HotelbedsCtx, reference: string): Promise<Response> {
@@ -943,7 +988,8 @@ async function handleGetBooking(ctx: HotelbedsCtx, reference: string): Promise<R
   if (!booking) {
     return hbError(ctx, 404, "BOOKING_NOT_FOUND", `Booking '${reference}' was not found in this session.`);
   }
-  return jsonResponse({ auditData: auditData(ctx), booking }, hbMeta(ctx));
+  const { payloadHash: _omit, ...publicBooking } = booking;
+  return jsonResponse({ auditData: auditData(ctx), booking: publicBooking }, hbMeta(ctx));
 }
 
 async function handleCancelBooking(ctx: HotelbedsCtx, reference: string): Promise<Response> {
@@ -988,7 +1034,8 @@ async function handleCancelBooking(ctx: HotelbedsCtx, reference: string): Promis
         nowMs: ctx.nowMs,
         fallbackSessionId: ctx.control.sessionId ? null : "default",
       });
-      return jsonResponse({ auditData: auditData(ctx), booking }, hbMeta(ctx));
+      const { payloadHash: _omit, ...publicBooking } = booking;
+      return jsonResponse({ auditData: auditData(ctx), booking: publicBooking }, hbMeta(ctx));
     },
     {
       onContention: () =>
@@ -1023,10 +1070,10 @@ export function createHotelbedsHandler(options: HotelbedsAdapterOptions) {
       authMode: control.authMode,
       nowMs: realNowMs,
     });
-    if (!auth.ok && control.sessionId) {
+    if (!auth.ok) {
       const { nowMs: virtualCheckMs } = await resolveVirtualNowMs(
         options.sessionStore,
-        control.sessionId,
+        control.sessionId ?? "default",
         realNowMs,
         control.clockOffsetSeconds,
       );

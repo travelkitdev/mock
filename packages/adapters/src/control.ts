@@ -11,6 +11,7 @@ import {
   readLimitedJsonBody,
   resolveVirtualNowMs,
   setSessionClockOffsetMs,
+  withSessionLock,
   type RateLimitState,
   type SessionStore,
 } from "@travelkit/mock-core";
@@ -23,6 +24,10 @@ import {
 
 const DEFAULT_CONTROL_SESSION = "default";
 const EXPIRATION_RECORD_TTL_SECONDS = 30 * 60;
+// Matches provider-credential default session namespaces (never user-supplied X-TravelKit-Session,
+// because parseMockControlHeaders strips colons from header values).
+const PROVIDER_DEFAULT_SESSION_RE =
+  /^(?:er|df|hb|bk|gyg|ap|awx|era|abg|ama|octo|rh|airalo):/;
 
 interface ExpirableOctoBooking {
   uuid: string;
@@ -30,7 +35,33 @@ interface ExpirableOctoBooking {
   utcUpdatedAt: string;
   utcExpiresAt: string | null;
   productId?: string;
+  optionId?: string;
+  availabilityId?: string;
   unitItems?: Array<{ uuid: string; unitId: string; status: string }>;
+}
+
+interface StoredOctoAvailabilitySlot {
+  available: boolean;
+  status: "AVAILABLE" | "SOLD_OUT";
+  vacancies: number;
+  capacity: number;
+}
+
+async function collectControlTargetSessions(
+  store: SessionStore,
+  explicitSessionId: string | null,
+): Promise<string[]> {
+  if (explicitSessionId) return [explicitSessionId];
+  const targets = new Set<string>([DEFAULT_CONTROL_SESSION]);
+  if (store.listSessions) {
+    const active = await store.listSessions();
+    for (const sid of active) {
+      if (PROVIDER_DEFAULT_SESSION_RE.test(sid)) {
+        targets.add(sid);
+      }
+    }
+  }
+  return Array.from(targets);
 }
 
 interface ExpirableDuffelOrder {
@@ -91,6 +122,17 @@ export async function flushSessionExpirations(
           booking.unitItems = booking.unitItems.map((u) => ({ ...u, status: "EXPIRED" }));
         }
         await store.set(sessionId, key, booking, EXPIRATION_RECORD_TTL_SECONDS);
+        if (booking.productId && booking.optionId && booking.availabilityId && Array.isArray(booking.unitItems)) {
+          const availKey = `octo_avail:${booking.productId}:${booking.optionId}:${booking.availabilityId}`;
+          await withSessionLock(store, sessionId, `octo_avail_lk:${availKey}`, async () => {
+            const slot = await store.get<StoredOctoAvailabilitySlot>(sessionId, availKey);
+            if (!slot) return;
+            slot.vacancies = Math.min(slot.capacity, slot.vacancies + booking.unitItems!.length);
+            slot.available = slot.vacancies > 0;
+            slot.status = slot.vacancies > 0 ? "AVAILABLE" : "SOLD_OUT";
+            await store.set(sessionId, availKey, slot, EXPIRATION_RECORD_TTL_SECONDS);
+          }).catch(() => {});
+        }
         const evt = await recordSessionWebhookEvent(store, sessionId, {
           provider: "octo",
           eventType: "booking.expired",
@@ -292,12 +334,20 @@ export async function handleControlEndpoint(
       baseNowMs,
       control.clockOffsetSeconds,
     );
-    const flushedEvents = await flushSessionExpirations(
+    const targetSessions = await collectControlTargetSessions(
       options.sessionStore,
-      sessionId,
-      resolved.nowMs,
-      control.sessionId ? null : DEFAULT_CONTROL_SESSION,
+      control.sessionId,
     );
+    const flushedEvents: RecordedWebhookEvent[] = [];
+    for (const targetSid of targetSessions) {
+      const targetEvents = await flushSessionExpirations(
+        options.sessionStore,
+        targetSid,
+        resolved.nowMs,
+        control.sessionId ? null : DEFAULT_CONTROL_SESSION,
+      );
+      flushedEvents.push(...targetEvents);
+    }
     const virtualNow = new Date(resolved.nowMs).toISOString();
 
     return jsonResponse(
@@ -395,12 +445,20 @@ export async function handleControlEndpoint(
       baseNowMs,
       control.clockOffsetSeconds,
     );
-    const flushedEvents = await flushSessionExpirations(
+    const targetSessions = await collectControlTargetSessions(
       options.sessionStore,
-      sessionId,
-      resolved.nowMs,
-      control.sessionId ? null : DEFAULT_CONTROL_SESSION,
+      control.sessionId,
     );
+    const flushedEvents: RecordedWebhookEvent[] = [];
+    for (const targetSid of targetSessions) {
+      const targetEvents = await flushSessionExpirations(
+        options.sessionStore,
+        targetSid,
+        resolved.nowMs,
+        control.sessionId ? null : DEFAULT_CONTROL_SESSION,
+      );
+      flushedEvents.push(...targetEvents);
+    }
     const virtualNow = new Date(resolved.nowMs).toISOString();
     return jsonResponse(
       {

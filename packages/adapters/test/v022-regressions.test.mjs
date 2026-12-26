@@ -42,7 +42,7 @@ test("v0.2.2 release: core, adapters, cli, worker, root package.json, and OpenAP
 
   const expected = versions[0].version;
   assert.notEqual(expected, "0.2.1", "Package versions must be bumped beyond 0.2.1 for npm publish");
-  assert.equal(expected, "0.2.2");
+  assert.equal(expected, "0.2.3");
   for (const entry of versions) {
     assert.equal(entry.version, expected, `${entry.rel} version must match ${expected}`);
   }
@@ -406,6 +406,20 @@ test("v0.2.2 Webhooks: 10 parallel bookings record ALL 10 webhook events (both a
     "X-TravelKit-Session": session,
   };
 
+  const availRes = await handler(
+    new Request("https://mock.travelkit.dev/octo/availability", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        productId: "prod_tk_bosphorus_cruise",
+        optionId: "opt_standard",
+        localDateStart: "2027-07-01",
+      }),
+    }),
+  );
+  assert.equal(availRes.status, 200);
+  const availSlots = await availRes.json();
+
   const bookings = await Promise.all(
     Array.from({ length: 10 }, (_, i) =>
       handler(
@@ -415,7 +429,7 @@ test("v0.2.2 Webhooks: 10 parallel bookings record ALL 10 webhook events (both a
           body: JSON.stringify({
             productId: "prod_tk_bosphorus_cruise",
             optionId: "opt_standard",
-            availabilityId: "2027-07-01T10:00:00Z",
+            availabilityId: availSlots[0].id,
             unitItems: [{ unitId: "unit_adult" }],
             resellerReference: `parallel-ref-${i + 1}`,
           }),
@@ -470,6 +484,20 @@ test("v0.2.2 Webhooks: 10 parallel bookings record ALL 10 webhook events (both a
   const fallbackSession = "parallel-10-webhooks-fallback";
   const fallbackHeaders = { ...headers, "X-TravelKit-Session": fallbackSession };
 
+  const fallbackAvail = await fallbackHandler(
+    new Request("https://mock.travelkit.dev/octo/availability", {
+      method: "POST",
+      headers: fallbackHeaders,
+      body: JSON.stringify({
+        productId: "prod_tk_bosphorus_cruise",
+        optionId: "opt_standard",
+        localDateStart: "2027-07-01",
+      }),
+    }),
+  );
+  assert.equal(fallbackAvail.status, 200);
+  const fallbackSlots = await fallbackAvail.json();
+
   const fallbackBookings = await Promise.all(
     Array.from({ length: 10 }, (_, i) =>
       fallbackHandler(
@@ -479,7 +507,7 @@ test("v0.2.2 Webhooks: 10 parallel bookings record ALL 10 webhook events (both a
           body: JSON.stringify({
             productId: "prod_tk_bosphorus_cruise",
             optionId: "opt_standard",
-            availabilityId: "2027-07-01T10:00:00Z",
+            availabilityId: fallbackSlots[0].id,
             unitItems: [{ unitId: "unit_adult" }],
             resellerReference: `fallback-ref-${i + 1}`,
           }),

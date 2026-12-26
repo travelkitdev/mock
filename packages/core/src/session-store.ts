@@ -10,6 +10,29 @@ export const MAX_STORAGE_VALUE_BYTES = 32 * 1024;
 export const MAX_CLOCK_OFFSET_SECONDS = 365 * 24 * 60 * 60;
 export const MAX_CLOCK_OFFSET_MS = MAX_CLOCK_OFFSET_SECONDS * 1000;
 export const CLOCK_OFFSET_STORAGE_KEY = "__tk_clock_offset_ms";
+export const SESSION_LOCK_KEY_PREFIX = "__tk_lock:";
+
+const LEGACY_LOCK_KEY_RE = /(?:^|[:_])(?:lk|lock)(?:$|:)/i;
+
+/**
+ * Identifies session lock keys so storage backends route them to a dedicated
+ * non-evictable lock namespace that cannot be evicted when a session hits its key cap.
+ */
+export function isSessionLockKey(key: string): boolean {
+  return key.startsWith(SESSION_LOCK_KEY_PREFIX) || LEGACY_LOCK_KEY_RE.test(key);
+}
+
+/**
+ * Identifies critical system/lock keys that should not be chosen for capacity eviction.
+ */
+export function isProtectedSessionKey(key: string): boolean {
+  return (
+    isSessionLockKey(key) ||
+    key === CLOCK_OFFSET_STORAGE_KEY ||
+    key === "tk_webhook_log" ||
+    key.startsWith("tk_clock")
+  );
+}
 
 export class StorageValueTooLargeError extends RangeError {
   readonly status = 413;
@@ -210,6 +233,7 @@ export interface SessionStore {
   ): Promise<void>;
   delete(sessionId: string, key: string): Promise<void>;
   listKeys?(sessionId: string, prefix?: string): Promise<string[]>;
+  listSessions?(): Promise<string[]>;
   getClockOffsetMs?(sessionId: string): Promise<number>;
   setClockOffsetMs?(sessionId: string, offsetMs: number): Promise<number>;
   advanceClockMs?(sessionId: string, deltaMs: number): Promise<number>;
@@ -235,7 +259,7 @@ export async function withSessionLock<T>(
   options?: SessionLockOptions<T>,
 ): Promise<T> {
   const ttlSeconds = options?.ttlSeconds ?? 5;
-  const maxAttempts = options?.maxAttempts ?? 120;
+  const maxAttempts = options?.maxAttempts ?? 200;
   const pollDelayMs = options?.pollDelayMs ?? 5;
   const lockToken = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
   let acquired = false;
@@ -258,6 +282,28 @@ export async function withSessionLock<T>(
   } finally {
     await store.delete(sessionId, lockKey).catch(() => {});
   }
+}
+
+/**
+ * Acquires multiple session locks in deterministic lexicographical order (deadlock-free)
+ * and releases all of them in reverse order upon completion.
+ */
+export async function withSessionLocks<T>(
+  store: SessionStore,
+  sessionId: string,
+  lockKeys: readonly string[],
+  fn: () => Promise<T>,
+  options?: SessionLockOptions<T>,
+): Promise<T> {
+  const ordered = Array.from(new Set(lockKeys.filter((k) => k.length > 0))).sort();
+  if (ordered.length === 0) {
+    return fn();
+  }
+  const runAt = (index: number): Promise<T> => {
+    if (index >= ordered.length) return fn();
+    return withSessionLock(store, sessionId, ordered[index]!, () => runAt(index + 1), options);
+  };
+  return runAt(0);
 }
 
 export function clampClockOffsetMs(offsetMs: number): number {
@@ -339,6 +385,7 @@ interface RateBucket {
 
 export class InMemorySessionStore implements SessionStore {
   private readonly sessions = new Map<string, Map<string, StoredEntry>>();
+  private readonly locks = new Map<string, Map<string, StoredEntry>>();
   private readonly clockOffsets = new Map<string, number>();
   private readonly buckets = new Map<string, RateBucket>();
   private readonly maxKeysPerSession: number;
@@ -347,6 +394,32 @@ export class InMemorySessionStore implements SessionStore {
   constructor(options?: { maxKeysPerSession?: number; maxSessions?: number }) {
     this.maxKeysPerSession = options?.maxKeysPerSession ?? 200;
     this.maxSessions = options?.maxSessions ?? 2000;
+  }
+
+  private getLockMap(sessionId: string, create: boolean): Map<string, StoredEntry> | undefined {
+    let map = this.locks.get(sessionId);
+    if (!map && create) {
+      map = new Map<string, StoredEntry>();
+      this.locks.set(sessionId, map);
+    }
+    return map;
+  }
+
+  private evictOneIfFull(map: Map<string, StoredEntry>, incomingKey: string): void {
+    if (map.has(incomingKey) || map.size < this.maxKeysPerSession) return;
+    let victim: string | undefined;
+    for (const k of map.keys()) {
+      if (!isProtectedSessionKey(k)) {
+        victim = k;
+        break;
+      }
+    }
+    if (victim === undefined) {
+      victim = map.keys().next().value;
+    }
+    if (victim !== undefined) {
+      map.delete(victim);
+    }
   }
 
   private pruneExpiredSessions(nowMs: number): void {
@@ -390,6 +463,18 @@ export class InMemorySessionStore implements SessionStore {
   }
 
   async get<T>(sessionId: string, key: string): Promise<T | null> {
+    if (isSessionLockKey(key)) {
+      const lockMap = this.locks.get(sessionId);
+      if (!lockMap) return null;
+      const entry = lockMap.get(key);
+      if (!entry) return null;
+      if (entry.expiresAtMs <= Date.now()) {
+        lockMap.delete(key);
+        if (lockMap.size === 0) this.locks.delete(sessionId);
+        return null;
+      }
+      return entry.value as T;
+    }
     const map = this.sessions.get(sessionId);
     if (!map) return null;
     const entry = map.get(key);
@@ -413,15 +498,18 @@ export class InMemorySessionStore implements SessionStore {
       throw new RangeError(valueCheck.error);
     }
     const nowMs = Date.now();
+    if (isSessionLockKey(key)) {
+      const lockMap = this.getLockMap(sessionId, true)!;
+      this.pruneExpired(lockMap, nowMs);
+      lockMap.set(key, {
+        value: structuredClone(value),
+        expiresAtMs: nowMs + ttlSeconds * 1000,
+      });
+      return;
+    }
     const map = this.getSessionMap(sessionId, nowMs);
     this.pruneExpired(map, nowMs);
-
-    if (!map.has(key) && map.size >= this.maxKeysPerSession) {
-      const oldestKey = map.keys().next().value;
-      if (oldestKey !== undefined) {
-        map.delete(oldestKey);
-      }
-    }
+    this.evictOneIfFull(map, key);
 
     map.set(key, {
       value: structuredClone(value),
@@ -445,6 +533,23 @@ export class InMemorySessionStore implements SessionStore {
       throw new RangeError(valueCheck.error);
     }
     const nowMs = Date.now();
+    if (isSessionLockKey(key)) {
+      const lockMap = this.getLockMap(sessionId, true)!;
+      const existing = lockMap.get(key);
+      if (existing) {
+        if (existing.expiresAtMs > nowMs) {
+          return false;
+        }
+        lockMap.delete(key);
+      }
+      this.pruneExpired(lockMap, nowMs);
+      lockMap.set(key, {
+        value: structuredClone(value),
+        expiresAtMs: nowMs + ttlSeconds * 1000,
+      });
+      return true;
+    }
+
     const existingMap = this.sessions.get(sessionId);
     if (existingMap) {
       const existing = existingMap.get(key);
@@ -458,13 +563,7 @@ export class InMemorySessionStore implements SessionStore {
 
     const map = this.getSessionMap(sessionId, nowMs);
     this.pruneExpired(map, nowMs);
-
-    if (!map.has(key) && map.size >= this.maxKeysPerSession) {
-      const oldestKey = map.keys().next().value;
-      if (oldestKey !== undefined) {
-        map.delete(oldestKey);
-      }
-    }
+    this.evictOneIfFull(map, key);
 
     map.set(key, {
       value: structuredClone(value),
@@ -497,12 +596,7 @@ export class InMemorySessionStore implements SessionStore {
       throw new RangeError(bounded.error);
     }
 
-    if (!map.has(key) && map.size >= this.maxKeysPerSession) {
-      const oldestKey = map.keys().next().value;
-      if (oldestKey !== undefined) {
-        map.delete(oldestKey);
-      }
-    }
+    this.evictOneIfFull(map, key);
 
     map.set(key, {
       value: bounded.list,
@@ -511,21 +605,43 @@ export class InMemorySessionStore implements SessionStore {
   }
 
   async listKeys(sessionId: string, prefix: string = ""): Promise<string[]> {
-    const map = this.sessions.get(sessionId);
-    if (!map) return [];
     const nowMs = Date.now();
-    this.pruneExpired(map, nowMs);
-    if (map.size === 0) {
-      this.sessions.delete(sessionId);
-      return [];
-    }
     const out: string[] = [];
-    for (const k of map.keys()) {
-      if (!prefix || k.startsWith(prefix)) {
-        out.push(k);
+    const map = this.sessions.get(sessionId);
+    if (map) {
+      this.pruneExpired(map, nowMs);
+      if (map.size === 0) {
+        this.sessions.delete(sessionId);
+      } else {
+        for (const k of map.keys()) {
+          if (!prefix || k.startsWith(prefix)) {
+            out.push(k);
+          }
+        }
+      }
+    }
+    if (prefix) {
+      const lockMap = this.locks.get(sessionId);
+      if (lockMap) {
+        this.pruneExpired(lockMap, nowMs);
+        if (lockMap.size === 0) {
+          this.locks.delete(sessionId);
+        } else {
+          for (const k of lockMap.keys()) {
+            if (k.startsWith(prefix)) {
+              out.push(k);
+            }
+          }
+        }
       }
     }
     return out;
+  }
+
+  async listSessions(): Promise<string[]> {
+    const nowMs = Date.now();
+    this.pruneExpiredSessions(nowMs);
+    return Array.from(this.sessions.keys());
   }
 
   async getClockOffsetMs(sessionId: string): Promise<number> {
@@ -555,6 +671,15 @@ export class InMemorySessionStore implements SessionStore {
   }
 
   async delete(sessionId: string, key: string): Promise<void> {
+    if (isSessionLockKey(key)) {
+      const lockMap = this.locks.get(sessionId);
+      if (!lockMap) return;
+      lockMap.delete(key);
+      if (lockMap.size === 0) {
+        this.locks.delete(sessionId);
+      }
+      return;
+    }
     const map = this.sessions.get(sessionId);
     if (!map) return;
     map.delete(key);

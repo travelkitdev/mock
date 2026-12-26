@@ -243,6 +243,7 @@ async function main() {
       method: "POST",
       headers: {
         ...commonHeaders,
+        "Sec-Fetch-Site": "same-origin",
         "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
       },
       body: JSON.stringify({
@@ -387,6 +388,46 @@ async function main() {
       throw new Error(`Expected 200 reading Duffel offer with Origin header (not 404), got ${dfReadRes.status}: ${await dfReadRes.text()}`);
     }
 
+    // v0.2.3 Mock-1: Different Origin from the same IP must NOT see the first Origin's offer (404)
+    const otherOriginRead = await fetch(`${baseUrl}/duffel/air/offers/${dfOffer.id}`, {
+      headers: { ...duffelOriginHeaders, Origin: "https://other-site.example" },
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (otherOriginRead.status !== 404) {
+      throw new Error(`Expected 404 for different Origin sharing same IP, got ${otherOriginRead.status}`);
+    }
+
+    // v0.2.3 Mock-2: Cookieless non-Origin client with Mozilla/5.0 UA keeps stable HMAC-IP session (201 -> 200)
+    const mozillaNoOriginHeaders = {
+      Authorization: "Bearer duffel_test_tk_demo",
+      "Duffel-Version": "v2",
+      "Content-Type": "application/json",
+      "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+      "CF-Connecting-IP": "203.0.113.56",
+    };
+    const mozSearch = await fetch(`${baseUrl}/duffel/air/offer_requests`, {
+      method: "POST",
+      headers: mozillaNoOriginHeaders,
+      body: JSON.stringify({
+        data: {
+          slices: [{ origin: "IST", destination: "LHR", departure_date: checkin }],
+          passengers: [{ type: "adult" }],
+        },
+      }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (mozSearch.status !== 201) {
+      throw new Error(`Expected 201 for non-Origin Mozilla/5.0 search, got ${mozSearch.status}`);
+    }
+    const mozOfferId = (await mozSearch.json())?.data?.offers?.[0]?.id;
+    const mozRead = await fetch(`${baseUrl}/duffel/air/offers/${mozOfferId}`, {
+      headers: mozillaNoOriginHeaders,
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (mozRead.status !== 200) {
+      throw new Error(`Expected 200 for non-Origin Mozilla/5.0 cookieless read, got ${mozRead.status}`);
+    }
+
     // Issue #3: 4 parallel Duffel orders with identical Idempotency-Key in real workerd DO -> 1 unique order ID,
     // and 2 parallel cancellation confirms -> 1x 200 + 1x 409 (no double refund).
     const dfOrderHeaders = {
@@ -484,6 +525,21 @@ async function main() {
       "Content-Type": "application/json",
       "X-TravelKit-Session": "workerd-10-webhooks",
     };
+    const octoAvailRes = await fetch(`${baseUrl}/octo/availability`, {
+      method: "POST",
+      headers: octoWhHeaders,
+      body: JSON.stringify({
+        productId: "prod_tk_bosphorus_cruise",
+        optionId: "opt_standard",
+        localDateStart: checkin,
+      }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (octoAvailRes.status !== 200) {
+      throw new Error(`Expected 200 from OCTO availability in workerd, got ${octoAvailRes.status}: ${await octoAvailRes.text()}`);
+    }
+    const octoAvailSlots = await octoAvailRes.json();
+
     const tenOctoRes = await Promise.all(
       Array.from({ length: 10 }, (_, i) =>
         fetch(`${baseUrl}/octo/bookings`, {
@@ -492,7 +548,7 @@ async function main() {
           body: JSON.stringify({
             productId: "prod_tk_bosphorus_cruise",
             optionId: "opt_standard",
-            availabilityId: `${checkin}T10:00:00Z`,
+            availabilityId: octoAvailSlots[0].id,
             unitItems: [{ unitId: "unit_adult" }],
             resellerReference: `workerd-wh-${i + 1}`,
           }),

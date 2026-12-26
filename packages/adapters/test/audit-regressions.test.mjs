@@ -100,6 +100,20 @@ test("Amadeus price-changed respects 0-decimal JPY and 3-decimal KWD minor units
 
 test("OCTO serializes concurrent POST /bookings sharing the same Idempotency-Key", async () => {
   const platform = createMockPlatformHandler();
+  const availRes = await platform(
+    new Request("https://mock.travelkit.dev/octo/availability", {
+      method: "POST",
+      headers: { ...PERMISSIVE, "X-TravelKit-Session": "octo-concurrent-idem" },
+      body: JSON.stringify({
+        productId: "prod_tk_bosphorus_cruise",
+        optionId: "opt_standard",
+        localDateStart: "2027-07-01",
+      }),
+    }),
+  );
+  assert.equal(availRes.status, 200);
+  const availSlots = await availRes.json();
+
   const makeReq = () =>
     platform(
       new Request("https://mock.travelkit.dev/octo/bookings", {
@@ -112,14 +126,18 @@ test("OCTO serializes concurrent POST /bookings sharing the same Idempotency-Key
         body: JSON.stringify({
           productId: "prod_tk_bosphorus_cruise",
           optionId: "opt_standard",
-          availabilityId: "2027-07-01T10:00:00Z",
+          availabilityId: availSlots[0].id,
           unitItems: [{ unitId: "unit_adult" }],
         }),
       }),
     );
 
   const [r1, r2, r3] = await Promise.all([makeReq(), makeReq(), makeReq()]);
+  assert.equal(r1.status, 200);
+  assert.equal(r2.status, 200);
+  assert.equal(r3.status, 200);
   const [b1, b2, b3] = await Promise.all([r1.json(), r2.json(), r3.json()]);
+  assert.ok(b1.uuid);
   assert.equal(b1.uuid, b2.uuid);
   assert.equal(b2.uuid, b3.uuid);
 });
