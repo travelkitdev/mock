@@ -521,12 +521,17 @@ async function verifySignedCookieSession(
 
 function isCookieCapableClient(request: Request): boolean {
   if (request.headers.has("Cookie")) return true;
-  if (request.headers.has("Sec-Fetch-Mode") || request.headers.has("Sec-Fetch-Site")) return true;
+  if (request.headers.has("Sec-Fetch-Site")) return true;
   if (request.headers.has("Origin")) return true;
   const accept = (request.headers.get("Accept") ?? "").toLowerCase();
   if (accept.includes("text/html")) return true;
   const ua = request.headers.get("User-Agent") ?? "";
-  if (/Mozilla\/5\.0/i.test(ua) && !/\b(?:curl|wget|httpie|bot|crawler|spider|slackbot|twitterbot|linkedinbot|discordbot)\b/i.test(ua)) {
+  if (
+    /Mozilla\/5\.0/i.test(ua) &&
+    !/\b(?:curl|wget|httpie|node|undici|python|bot|crawler|spider|slackbot|twitterbot|linkedinbot|discordbot)\b/i.test(
+      ua,
+    )
+  ) {
     return true;
   }
   return false;

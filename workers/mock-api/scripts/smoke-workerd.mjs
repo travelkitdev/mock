@@ -241,7 +241,10 @@ async function main() {
 
     const searchRes = await fetch(`${baseUrl}/booking-com/3.1/accommodations/search`, {
       method: "POST",
-      headers: commonHeaders,
+      headers: {
+        ...commonHeaders,
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+      },
       body: JSON.stringify({
         checkin,
         checkout,
@@ -259,9 +262,12 @@ async function main() {
     }
 
     const sessionHeader = searchRes.headers.get("X-TravelKit-Session") ?? "";
-    if (!/^ip-[a-f0-9]{24}$/.test(sessionHeader)) {
+    const setCookieHeader = searchRes.headers.get("Set-Cookie") ?? "";
+    const cookiePairMatch = /(?:^|,\s*)(tk_mock_session=[^;,\s]+)/.exec(setCookieHeader);
+    const isAnonCookieSession = /^anon-[a-zA-Z0-9-]{8,48}$/.test(sessionHeader);
+    if (!isAnonCookieSession || !cookiePairMatch) {
       throw new Error(
-        `Expected anonymous IP-hashed X-TravelKit-Session header matching /^ip-[a-f0-9]{24}$/, got '${sessionHeader}'.\n${formatLogs()}`,
+        `Expected signed anonymous cookie session (X-TravelKit-Session matching /^anon-.../ + Set-Cookie: tk_mock_session=...), got session='${sessionHeader}', Set-Cookie='${setCookieHeader}'.\n${formatLogs()}`,
       );
     }
 
@@ -273,10 +279,13 @@ async function main() {
       );
     }
 
-    // Follow-up request using the same anonymous IP verifies DO read/write roundtrip inside workerd.
+    // Follow-up request passing the signed anonymous cookie verifies DO read/write roundtrip inside workerd.
     const previewRes = await fetch(`${baseUrl}/booking-com/3.1/orders/preview`, {
       method: "POST",
-      headers: commonHeaders,
+      headers: {
+        ...commonHeaders,
+        Cookie: cookiePairMatch[1],
+      },
       body: JSON.stringify({
         products: [{ id: blockId }],
       }),
@@ -293,7 +302,7 @@ async function main() {
     const previewSessionHeader = previewRes.headers.get("X-TravelKit-Session") ?? "";
     if (previewSessionHeader !== sessionHeader) {
       throw new Error(
-        `Expected stable isolate anonymous IP session header '${sessionHeader}', got '${previewSessionHeader}'.`,
+        `Expected stable signed anonymous cookie session header '${sessionHeader}', got '${previewSessionHeader}'.`,
       );
     }
 
@@ -304,8 +313,35 @@ async function main() {
       );
     }
 
+    // Also exercise stateless non-cookie client HMAC-IP fallback (getSessionHmacKey) inside real workerd.
+    const statelessRes = await fetch(`${baseUrl}/booking-com/3.1/accommodations/search`, {
+      method: "POST",
+      headers: {
+        ...commonHeaders,
+        "User-Agent": "curl/8.7.1",
+      },
+      body: JSON.stringify({
+        checkin,
+        checkout,
+        currency: "EUR",
+        guests: { number_of_adults: 2 },
+      }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (statelessRes.status !== 200) {
+      throw new Error(
+        `Expected HTTP 200 for stateless curl fallback, got ${statelessRes.status}: ${await statelessRes.text()}`,
+      );
+    }
+    const statelessSessionHeader = statelessRes.headers.get("X-TravelKit-Session") ?? "";
+    if (!/^ip-[a-f0-9]{24}$/.test(statelessSessionHeader)) {
+      throw new Error(
+        `Expected stateless curl client to fall back to /^ip-[a-f0-9]{24}$/, got '${statelessSessionHeader}'.\n${formatLogs()}`,
+      );
+    }
+
     process.stdout.write(
-      `workerd smoke test passed on ${baseUrl}: /health OK, IP HMAC session (${sessionHeader}) + Durable Object roundtrip OK.\n`,
+      `workerd smoke test passed on ${baseUrl}: /health OK, signed anon cookie (${sessionHeader}) + DO roundtrip + stateless IP HMAC (${statelessSessionHeader}) OK.\n`,
     );
   } finally {
     await terminateProcessTree(child);
