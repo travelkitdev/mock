@@ -333,24 +333,44 @@ test("Worker enforces streaming UTF-8 byte body limit (413) on POST/PUT/PATCH be
   assert.equal((await res.json()).type, "payload_too_large");
 });
 
-function createMockDurableObjectState() {
+function createMockDurableObjectState(options = {}) {
   const kv = new Map();
   let alarmAt = null;
+  const delayMs = options.delayMs ?? 0;
+  const maybeDelay = () => (delayMs > 0 ? new Promise((r) => setTimeout(r, delayMs)) : Promise.resolve());
+  let serialChain = Promise.resolve();
+  const blockConcurrencyWhile =
+    options.omitBlockConcurrencyWhile === true
+      ? undefined
+      : (fn) => {
+          const prev = serialChain;
+          let release;
+          serialChain = new Promise((resolve) => {
+            release = resolve;
+          });
+          return prev.then(fn).finally(() => release());
+        };
+
   return {
     kv,
     getAlarm: () => alarmAt,
     state: {
+      ...(blockConcurrencyWhile ? { blockConcurrencyWhile } : {}),
       storage: {
         async get(key) {
+          await maybeDelay();
           return kv.get(key);
         },
         async put(key, value) {
+          await maybeDelay();
           kv.set(key, structuredClone(value));
         },
         async delete(key) {
+          await maybeDelay();
           return kv.delete(key);
         },
         async list(opts) {
+          await maybeDelay();
           const prefix = opts?.prefix ?? "";
           const out = new Map();
           for (const [k, v] of kv.entries()) {
@@ -370,7 +390,7 @@ function createMockDurableObjectState() {
   };
 }
 
-function createMockDurableObjectNamespace() {
+function createMockDurableObjectNamespace(stateOptions = {}) {
   const instances = new Map();
   const seenNames = [];
   return {
@@ -385,7 +405,7 @@ function createMockDurableObjectNamespace() {
         const key = id.toString();
         let entry = instances.get(key);
         if (!entry) {
-          const mock = createMockDurableObjectState();
+          const mock = createMockDurableObjectState(stateOptions);
           entry = { doInstance: new BookingSessionDO(mock.state), mock };
           instances.set(key, entry);
         }
@@ -1505,7 +1525,7 @@ test("#10 Anonymous cookie session isolation keeps two browser clients behind th
   assert.equal(clientABookRes.status, 200);
   assert.equal(clientABookRes.headers.get("X-TravelKit-Session-Source"), "cookie-issued");
   const setCookieA = clientABookRes.headers.get("Set-Cookie") ?? "";
-  assert.match(setCookieA, /^tk_mock_session=anon-[a-zA-Z0-9-]+\.[a-f0-9]{32}; Path=\/; HttpOnly; SameSite=Lax; Max-Age=3600$/);
+  assert.match(setCookieA, /^tk_mock_session=anon-[a-zA-Z0-9-]+\.[a-f0-9]{32}; Path=\/; HttpOnly; Secure; SameSite=None; Max-Age=3600$/);
   const cookiePairA = setCookieA.split(";")[0];
   const bookingA = await clientABookRes.json();
 
@@ -1673,4 +1693,366 @@ test("#12 GET /health includes release attestation (version, buildSha, buildTime
   ).json();
   assert.equal(cfHealth.buildSha, "cf-ver-999");
   assert.equal(cfHealth.buildTimestamp, "2027-01-15T12:34:56Z");
+});
+
+test("v0.2.2 Issue #1: Cross-origin browser requests with Origin keep stable sessions, emit credentialed CORS, and support cookie + header + undici flows", async () => {
+  const { namespace } = createMockDurableObjectNamespace();
+  const env = { BOOKING_SESSIONS: namespace, SESSION_HASH_SECRET: "cors-origin-test-secret" };
+  const clientIp = "203.0.113.140";
+  const browserOrigin = "https://travelkit.dev";
+  const browserUa =
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36";
+
+  // 1. OPTIONS preflight with Origin echoes exact Origin, Access-Control-Allow-Credentials: true, Vary: Origin
+  const preflight = await handleWorkerRequest(
+    new Request("https://mock.travelkit.dev/duffel/air/offer_requests", {
+      method: "OPTIONS",
+      headers: {
+        Origin: browserOrigin,
+        "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": "Authorization, Duffel-Version, Content-Type, X-TravelKit-Session",
+      },
+    }),
+    env,
+    { now: () => FIXED_NOW_MS },
+  );
+  assert.equal(preflight.status, 204);
+  assert.equal(preflight.headers.get("Access-Control-Allow-Origin"), browserOrigin);
+  assert.equal(preflight.headers.get("Access-Control-Allow-Credentials"), "true");
+  assert.match(preflight.headers.get("Vary") ?? "", /\bOrigin\b/);
+  assert.match(preflight.headers.get("Access-Control-Expose-Headers") ?? "", /X-TravelKit-Session/);
+
+  // 2. Default cross-origin browser fetch (Origin + Sec-Fetch-Site + Mozilla UA, NO Cookie, NO X-TravelKit-Session):
+  //    Search returns 201 and follow-up GET offer returns 200 (NOT 404 from minting a new session every request!)
+  const crossOriginHeaders = {
+    Authorization: `Bearer ${DUFFEL_DEMO_TOKEN}`,
+    "Duffel-Version": "v2",
+    "Content-Type": "application/json",
+    Origin: browserOrigin,
+    "Sec-Fetch-Site": "same-site",
+    "User-Agent": browserUa,
+    "CF-Connecting-IP": clientIp,
+  };
+  const searchRes = await handleWorkerRequest(
+    new Request("https://mock.travelkit.dev/duffel/air/offer_requests", {
+      method: "POST",
+      headers: crossOriginHeaders,
+      body: JSON.stringify({
+        data: {
+          slices: [{ origin: "IST", destination: "LHR", departure_date: "2027-06-15" }],
+          passengers: [{ type: "adult" }],
+        },
+      }),
+    }),
+    env,
+    { now: () => FIXED_NOW_MS },
+  );
+  assert.equal(searchRes.status, 201);
+  assert.equal(searchRes.headers.get("Access-Control-Allow-Origin"), browserOrigin);
+  assert.equal(searchRes.headers.get("Access-Control-Allow-Credentials"), "true");
+  assert.match(searchRes.headers.get("Vary") ?? "", /\bOrigin\b/);
+  assert.equal(searchRes.headers.get("Set-Cookie"), null, "Cookieless cross-origin fetch must not mint ephemeral cookie");
+  assert.equal(searchRes.headers.get("X-TravelKit-Session-Source"), "ip-fallback");
+  const session1 = searchRes.headers.get("X-TravelKit-Session");
+  assert.match(session1 ?? "", /^ip-[a-f0-9]{24}$/);
+  const offerId = (await searchRes.json()).data.offers[0].id;
+
+  const getOfferRes = await handleWorkerRequest(
+    new Request(`https://mock.travelkit.dev/duffel/air/offers/${offerId}`, {
+      headers: crossOriginHeaders,
+    }),
+    env,
+    { now: () => FIXED_NOW_MS },
+  );
+  assert.equal(getOfferRes.status, 200, "Follow-up GET offer with Origin header must find the offer (not 404)");
+  assert.equal(getOfferRes.headers.get("X-TravelKit-Session"), session1);
+  assert.equal(getOfferRes.headers.get("Access-Control-Allow-Origin"), browserOrigin);
+  assert.equal(getOfferRes.headers.get("Access-Control-Allow-Credentials"), "true");
+  assert.equal((await getOfferRes.json()).data.id, offerId);
+
+  // 3. Cookie-based cross-origin browser flow (cookie issued same-origin on HTTPS with SameSite=None; Secure,
+  //    then sent cross-origin with Origin header + Cookie)
+  const bootstrapRes = await handleWorkerRequest(
+    new Request("https://mock.travelkit.dev/", {
+      headers: {
+        Accept: "text/html",
+        "User-Agent": browserUa,
+        "CF-Connecting-IP": clientIp,
+      },
+    }),
+    env,
+    { now: () => FIXED_NOW_MS },
+  );
+  const setCookie = bootstrapRes.headers.get("Set-Cookie") ?? "";
+  assert.match(setCookie, /; Secure; SameSite=None;/);
+  const cookiePair = setCookie.split(";")[0];
+
+  const cookieSearchRes = await handleWorkerRequest(
+    new Request("https://mock.travelkit.dev/duffel/air/offer_requests", {
+      method: "POST",
+      headers: { ...crossOriginHeaders, Cookie: cookiePair },
+      body: JSON.stringify({
+        data: {
+          slices: [{ origin: "IST", destination: "CDG", departure_date: "2027-06-15" }],
+          passengers: [{ type: "adult" }],
+        },
+      }),
+    }),
+    env,
+    { now: () => FIXED_NOW_MS },
+  );
+  assert.equal(cookieSearchRes.status, 201);
+  assert.equal(cookieSearchRes.headers.get("X-TravelKit-Session-Source"), "cookie");
+  const cookieOfferId = (await cookieSearchRes.json()).data.offers[0].id;
+
+  const cookieReadRes = await handleWorkerRequest(
+    new Request(`https://mock.travelkit.dev/duffel/air/offers/${cookieOfferId}`, {
+      headers: { ...crossOriginHeaders, Cookie: cookiePair },
+    }),
+    env,
+    { now: () => FIXED_NOW_MS },
+  );
+  assert.equal(cookieReadRes.status, 200);
+  assert.equal(cookieReadRes.headers.get("Access-Control-Allow-Origin"), browserOrigin);
+  assert.equal(cookieReadRes.headers.get("Access-Control-Allow-Credentials"), "true");
+
+  // IP-fallback visitor behind same IP cannot read the cookie-isolated offer
+  const isolatedReadRes = await handleWorkerRequest(
+    new Request(`https://mock.travelkit.dev/duffel/air/offers/${cookieOfferId}`, {
+      headers: crossOriginHeaders,
+    }),
+    env,
+    { now: () => FIXED_NOW_MS },
+  );
+  assert.equal(isolatedReadRes.status, 404);
+
+  // 4. Explicit X-TravelKit-Session header with Origin works cleanly
+  const headerFlowHeaders = { ...crossOriginHeaders, "X-TravelKit-Session": "browser-explicit-1" };
+  const hdrSearch = await handleWorkerRequest(
+    new Request("https://mock.travelkit.dev/duffel/air/offer_requests", {
+      method: "POST",
+      headers: headerFlowHeaders,
+      body: JSON.stringify({
+        data: {
+          slices: [{ origin: "IST", destination: "AMS", departure_date: "2027-06-15" }],
+          passengers: [{ type: "adult" }],
+        },
+      }),
+    }),
+    env,
+    { now: () => FIXED_NOW_MS },
+  );
+  assert.equal(hdrSearch.status, 201);
+  assert.equal(hdrSearch.headers.get("X-TravelKit-Session-Source"), "header");
+  const hdrOfferId = (await hdrSearch.json()).data.offers[0].id;
+  const hdrRead = await handleWorkerRequest(
+    new Request(`https://mock.travelkit.dev/duffel/air/offers/${hdrOfferId}`, {
+      headers: headerFlowHeaders,
+    }),
+    env,
+    { now: () => FIXED_NOW_MS },
+  );
+  assert.equal(hdrRead.status, 200);
+  assert.equal(hdrRead.headers.get("Access-Control-Allow-Origin"), browserOrigin);
+  assert.equal(hdrRead.headers.get("Access-Control-Allow-Credentials"), "true");
+
+  // 5. Non-browser undici client (no Origin, Sec-Fetch-Mode: cors, User-Agent: node) uses ip-fallback & wildcard CORS
+  const undiciRes = await handleWorkerRequest(
+    new Request("https://mock.travelkit.dev/health", {
+      headers: {
+        "Sec-Fetch-Mode": "cors",
+        "User-Agent": "node",
+        "CF-Connecting-IP": clientIp,
+      },
+    }),
+    env,
+    { now: () => FIXED_NOW_MS },
+  );
+  assert.equal(undiciRes.status, 200);
+  assert.equal(undiciRes.headers.get("Access-Control-Allow-Origin"), "*");
+  assert.equal(undiciRes.headers.get("Access-Control-Allow-Credentials"), null);
+  assert.equal(undiciRes.headers.get("X-TravelKit-Session-Source"), "ip-fallback");
+
+  // 6. Plain HTTP localhost same-origin browser gets SameSite=Lax (no Secure)
+  const localHttpRes = await handleWorkerRequest(
+    new Request("http://127.0.0.1:8787/health", {
+      headers: { "User-Agent": browserUa, "CF-Connecting-IP": clientIp },
+    }),
+    env,
+    { now: () => FIXED_NOW_MS },
+  );
+  assert.match(localHttpRes.headers.get("Set-Cookie") ?? "", /; SameSite=Lax;/);
+  assert.doesNotMatch(localHttpRes.headers.get("Set-Cookie") ?? "", /; Secure;/);
+
+  // 7. Origin: null must NOT be echoed with Allow-Credentials
+  const nullOriginRes = await handleWorkerRequest(
+    new Request("https://mock.travelkit.dev/health", {
+      headers: { Origin: "null", "CF-Connecting-IP": clientIp },
+    }),
+    env,
+    { now: () => FIXED_NOW_MS },
+  );
+  assert.equal(nullOriginRes.headers.get("Access-Control-Allow-Origin"), "*");
+  assert.equal(nullOriginRes.headers.get("Access-Control-Allow-Credentials"), null);
+});
+
+test("v0.2.2 Issues #3 & #4: Worker + BookingSessionDO serializes 4 parallel Duffel orders, parallel cancellations, and 10 parallel booking webhooks under async storage delay", async () => {
+  for (const omitBlockConcurrencyWhile of [false, true]) {
+    const { namespace } = createMockDurableObjectNamespace({
+      delayMs: 2,
+      omitBlockConcurrencyWhile,
+    });
+    const doStore = new DurableObjectSessionStore(namespace);
+    const env = { BOOKING_SESSIONS: namespace, SESSION_HASH_SECRET: "do-concurrency-v022" };
+    const session = omitBlockConcurrencyWhile ? "do-conc-fallback" : "do-conc-bcw";
+    const dfHeaders = {
+      Authorization: `Bearer ${DUFFEL_DEMO_TOKEN}`,
+      "Duffel-Version": "v2",
+      "Content-Type": "application/json",
+      "X-TravelKit-Session": session,
+    };
+
+    // 1. 4 parallel Duffel orders with identical Idempotency-Key -> 1 unique order ID
+    const orq = await (
+      await handleWorkerRequest(
+        new Request("https://mock.travelkit.dev/duffel/air/offer_requests", {
+          method: "POST",
+          headers: dfHeaders,
+          body: JSON.stringify({
+            data: {
+              slices: [{ origin: "IST", destination: "LHR", departure_date: "2027-06-15" }],
+              passengers: [{ type: "adult" }],
+            },
+          }),
+        }),
+        env,
+        { now: () => FIXED_NOW_MS },
+      )
+    ).json();
+    const offer = orq.data.offers[1];
+    const orderBody = JSON.stringify({
+      data: {
+        type: "instant",
+        selected_offers: [offer.id],
+        passengers: [
+          {
+            id: offer.passengers[0].id,
+            given_name: "Ada",
+            family_name: "Lovelace",
+            born_on: "1990-05-10",
+          },
+        ],
+        payments: [{ type: "balance", amount: offer.total_amount, currency: offer.total_currency }],
+      },
+    });
+
+    const parallelOrders = await Promise.all(
+      Array.from({ length: 4 }, () =>
+        handleWorkerRequest(
+          new Request("https://mock.travelkit.dev/duffel/air/orders", {
+            method: "POST",
+            headers: { ...dfHeaders, "Idempotency-Key": "do-duffel-4x" },
+            body: orderBody,
+          }),
+          env,
+          { now: () => FIXED_NOW_MS },
+        ),
+      ),
+    );
+    for (const r of parallelOrders) assert.equal(r.status, 201);
+    const orderBodies = await Promise.all(parallelOrders.map((r) => r.json()));
+    assert.equal(new Set(orderBodies.map((b) => b.data.id)).size, 1);
+    const orderId = orderBodies[0].data.id;
+    assert.equal((await doStore.listKeys(`u:${session}`, "df_order:")).length, 1);
+
+    // 2. Parallel confirmation of 2 distinct cancellation quotes for the same order -> 1x 200, 1x 409
+    const [cxl1, cxl2] = await Promise.all([
+      handleWorkerRequest(
+        new Request("https://mock.travelkit.dev/duffel/air/order_cancellations", {
+          method: "POST",
+          headers: dfHeaders,
+          body: JSON.stringify({ data: { order_id: orderId } }),
+        }),
+        env,
+        { now: () => FIXED_NOW_MS },
+      ).then((r) => r.json()),
+      handleWorkerRequest(
+        new Request("https://mock.travelkit.dev/duffel/air/order_cancellations", {
+          method: "POST",
+          headers: dfHeaders,
+          body: JSON.stringify({ data: { order_id: orderId } }),
+        }),
+        env,
+        { now: () => FIXED_NOW_MS },
+      ).then((r) => r.json()),
+    ]);
+
+    const cancelConfirms = await Promise.all([
+      handleWorkerRequest(
+        new Request(
+          `https://mock.travelkit.dev/duffel/air/order_cancellations/${cxl1.data.id}/actions/confirm`,
+          { method: "POST", headers: dfHeaders },
+        ),
+        env,
+        { now: () => FIXED_NOW_MS },
+      ),
+      handleWorkerRequest(
+        new Request(
+          `https://mock.travelkit.dev/duffel/air/order_cancellations/${cxl2.data.id}/actions/confirm`,
+          { method: "POST", headers: dfHeaders },
+        ),
+        env,
+        { now: () => FIXED_NOW_MS },
+      ),
+    ]);
+    assert.equal(cancelConfirms.filter((r) => r.status === 200).length, 1);
+    assert.equal(cancelConfirms.filter((r) => r.status === 409).length, 1);
+
+    // 3. 10 parallel OCTO bookings -> ALL 10 webhook events recorded in DO without lost updates!
+    const whSession = `${session}-10wh`;
+    const octoHeaders = {
+      Authorization: `Bearer ${OCTO_DEMO_TOKEN}`,
+      "Content-Type": "application/json",
+      "X-TravelKit-Session": whSession,
+    };
+    const tenBookings = await Promise.all(
+      Array.from({ length: 10 }, (_, i) =>
+        handleWorkerRequest(
+          new Request("https://mock.travelkit.dev/octo/bookings", {
+            method: "POST",
+            headers: octoHeaders,
+            body: JSON.stringify({
+              productId: "prod_tk_bosphorus_cruise",
+              optionId: "opt_standard",
+              availabilityId: "2027-07-01T10:00:00Z",
+              unitItems: [{ unitId: "unit_adult" }],
+              resellerReference: `do-wh-${i + 1}`,
+            }),
+          }),
+          env,
+          { now: () => FIXED_NOW_MS },
+        ).then(async (r) => {
+          assert.equal(r.status, 200);
+          return r.json();
+        }),
+      ),
+    );
+    const whRes = await handleWorkerRequest(
+      new Request("https://mock.travelkit.dev/_control/webhooks?provider=octo", {
+        headers: octoHeaders,
+      }),
+      env,
+      { now: () => FIXED_NOW_MS },
+    );
+    const whBody = await whRes.json();
+    assert.equal(
+      whBody.count,
+      10,
+      `Expected all 10 parallel DO webhook records preserved (omitBlockConcurrencyWhile=${omitBlockConcurrencyWhile}), got ${whBody.count}`,
+    );
+    const recordedIds = new Set(whBody.events.map((e) => e.resourceId));
+    for (const bk of tenBookings) {
+      assert.ok(recordedIds.has(bk.uuid), `Missing DO webhook for ${bk.uuid}`);
+    }
+  }
 });

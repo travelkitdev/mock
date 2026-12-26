@@ -3,8 +3,10 @@ import {
   MAX_STORAGE_KEY_BYTES,
   MAX_STORAGE_VALUE_BYTES,
   StorageValueTooLargeError,
+  appendItemToBoundedList,
   clampClockOffsetMs,
   validateStorageValue,
+  type AppendToListOptions,
   type RateLimitState,
   type SessionStore,
 } from "@travelkit/mock-core";
@@ -55,6 +57,14 @@ type DoRpcRequest =
   | { op: "get"; key: string }
   | { op: "set"; key: string; value: unknown; ttlSeconds: number }
   | { op: "setIfAbsent"; key: string; value: unknown; ttlSeconds: number }
+  | {
+      op: "appendToList";
+      key: string;
+      item: unknown;
+      ttlSeconds: number;
+      maxItems?: number;
+      maxBytes?: number;
+    }
   | { op: "delete"; key: string }
   | { op: "listKeys"; prefix?: string }
   | { op: "getClock" }
@@ -69,11 +79,30 @@ type DoRpcRequest =
 export class BookingSessionDO implements DurableObject {
   private readonly state: DurableObjectState;
   private knownKeys: Set<string> | null = null;
-  private readonly pendingSetIfAbsentKeys = new Set<string>();
   private lastAlarmSetMs = 0;
+  private fallbackSerialQueue: Promise<void> = Promise.resolve();
 
   constructor(state: DurableObjectState) {
     this.state = state;
+  }
+
+  /**
+   * Serializes all mutating Durable Object operations so concurrent RPC calls and
+   * alarms cannot interleave read-modify-write sequences (setIfAbsent, appendToList,
+   * eviction, advanceClock, alarm cleanup).
+   * Uses native `state.blockConcurrencyWhile` inside workerd/Miniflare and falls back
+   * to an in-instance promise queue for minimal Node test doubles.
+   */
+  private runSerialized<T>(fn: () => Promise<T>): Promise<T> {
+    if (typeof this.state.blockConcurrencyWhile === "function") {
+      return this.state.blockConcurrencyWhile(fn);
+    }
+    const prev = this.fallbackSerialQueue;
+    let release!: () => void;
+    this.fallbackSerialQueue = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    return prev.then(fn).finally(() => release());
   }
 
   private async touchAlarm(nowMs: number): Promise<void> {
@@ -111,10 +140,11 @@ export class BookingSessionDO implements DurableObject {
   }
 
   async alarm(): Promise<void> {
-    this.knownKeys = null;
-    this.pendingSetIfAbsentKeys.clear();
-    this.lastAlarmSetMs = 0;
-    await this.state.storage.deleteAll();
+    await this.runSerialized(async () => {
+      this.knownKeys = null;
+      this.lastAlarmSetMs = 0;
+      await this.state.storage.deleteAll();
+    });
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -141,8 +171,13 @@ export class BookingSessionDO implements DurableObject {
         return Response.json({ found: false, value: null });
       }
       if (rec.expiresAtMs <= nowMs) {
-        await this.state.storage.delete(storageKey);
-        this.knownKeys?.delete(storageKey);
+        await this.runSerialized(async () => {
+          const current = await this.state.storage.get<StoredRecord>(storageKey);
+          if (current && current.expiresAtMs <= nowMs) {
+            await this.state.storage.delete(storageKey);
+            this.knownKeys?.delete(storageKey);
+          }
+        });
         return Response.json({ found: false, value: null });
       }
       await this.touchAlarm(nowMs);
@@ -162,14 +197,18 @@ export class BookingSessionDO implements DurableObject {
         return Response.json({ error: valueCheck.error }, { status: valueCheck.status });
       }
       const storageKey = keyCheck.storageKey;
-      await this.ensureKeyCapacity(storageKey, nowMs);
+      const ttlSeconds = payload.ttlSeconds;
+      const value = payload.value;
 
-      await this.state.storage.put<StoredRecord>(storageKey, {
-        value: payload.value,
-        expiresAtMs: nowMs + payload.ttlSeconds * 1000,
+      await this.runSerialized(async () => {
+        await this.ensureKeyCapacity(storageKey, nowMs);
+        await this.state.storage.put<StoredRecord>(storageKey, {
+          value,
+          expiresAtMs: nowMs + ttlSeconds * 1000,
+        });
+        this.knownKeys!.add(storageKey);
+        await this.touchAlarm(nowMs);
       });
-      this.knownKeys!.add(storageKey);
-      await this.touchAlarm(nowMs);
       return Response.json({ ok: true });
     }
 
@@ -186,30 +225,69 @@ export class BookingSessionDO implements DurableObject {
         return Response.json({ error: valueCheck.error }, { status: valueCheck.status });
       }
       const storageKey = keyCheck.storageKey;
+      const ttlSeconds = payload.ttlSeconds;
+      const value = payload.value;
 
-      // Synchronous claim check before any storage await guarantees zero race across
-      // concurrent DO RPC requests without sharing Promises/I/O objects across requests.
-      if (this.pendingSetIfAbsentKeys.has(storageKey)) {
-        return Response.json({ inserted: false });
-      }
-      this.pendingSetIfAbsentKeys.add(storageKey);
-      try {
+      const inserted = await this.runSerialized(async () => {
         const existing = await this.state.storage.get<StoredRecord>(storageKey);
         if (existing && existing.expiresAtMs > nowMs) {
           await this.touchAlarm(nowMs);
-          return Response.json({ inserted: false });
+          return false;
         }
         await this.ensureKeyCapacity(storageKey, nowMs);
         await this.state.storage.put<StoredRecord>(storageKey, {
-          value: payload.value,
-          expiresAtMs: nowMs + payload.ttlSeconds * 1000,
+          value,
+          expiresAtMs: nowMs + ttlSeconds * 1000,
         });
         this.knownKeys!.add(storageKey);
         await this.touchAlarm(nowMs);
-        return Response.json({ inserted: true });
-      } finally {
-        this.pendingSetIfAbsentKeys.delete(storageKey);
+        return true;
+      });
+      return Response.json({ inserted });
+    }
+
+    if (payload.op === "appendToList") {
+      const keyCheck = buildValidatedStorageKey(payload.key);
+      if (!keyCheck.ok) {
+        return Response.json({ error: keyCheck.error }, { status: 400 });
       }
+      if (typeof payload.ttlSeconds !== "number" || !Number.isFinite(payload.ttlSeconds)) {
+        return Response.json({ error: "ttlSeconds must be a finite number." }, { status: 400 });
+      }
+      const itemCheck = validateStorageValue(payload.item);
+      if (!itemCheck.ok) {
+        return Response.json({ error: itemCheck.error }, { status: itemCheck.status });
+      }
+      const storageKey = keyCheck.storageKey;
+      const ttlSeconds = payload.ttlSeconds;
+      const item = payload.item;
+      const maxItems = typeof payload.maxItems === "number" ? payload.maxItems : undefined;
+      const maxBytes = typeof payload.maxBytes === "number" ? payload.maxBytes : undefined;
+
+      const result = await this.runSerialized(
+        async (): Promise<{ ok: true } | { ok: false; status: 400 | 413; error: string }> => {
+          const existing = await this.state.storage.get<StoredRecord>(storageKey);
+          const existingVal =
+            existing && existing.expiresAtMs > nowMs ? existing.value : undefined;
+          const bounded = appendItemToBoundedList(existingVal, item, { maxItems, maxBytes });
+          if (!bounded.ok) {
+            return { ok: false, status: bounded.status, error: bounded.error };
+          }
+          await this.ensureKeyCapacity(storageKey, nowMs);
+          await this.state.storage.put<StoredRecord>(storageKey, {
+            value: bounded.list,
+            expiresAtMs: nowMs + ttlSeconds * 1000,
+          });
+          this.knownKeys!.add(storageKey);
+          await this.touchAlarm(nowMs);
+          return { ok: true };
+        },
+      );
+
+      if (!result.ok) {
+        return Response.json({ error: result.error }, { status: result.status });
+      }
+      return Response.json({ ok: true });
     }
 
     if (payload.op === "delete") {
@@ -217,8 +295,11 @@ export class BookingSessionDO implements DurableObject {
       if (!keyCheck.ok) {
         return Response.json({ error: keyCheck.error }, { status: 400 });
       }
-      await this.state.storage.delete(keyCheck.storageKey);
-      this.knownKeys?.delete(keyCheck.storageKey);
+      const storageKey = keyCheck.storageKey;
+      await this.runSerialized(async () => {
+        await this.state.storage.delete(storageKey);
+        this.knownKeys?.delete(storageKey);
+      });
       return Response.json({ ok: true });
     }
 
@@ -230,13 +311,24 @@ export class BookingSessionDO implements DurableObject {
       const fullPrefix = `kv:${rawPrefix}`;
       const entries = await this.state.storage.list<StoredRecord>({ prefix: fullPrefix });
       const keys: string[] = [];
+      const expiredKeys: string[] = [];
       for (const [k, rec] of entries.entries()) {
         if (rec.expiresAtMs <= nowMs) {
-          await this.state.storage.delete(k);
-          this.knownKeys?.delete(k);
+          expiredKeys.push(k);
         } else {
           keys.push(k.slice(3));
         }
+      }
+      if (expiredKeys.length > 0) {
+        await this.runSerialized(async () => {
+          for (const k of expiredKeys) {
+            const current = await this.state.storage.get<StoredRecord>(k);
+            if (current && current.expiresAtMs <= nowMs) {
+              await this.state.storage.delete(k);
+              this.knownKeys?.delete(k);
+            }
+          }
+        });
       }
       return Response.json({ keys });
     }
@@ -252,12 +344,14 @@ export class BookingSessionDO implements DurableObject {
         return Response.json({ error: "offsetMs must be a finite number." }, { status: 400 });
       }
       const offsetMs = clampClockOffsetMs(payload.offsetMs);
-      if (offsetMs === 0) {
-        await this.state.storage.delete(CLOCK_OFFSET_DO_KEY);
-      } else {
-        await this.state.storage.put<number>(CLOCK_OFFSET_DO_KEY, offsetMs);
-        await this.touchAlarm(nowMs);
-      }
+      await this.runSerialized(async () => {
+        if (offsetMs === 0) {
+          await this.state.storage.delete(CLOCK_OFFSET_DO_KEY);
+        } else {
+          await this.state.storage.put<number>(CLOCK_OFFSET_DO_KEY, offsetMs);
+          await this.touchAlarm(nowMs);
+        }
+      });
       return Response.json({ offsetMs });
     }
 
@@ -269,13 +363,17 @@ export class BookingSessionDO implements DurableObject {
       ) {
         return Response.json({ error: "deltaMs must be a non-negative finite number." }, { status: 400 });
       }
-      const stored = await this.state.storage.get<number>(CLOCK_OFFSET_DO_KEY);
-      const current = typeof stored === "number" ? clampClockOffsetMs(stored) : 0;
-      const offsetMs = Math.min(MAX_CLOCK_OFFSET_MS, current + Math.trunc(payload.deltaMs));
-      if (offsetMs > 0) {
-        await this.state.storage.put<number>(CLOCK_OFFSET_DO_KEY, offsetMs);
-        await this.touchAlarm(nowMs);
-      }
+      const deltaMs = Math.trunc(payload.deltaMs);
+      const offsetMs = await this.runSerialized(async () => {
+        const stored = await this.state.storage.get<number>(CLOCK_OFFSET_DO_KEY);
+        const current = typeof stored === "number" ? clampClockOffsetMs(stored) : 0;
+        const nextOffsetMs = Math.min(MAX_CLOCK_OFFSET_MS, current + deltaMs);
+        if (nextOffsetMs > 0) {
+          await this.state.storage.put<number>(CLOCK_OFFSET_DO_KEY, nextOffsetMs);
+          await this.touchAlarm(nowMs);
+        }
+        return nextOffsetMs;
+      });
       return Response.json({ offsetMs });
     }
 
@@ -368,6 +466,42 @@ export class DurableObjectSessionStore implements SessionStore {
     }
     const data = (await res.json()) as { inserted: boolean };
     return Boolean(data.inserted);
+  }
+
+  async appendToList<T>(
+    sessionId: string,
+    key: string,
+    item: T,
+    ttlSeconds: number,
+    options?: AppendToListOptions,
+  ): Promise<void> {
+    this.assertValidKey(key);
+    const itemCheck = validateStorageValue(item);
+    if (!itemCheck.ok) {
+      if (itemCheck.status === 413) {
+        throw new StorageValueTooLargeError(itemCheck.error);
+      }
+      throw new RangeError(itemCheck.error);
+    }
+    const res = await this.stubFor(sessionId).fetch("https://session.internal/rpc", {
+      method: "POST",
+      body: JSON.stringify({
+        op: "appendToList",
+        key,
+        item,
+        ttlSeconds,
+        ...(options?.maxItems !== undefined ? { maxItems: options.maxItems } : {}),
+        ...(options?.maxBytes !== undefined ? { maxBytes: options.maxBytes } : {}),
+      } satisfies DoRpcRequest),
+    });
+    if (res.status === 413) {
+      throw new StorageValueTooLargeError(
+        `Storage value exceeds ${MAX_STORAGE_VALUE_BYTES}-byte UTF-8 limit.`,
+      );
+    }
+    if (!res.ok) {
+      throw new Error(`BookingSessionDO appendToList RPC failed with HTTP ${res.status}`);
+    }
   }
 
   async delete(sessionId: string, key: string): Promise<void> {

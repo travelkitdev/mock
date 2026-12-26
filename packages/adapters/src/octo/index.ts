@@ -23,6 +23,7 @@ import {
   todayIsoUtc,
   validateOptionalStorageKeyPart,
   validateStorageKeyPart,
+  withSessionLock,
   type AuthMode,
   type MockControlHeaders,
   type RateLimitState,
@@ -707,81 +708,95 @@ export function createOctoHandler(options: OctoAdapterOptions) {
         };
       }
 
-      const booking = await ctx.store.get<StoredOctoBooking>(sessionId, `octo_bk:${uuid}`);
-      if (!booking) return octoError(ctx, 404, "INVALID_BOOKING_UUID", `Booking '${uuid}' not found.`);
-      if (booking.status === "CANCELLED") {
-        return octoError(ctx, 409, "BOOKING_ALREADY_CANCELLED", `Booking '${uuid}' is cancelled and cannot be confirmed.`);
-      }
-      if (
-        booking.status === "EXPIRED" ||
-        (booking.status === "ON_HOLD" &&
-          booking.utcExpiresAt !== null &&
-          Date.parse(booking.utcExpiresAt) <= nowMs)
-      ) {
-        const wasOnHold = booking.status === "ON_HOLD";
-        booking.status = "EXPIRED";
-        booking.utcUpdatedAt = new Date(nowMs).toISOString();
-        booking.unitItems = booking.unitItems.map((u) => ({ ...u, status: "EXPIRED" }));
-        await ctx.store.set(sessionId, `octo_bk:${uuid}`, booking, BOOKING_TTL_SECONDS);
-        if (wasOnHold) {
+      return withSessionLock(
+        ctx.store,
+        sessionId,
+        `octo_lk:${uuid}`,
+        async () => {
+          const booking = await ctx.store.get<StoredOctoBooking>(sessionId, `octo_bk:${uuid}`);
+          if (!booking) return octoError(ctx, 404, "INVALID_BOOKING_UUID", `Booking '${uuid}' not found.`);
+          if (booking.status === "CANCELLED") {
+            return octoError(ctx, 409, "BOOKING_ALREADY_CANCELLED", `Booking '${uuid}' is cancelled and cannot be confirmed.`);
+          }
+          if (
+            booking.status === "EXPIRED" ||
+            (booking.status === "ON_HOLD" &&
+              booking.utcExpiresAt !== null &&
+              Date.parse(booking.utcExpiresAt) <= nowMs)
+          ) {
+            const wasOnHold = booking.status === "ON_HOLD";
+            booking.status = "EXPIRED";
+            booking.utcUpdatedAt = new Date(nowMs).toISOString();
+            booking.unitItems = booking.unitItems.map((u) => ({ ...u, status: "EXPIRED" }));
+            await ctx.store.set(sessionId, `octo_bk:${uuid}`, booking, BOOKING_TTL_SECONDS);
+            if (wasOnHold) {
+              await recordSessionWebhookEvent(ctx.store, sessionId, {
+                provider: "octo",
+                eventType: "booking.expired",
+                resourceId: uuid,
+                nowMs,
+                fallbackSessionId: control.sessionId ? null : "default",
+                payload: {
+                  booking_uuid: uuid,
+                  product_id: booking.productId,
+                  status: "EXPIRED",
+                  expired_at: booking.utcExpiresAt,
+                },
+              });
+            }
+            return octoError(
+              ctx,
+              409,
+              "BOOKING_EXPIRED",
+              `Booking '${uuid}' hold expired at ${booking.utcExpiresAt ?? "unknown"} and cannot be confirmed.`,
+            );
+          }
+          if (booking.status === "CONFIRMED") {
+            return jsonResponse(booking, octoMeta(ctx));
+          }
+          if (
+            control.scenario === "payment-failed" ||
+            contactOut?.emailAddress?.toLowerCase() === "decline@mock.travelkit.dev"
+          ) {
+            return octoError(ctx, 402, "PAYMENT_FAILED", "Simulated OCTO settlement failure.", {
+              scenarioApplied: control.scenario ?? "magic:payment-failed",
+            });
+          }
+
+          const nowIso = new Date(nowMs).toISOString();
+          booking.status = "CONFIRMED";
+          booking.utcConfirmedAt = nowIso;
+          booking.utcUpdatedAt = nowIso;
+          booking.utcExpiresAt = null;
+          if (resellerRefCheck.value) booking.resellerReference = resellerRefCheck.value;
+          if (contactOut) booking.contact = contactOut;
+          booking.unitItems = booking.unitItems.map((u) => ({ ...u, status: "CONFIRMED" }));
+          booking.voucher = {
+            redemptionMethod: "DIGITAL",
+            utcRedeemedAt: null,
+            deliveryOptions: [{ deliveryFormat: "QRCODE", deliveryValue: `TK-OCTO-QR-${booking.supplierReference}` }],
+          };
+
+          await ctx.store.set(sessionId, `octo_bk:${uuid}`, booking, BOOKING_TTL_SECONDS);
           await recordSessionWebhookEvent(ctx.store, sessionId, {
             provider: "octo",
-            eventType: "booking.expired",
+            eventType: "booking.confirmed",
             resourceId: uuid,
             nowMs,
             fallbackSessionId: control.sessionId ? null : "default",
             payload: {
               booking_uuid: uuid,
               product_id: booking.productId,
-              status: "EXPIRED",
-              expired_at: booking.utcExpiresAt,
+              status: "CONFIRMED",
             },
           });
-        }
-        return octoError(
-          ctx,
-          409,
-          "BOOKING_EXPIRED",
-          `Booking '${uuid}' hold expired at ${booking.utcExpiresAt ?? "unknown"} and cannot be confirmed.`,
-        );
-      }
-      if (
-        control.scenario === "payment-failed" ||
-        contactOut?.emailAddress?.toLowerCase() === "decline@mock.travelkit.dev"
-      ) {
-        return octoError(ctx, 402, "PAYMENT_FAILED", "Simulated OCTO settlement failure.", {
-          scenarioApplied: control.scenario ?? "magic:payment-failed",
-        });
-      }
-
-      const nowIso = new Date(nowMs).toISOString();
-      booking.status = "CONFIRMED";
-      booking.utcConfirmedAt = nowIso;
-      booking.utcUpdatedAt = nowIso;
-      booking.utcExpiresAt = null;
-      if (resellerRefCheck.value) booking.resellerReference = resellerRefCheck.value;
-      if (contactOut) booking.contact = contactOut;
-      booking.unitItems = booking.unitItems.map((u) => ({ ...u, status: "CONFIRMED" }));
-      booking.voucher = {
-        redemptionMethod: "DIGITAL",
-        utcRedeemedAt: null,
-        deliveryOptions: [{ deliveryFormat: "QRCODE", deliveryValue: `TK-OCTO-QR-${booking.supplierReference}` }],
-      };
-
-      await ctx.store.set(sessionId, `octo_bk:${uuid}`, booking, BOOKING_TTL_SECONDS);
-      await recordSessionWebhookEvent(ctx.store, sessionId, {
-        provider: "octo",
-        eventType: "booking.confirmed",
-        resourceId: uuid,
-        nowMs,
-        fallbackSessionId: control.sessionId ? null : "default",
-        payload: {
-          booking_uuid: uuid,
-          product_id: booking.productId,
-          status: "CONFIRMED",
+          return jsonResponse(booking, octoMeta(ctx));
         },
-      });
-      return jsonResponse(booking, octoMeta(ctx));
+        {
+          onContention: () =>
+            octoError(ctx, 409, "BOOKING_IN_PROGRESS", `Concurrent operation in progress for booking '${uuid}'.`),
+        },
+      );
     }
 
     // 6. POST /bookings/{uuid}/cancel
@@ -793,30 +808,41 @@ export function createOctoHandler(options: OctoAdapterOptions) {
       const idCheck = validateStorageKeyPart(uuid, "uuid");
       if (!idCheck.ok) return octoError(ctx, 400, "BAD_REQUEST", idCheck.error);
 
-      const booking = await ctx.store.get<StoredOctoBooking>(sessionId, `octo_bk:${uuid}`);
-      if (!booking) return octoError(ctx, 404, "INVALID_BOOKING_UUID", `Booking '${uuid}' not found.`);
-      if (booking.status === "CANCELLED") {
-        return octoError(ctx, 409, "BOOKING_ALREADY_CANCELLED", `Booking '${uuid}' is already cancelled.`);
-      }
-      const nowIso = new Date(nowMs).toISOString();
-      booking.status = "CANCELLED";
-      booking.utcCancelledAt = nowIso;
-      booking.utcUpdatedAt = nowIso;
-      booking.unitItems = booking.unitItems.map((u) => ({ ...u, status: "CANCELLED" }));
-      await ctx.store.set(sessionId, `octo_bk:${uuid}`, booking, BOOKING_TTL_SECONDS);
-      await recordSessionWebhookEvent(ctx.store, sessionId, {
-        provider: "octo",
-        eventType: "booking.cancelled",
-        resourceId: uuid,
-        nowMs,
-        fallbackSessionId: control.sessionId ? null : "default",
-        payload: {
-          booking_uuid: uuid,
-          product_id: booking.productId,
-          status: "CANCELLED",
+      return withSessionLock(
+        ctx.store,
+        sessionId,
+        `octo_lk:${uuid}`,
+        async () => {
+          const booking = await ctx.store.get<StoredOctoBooking>(sessionId, `octo_bk:${uuid}`);
+          if (!booking) return octoError(ctx, 404, "INVALID_BOOKING_UUID", `Booking '${uuid}' not found.`);
+          if (booking.status === "CANCELLED") {
+            return octoError(ctx, 409, "BOOKING_ALREADY_CANCELLED", `Booking '${uuid}' is already cancelled.`);
+          }
+          const nowIso = new Date(nowMs).toISOString();
+          booking.status = "CANCELLED";
+          booking.utcCancelledAt = nowIso;
+          booking.utcUpdatedAt = nowIso;
+          booking.unitItems = booking.unitItems.map((u) => ({ ...u, status: "CANCELLED" }));
+          await ctx.store.set(sessionId, `octo_bk:${uuid}`, booking, BOOKING_TTL_SECONDS);
+          await recordSessionWebhookEvent(ctx.store, sessionId, {
+            provider: "octo",
+            eventType: "booking.cancelled",
+            resourceId: uuid,
+            nowMs,
+            fallbackSessionId: control.sessionId ? null : "default",
+            payload: {
+              booking_uuid: uuid,
+              product_id: booking.productId,
+              status: "CANCELLED",
+            },
+          });
+          return jsonResponse(booking, octoMeta(ctx));
         },
-      });
-      return jsonResponse(booking, octoMeta(ctx));
+        {
+          onContention: () =>
+            octoError(ctx, 409, "BOOKING_IN_PROGRESS", `Concurrent operation in progress for booking '${uuid}'.`),
+        },
+      );
     }
 
     // 7. GET /bookings/{uuid}

@@ -11,6 +11,8 @@ import {
   MAX_STORAGE_KEY_BYTES,
   MAX_STORAGE_VALUE_BYTES,
   StorageValueTooLargeError,
+  appendVaryHeader,
+  applyCorsHeaders,
   asArray,
   asFiniteNumber,
   asNonEmptyString,
@@ -25,6 +27,7 @@ import {
   formatWallClockInZone,
   getTimeZoneOffsetMinutes,
   hashStringToSeed,
+  isValidCorsOrigin,
   jsonResponse,
   normalizeIpForRateLimit,
   parseIsoDurationMinutes,
@@ -39,6 +42,7 @@ import {
   usdToMinorUnits,
   validateOptionalStorageKeyPart,
   validateStorageKeyPart,
+  withSessionLock,
   zonedWallClockToUtcMs,
 } from "../dist/index.js";
 
@@ -389,4 +393,80 @@ test("readFlexibleBody supports JSON, urlencoded, and multipart/form-data with s
   assert.equal(asPositiveInt(3, 10), 3);
   assert.equal(asPositiveInt(0, 10), null);
   assert.equal(asPositiveInt("3", 10), null);
+});
+
+test("InMemorySessionStore.appendToList preserves all parallel appends with FIFO bounds and withSessionLock serializes critical sections", async () => {
+  const store = new InMemorySessionStore();
+
+  await Promise.all(
+    Array.from({ length: 20 }, (_, i) =>
+      store.appendToList("s1", "events", { id: i + 1 }, 60, { maxItems: 25, maxBytes: 16 * 1024 }),
+    ),
+  );
+  const items = await store.get("s1", "events");
+  assert.equal(items.length, 20);
+  assert.deepEqual(
+    items.map((x) => x.id).sort((a, b) => a - b),
+    Array.from({ length: 20 }, (_, i) => i + 1),
+  );
+
+  // maxItems FIFO cap
+  for (let i = 21; i <= 30; i++) {
+    await store.appendToList("s1", "events", { id: i }, 60, { maxItems: 25 });
+  }
+  const trimmed = await store.get("s1", "events");
+  assert.equal(trimmed.length, 25);
+  assert.equal(trimmed[0].id, 6);
+  assert.equal(trimmed[24].id, 30);
+
+  // Oversized single item throws StorageValueTooLargeError
+  await assert.rejects(
+    () => store.appendToList("s1", "oversize", "x".repeat(MAX_STORAGE_VALUE_BYTES + 1), 60),
+    StorageValueTooLargeError,
+  );
+
+  // withSessionLock serializes async read-modify-write counters cleanly
+  await store.set("s1", "counter", 0, 60);
+  await Promise.all(
+    Array.from({ length: 10 }, () =>
+      withSessionLock(store, "s1", "counter_lk", async () => {
+        const cur = await store.get("s1", "counter");
+        await new Promise((r) => setTimeout(r, 1));
+        await store.set("s1", "counter", cur + 1, 60);
+      }),
+    ),
+  );
+  assert.equal(await store.get("s1", "counter"), 10);
+
+  // Contention callback fires when lock cannot be acquired
+  await store.setIfAbsent("s1", "held_lk", { held: true }, 60);
+  const contended = await withSessionLock(
+    store,
+    "s1",
+    "held_lk",
+    async () => "should-not-run",
+    { maxAttempts: 2, pollDelayMs: 1, onContention: () => "contended" },
+  );
+  assert.equal(contended, "contended");
+});
+
+test("CORS origin validation and origin-aware headers echo valid origins with credentials and preserve Vary", () => {
+  assert.equal(isValidCorsOrigin("https://travelkit.dev"), "https://travelkit.dev");
+  assert.equal(isValidCorsOrigin("http://localhost:3000"), "http://localhost:3000");
+  assert.equal(isValidCorsOrigin("null"), null);
+  assert.equal(isValidCorsOrigin("https://travelkit.dev/path"), null);
+  assert.equal(isValidCorsOrigin("javascript:alert(1)"), null);
+
+  const withOrigin = new Headers({ Vary: "Accept, User-Agent" });
+  applyCorsHeaders(withOrigin, "https://travelkit.dev");
+  assert.equal(withOrigin.get("Access-Control-Allow-Origin"), "https://travelkit.dev");
+  assert.equal(withOrigin.get("Access-Control-Allow-Credentials"), "true");
+  assert.equal(withOrigin.get("Vary"), "Accept, User-Agent, Origin");
+  appendVaryHeader(withOrigin, "origin");
+  assert.equal(withOrigin.get("Vary"), "Accept, User-Agent, Origin");
+
+  const withoutOrigin = new Headers();
+  applyCorsHeaders(withoutOrigin, null);
+  assert.equal(withoutOrigin.get("Access-Control-Allow-Origin"), "*");
+  assert.equal(withoutOrigin.get("Access-Control-Allow-Credentials"), null);
 });

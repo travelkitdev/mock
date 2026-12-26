@@ -47,17 +47,59 @@ export const CORS_EXPOSE_HEADERS = [
   "X-TravelKit-Virtual-Time",
 ].join(", ");
 
-export function applyCorsHeaders(headers: Headers): void {
-  headers.set("Access-Control-Allow-Origin", "*");
+export function isValidCorsOrigin(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === "null") return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (
+      (parsed.protocol === "https:" || parsed.protocol === "http:") &&
+      parsed.origin === trimmed
+    ) {
+      return trimmed;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export function appendVaryHeader(headers: Headers, token: string): void {
+  const existing = headers.get("Vary");
+  if (!existing) {
+    headers.set("Vary", token);
+    return;
+  }
+  const parts = existing
+    .split(",")
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (!parts.some((p) => p.toLowerCase() === token.toLowerCase())) {
+    parts.push(token);
+    headers.set("Vary", parts.join(", "));
+  }
+}
+
+export function applyCorsHeaders(headers: Headers, rawOrigin?: string | null): void {
+  const validOrigin = isValidCorsOrigin(rawOrigin);
+  if (validOrigin) {
+    headers.set("Access-Control-Allow-Origin", validOrigin);
+    headers.set("Access-Control-Allow-Credentials", "true");
+    appendVaryHeader(headers, "Origin");
+  } else {
+    headers.set("Access-Control-Allow-Origin", "*");
+    headers.delete("Access-Control-Allow-Credentials");
+  }
   headers.set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
   headers.set("Access-Control-Allow-Headers", CORS_ALLOW_HEADERS);
   headers.set("Access-Control-Expose-Headers", CORS_EXPOSE_HEADERS);
   headers.set("Access-Control-Max-Age", "86400");
 }
 
-export function buildPreflightResponse(): Response {
+export function buildPreflightResponse(rawOrigin?: string | null): Response {
   const headers = new Headers();
-  applyCorsHeaders(headers);
+  applyCorsHeaders(headers, rawOrigin);
   return new Response(null, { status: 204, headers });
 }
 

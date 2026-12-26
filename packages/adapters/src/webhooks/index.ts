@@ -1,5 +1,6 @@
 import {
   MAX_REQUEST_BODY_BYTES,
+  appendItemToBoundedList,
   buildPreflightResponse,
   hmacSha256Hex,
   invalidScenarioResponse,
@@ -8,6 +9,7 @@ import {
   randomTokenId,
   readLimitedJsonBody,
   timingSafeEqual,
+  withSessionLock,
   type RateLimitState,
   type SessionStore,
 } from "@travelkit/mock-core";
@@ -181,10 +183,10 @@ export interface RecordedWebhookEvent {
 }
 
 export const SESSION_WEBHOOK_LOG_KEY = "tk_webhook_log";
+const SESSION_WEBHOOK_LOG_LOCK_KEY = "tk_webhook_log_lk";
 const SESSION_WEBHOOK_LOG_TTL_SECONDS = 30 * 60;
 const MAX_RECORDED_WEBHOOK_EVENTS = 25;
 const MAX_WEBHOOK_LOG_BYTES = 24 * 1024;
-const webhookTextEncoder = new TextEncoder();
 
 function buildProviderPayload(
   provider: WebhookProvider,
@@ -409,19 +411,34 @@ async function appendWebhookEventToSession(
   event: RecordedWebhookEvent,
 ): Promise<void> {
   try {
-    const existing =
-      (await store.get<RecordedWebhookEvent[]>(sessionId, SESSION_WEBHOOK_LOG_KEY)) ?? [];
-    const list = Array.isArray(existing) ? [...existing, event] : [event];
-    while (list.length > MAX_RECORDED_WEBHOOK_EVENTS) {
-      list.shift();
+    if (store.appendToList) {
+      await store.appendToList(
+        sessionId,
+        SESSION_WEBHOOK_LOG_KEY,
+        event,
+        SESSION_WEBHOOK_LOG_TTL_SECONDS,
+        {
+          maxItems: MAX_RECORDED_WEBHOOK_EVENTS,
+          maxBytes: MAX_WEBHOOK_LOG_BYTES,
+        },
+      );
+      return;
     }
-    while (
-      list.length > 1 &&
-      webhookTextEncoder.encode(JSON.stringify(list)).byteLength > MAX_WEBHOOK_LOG_BYTES
-    ) {
-      list.shift();
-    }
-    await store.set(sessionId, SESSION_WEBHOOK_LOG_KEY, list, SESSION_WEBHOOK_LOG_TTL_SECONDS);
+    await withSessionLock(store, sessionId, SESSION_WEBHOOK_LOG_LOCK_KEY, async () => {
+      const existing =
+        (await store.get<RecordedWebhookEvent[]>(sessionId, SESSION_WEBHOOK_LOG_KEY)) ?? [];
+      const bounded = appendItemToBoundedList(existing, event, {
+        maxItems: MAX_RECORDED_WEBHOOK_EVENTS,
+        maxBytes: MAX_WEBHOOK_LOG_BYTES,
+      });
+      if (!bounded.ok) return;
+      await store.set(
+        sessionId,
+        SESSION_WEBHOOK_LOG_KEY,
+        bounded.list,
+        SESSION_WEBHOOK_LOG_TTL_SECONDS,
+      );
+    });
   } catch {
     // State-driven webhook logging must never break primary API calls.
   }

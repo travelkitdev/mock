@@ -1,14 +1,20 @@
 import { createUnifiedMockHandler } from "@travelkit/mock-adapters";
 import {
+  CORS_EXPOSE_HEADERS,
   InMemorySessionStore,
   MAX_REQUEST_BODY_BYTES,
   StorageValueTooLargeError,
+  appendItemToBoundedList,
+  appendVaryHeader,
   bytesToHex,
+  isValidCorsOrigin,
   jsonResponse,
   normalizeIpForRateLimit,
   readLimitedBodyBytes,
   redactLogText,
   timingSafeEqual,
+  withSessionLock,
+  type AppendToListOptions,
   type RateLimitState,
   type SessionStore,
 } from "@travelkit/mock-core";
@@ -519,10 +525,33 @@ async function verifySignedCookieSession(
   return timingSafeEqual(providedSig, expectedSig) ? sessionId : null;
 }
 
-function isCookieCapableClient(request: Request): boolean {
+function isCrossOriginRequest(request: Request, requestOrigin: string | null): boolean {
+  const secFetchSite = request.headers.get("Sec-Fetch-Site")?.trim().toLowerCase();
+  if (secFetchSite === "cross-site" || secFetchSite === "same-site") {
+    return true;
+  }
+  const rawOrigin = request.headers.get("Origin")?.trim();
+  if (rawOrigin) {
+    if (!requestOrigin || rawOrigin !== requestOrigin) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isCookieCapableClient(request: Request, requestOrigin: string | null): boolean {
+  // Never mint an ephemeral random cookie session for cookieless cross-origin requests:
+  // default browser fetch() uses `credentials: "same-origin"` (silently ignores Set-Cookie
+  // and omits Cookie on subsequent requests), and third-party cookie blockers also suppress
+  // cross-site cookies. Requests carrying an already-signed `tk_mock_session` cookie are
+  // resolved before this check; cookieless cross-origin requests fall back cleanly to
+  // deterministic HMAC-IP isolation so search -> read flows stay in one session.
+  if (isCrossOriginRequest(request, requestOrigin)) {
+    return false;
+  }
   if (request.headers.has("Cookie")) return true;
-  if (request.headers.has("Sec-Fetch-Site")) return true;
-  if (request.headers.has("Origin")) return true;
+  const secFetchSite = request.headers.get("Sec-Fetch-Site")?.trim().toLowerCase();
+  if (secFetchSite === "same-origin" || secFetchSite === "none") return true;
   const accept = (request.headers.get("Accept") ?? "").toLowerCase();
   if (accept.includes("text/html")) return true;
   const ua = request.headers.get("User-Agent") ?? "";
@@ -535,6 +564,24 @@ function isCookieCapableClient(request: Request): boolean {
     return true;
   }
   return false;
+}
+
+function applyWorkerCorsForOrigin(request: Request, response: Response): Response {
+  const validOrigin = isValidCorsOrigin(request.headers.get("Origin"));
+  if (!validOrigin) return response;
+
+  const outHeaders = new Headers(response.headers);
+  outHeaders.set("Access-Control-Allow-Origin", validOrigin);
+  outHeaders.set("Access-Control-Allow-Credentials", "true");
+  if (!outHeaders.has("Access-Control-Expose-Headers")) {
+    outHeaders.set("Access-Control-Expose-Headers", CORS_EXPOSE_HEADERS);
+  }
+  appendVaryHeader(outHeaders, "Origin");
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: outHeaders,
+  });
 }
 
 class NamespacedSessionStore implements SessionStore {
@@ -558,6 +605,30 @@ class NamespacedSessionStore implements SessionStore {
 
   setIfAbsent<T>(sessionId: string, key: string, value: T, ttlSeconds: number): Promise<boolean> {
     return this.inner.setIfAbsent<T>(this.qualify(sessionId), key, value, ttlSeconds);
+  }
+
+  appendToList<T>(
+    sessionId: string,
+    key: string,
+    item: T,
+    ttlSeconds: number,
+    options?: AppendToListOptions,
+  ): Promise<void> {
+    const qualified = this.qualify(sessionId);
+    if (this.inner.appendToList) {
+      return this.inner.appendToList<T>(qualified, key, item, ttlSeconds, options);
+    }
+    return withSessionLock(this.inner, qualified, `${key}:__lk`, async () => {
+      const existing = await this.inner.get<T[]>(qualified, key);
+      const bounded = appendItemToBoundedList(existing, item, options);
+      if (!bounded.ok) {
+        if (bounded.status === 413) {
+          throw new StorageValueTooLargeError(bounded.error);
+        }
+        throw new RangeError(bounded.error);
+      }
+      await this.inner.set(qualified, key, bounded.list, ttlSeconds);
+    });
   }
 
   delete(sessionId: string, key: string): Promise<void> {
@@ -669,10 +740,19 @@ async function executeWorkerRequest(
     }
 
     // Resolve signed anonymous cookie session when X-TravelKit-Session is absent.
-    // Browser / cookie-capable clients behind shared NAT each receive an isolated signed
-    // `tk_mock_session` cookie (u:anon-<uuid>), while stateless non-cookie clients fall back
-    // to HMAC-IP isolation (ip:<hash>).
+    // Same-origin browser / cookie-capable clients behind shared NAT receive an isolated signed
+    // `tk_mock_session` cookie (u:anon-<uuid>) with SameSite=None; Secure on HTTPS so credentialed
+    // cross-origin requests can reuse it, while stateless and cookieless cross-origin requests fall
+    // back cleanly to HMAC-IP isolation (ip:<hash>) rather than opening a fresh session per request.
     const isOptions = request.method === "OPTIONS";
+    let requestUrl: URL | null = null;
+    try {
+      requestUrl = new URL(request.url);
+    } catch {
+      requestUrl = null;
+    }
+    const requestOrigin = requestUrl?.origin ?? null;
+    const isHttpsRequest = requestUrl?.protocol === "https:";
     const cookieSecret = rateLimitIp
       ? env.SESSION_HASH_SECRET
       : (env.SESSION_HASH_SECRET?.trim() || LOCAL_DEV_COOKIE_FALLBACK_SECRET);
@@ -690,11 +770,14 @@ async function executeWorkerRequest(
           sessionSource = "cookie";
         }
       }
-      if (!cookieSessionId && isCookieCapableClient(request)) {
+      if (!cookieSessionId && isCookieCapableClient(request, requestOrigin)) {
         const freshAnonId = `anon-${crypto.randomUUID()}`;
         const signedVal = await signCookieSessionId(freshAnonId, cookieSecret);
         cookieSessionId = freshAnonId;
-        issuedSetCookie = `${ANON_COOKIE_NAME}=${signedVal}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${ANON_COOKIE_MAX_AGE_SECONDS}`;
+        const cookieAttrs = isHttpsRequest
+          ? `Path=/; HttpOnly; Secure; SameSite=None; Max-Age=${ANON_COOKIE_MAX_AGE_SECONDS}`
+          : `Path=/; HttpOnly; SameSite=Lax; Max-Age=${ANON_COOKIE_MAX_AGE_SECONDS}`;
+        issuedSetCookie = `${ANON_COOKIE_NAME}=${signedVal}; ${cookieAttrs}`;
         sessionSource = "cookie-issued";
       }
     }
@@ -893,7 +976,8 @@ export async function handleWorkerRequest(
   options?: { sessionStore?: SessionStore; now?: () => number },
 ): Promise<Response> {
   const startMs = Date.now();
-  const response = await executeWorkerRequest(request, env, options);
+  const rawResponse = await executeWorkerRequest(request, env, options);
+  const response = applyWorkerCorsForOrigin(request, rawResponse);
   if (request.method.toUpperCase() !== "OPTIONS" && env.MOCK_ANALYTICS) {
     recordAnalyticsEvent(env.MOCK_ANALYTICS, request, response.status, startMs);
   }

@@ -19,6 +19,7 @@ import {
   validateOptionalStorageKeyPart,
   validateStorageKeyPart,
   verifySignedDemoToken,
+  withSessionLock,
   type AuthMode,
   type MockControlHeaders,
   type RateLimitState,
@@ -423,147 +424,157 @@ export function createAiraloHandler(options: AiraloAdapterOptions) {
       const idemCheck = validateOptionalStorageKeyPart(request.headers.get("idempotency-key"), "Idempotency-Key");
       if (!idemCheck.ok) return alError(ctx, 400, idemCheck.error);
       const idemKey = idemCheck.value;
-      if (idemKey) {
-        const existingOrder = await ctx.store.get<{
-          orderId: number;
-          orderCode: string;
-          packageId: string;
-          quantity: number;
-          sims: Array<Record<string, unknown>>;
-        }>(sessionId, `al_idem_ord:${idemKey}`);
-        if (existingOrder) {
-          return jsonResponse(
-            {
-              data: {
-                id: existingOrder.orderId,
-                code: existingOrder.orderCode,
-                package_id: existingOrder.packageId,
-                quantity: existingOrder.quantity,
-                currency: "USD",
-                sims: existingOrder.sims,
+      const createAiraloOrder = async (): Promise<Response> => {
+        if (idemKey) {
+          const existingOrder = await ctx.store.get<{
+            orderId: number;
+            orderCode: string;
+            packageId: string;
+            quantity: number;
+            sims: Array<Record<string, unknown>>;
+          }>(sessionId, `al_idem_ord:${idemKey}`);
+          if (existingOrder) {
+            return jsonResponse(
+              {
+                data: {
+                  id: existingOrder.orderId,
+                  code: existingOrder.orderCode,
+                  package_id: existingOrder.packageId,
+                  quantity: existingOrder.quantity,
+                  currency: "USD",
+                  sims: existingOrder.sims,
+                },
+                meta: { message: "success" },
               },
-              meta: { message: "success" },
-            },
-            { ...alMeta(ctx), status: 201 },
+              { ...alMeta(ctx), status: 201 },
+            );
+          }
+        }
+
+        const packageId = asNonEmptyString(parsedBody.data.package_id);
+        if (!packageId) return alError(ctx, 400, "package_id is required and must be a non-empty string.");
+
+        const descCheck = asOptionalString(parsedBody.data.description);
+        if (!descCheck.ok) return alError(ctx, 400, "description must be a string.");
+
+        const rawQty = parsedBody.data.quantity;
+        let quantity = 1;
+        if (rawQty !== undefined) {
+          if (typeof rawQty === "number") {
+            quantity = rawQty;
+          } else if (typeof rawQty === "string") {
+            const trimmed = rawQty.trim();
+            if (!/^\d+$/.test(trimmed)) {
+              return alError(ctx, 422, "quantity must be an integer between 1 and 10.");
+            }
+            quantity = Number.parseInt(trimmed, 10);
+          } else {
+            return alError(ctx, 400, "quantity must be an integer between 1 and 10.");
+          }
+        }
+        if (!Number.isInteger(quantity) || quantity < 1 || quantity > 10) {
+          return alError(ctx, 422, "quantity must be an integer between 1 and 10.");
+        }
+        if (packageId === "pkg_tk_soldout" || control.scenario === "sold-out") {
+          return alError(ctx, 422, "Requested eSIM package is temporarily out of stock.", {
+            scenarioApplied: control.scenario ?? "magic:sold-out",
+          });
+        }
+        if (control.scenario === "payment-failed") {
+          return alError(ctx, 402, "Simulated Airalo partner credit balance declined.", {
+            scenarioApplied: "payment-failed",
+          });
+        }
+
+        const found = findPackageById(packageId);
+        if (!found) {
+          return alError(
+            ctx,
+            422,
+            `Invalid package_id '${packageId}'. Fetch available packages from GET /v2/packages.`,
           );
         }
-      }
-
-      const packageId = asNonEmptyString(parsedBody.data.package_id);
-      if (!packageId) return alError(ctx, 400, "package_id is required and must be a non-empty string.");
-
-      const descCheck = asOptionalString(parsedBody.data.description);
-      if (!descCheck.ok) return alError(ctx, 400, "description must be a string.");
-
-      const rawQty = parsedBody.data.quantity;
-      let quantity = 1;
-      if (rawQty !== undefined) {
-        if (typeof rawQty === "number") {
-          quantity = rawQty;
-        } else if (typeof rawQty === "string") {
-          const trimmed = rawQty.trim();
-          if (!/^\d+$/.test(trimmed)) {
-            return alError(ctx, 422, "quantity must be an integer between 1 and 10.");
-          }
-          quantity = Number.parseInt(trimmed, 10);
-        } else {
-          return alError(ctx, 400, "quantity must be an integer between 1 and 10.");
+        if (found.pkg.type !== "sim") {
+          return alError(
+            ctx,
+            422,
+            `Invalid package_id '${packageId}': topup packages cannot be ordered via POST /v2/orders; use POST /v2/orders/topups.`,
+          );
         }
-      }
-      if (!Number.isInteger(quantity) || quantity < 1 || quantity > 10) {
-        return alError(ctx, 422, "quantity must be an integer between 1 and 10.");
-      }
-      if (packageId === "pkg_tk_soldout" || control.scenario === "sold-out") {
-        return alError(ctx, 422, "Requested eSIM package is temporarily out of stock.", {
-          scenarioApplied: control.scenario ?? "magic:sold-out",
-        });
-      }
-      if (control.scenario === "payment-failed") {
-        return alError(ctx, 402, "Simulated Airalo partner credit balance declined.", {
-          scenarioApplied: "payment-failed",
-        });
-      }
+        const pkg = found.pkg;
+        const countryCode = found.country.country_code;
+        const rng = createPrng(hashStringToSeed(`${sessionId}:${packageId}:${nowMs}`));
+        const orderId = Number(randomDigits(rng, 7));
+        const orderCode = `20261225-${randomDigits(rng, 6)}`;
+        const sims: Array<Record<string, unknown>> = [];
+        let firstIccid = "";
 
-      const found = findPackageById(packageId);
-      if (!found) {
-        return alError(
-          ctx,
-          422,
-          `Invalid package_id '${packageId}'. Fetch available packages from GET /v2/packages.`,
-        );
-      }
-      if (found.pkg.type !== "sim") {
-        return alError(
-          ctx,
-          422,
-          `Invalid package_id '${packageId}': topup packages cannot be ordered via POST /v2/orders; use POST /v2/orders/topups.`,
-        );
-      }
-      const pkg = found.pkg;
-      const countryCode = found.country.country_code;
-      const rng = createPrng(hashStringToSeed(`${sessionId}:${packageId}:${nowMs}`));
-      const orderId = Number(randomDigits(rng, 7));
-      const orderCode = `20261225-${randomDigits(rng, 6)}`;
-      const sims: Array<Record<string, unknown>> = [];
-      let firstIccid = "";
+        for (let i = 0; i < quantity; i++) {
+          const iccid = `89010000${randomDigits(rng, 11)}`;
+          if (i === 0) firstIccid = iccid;
+          const matchingId = `TK-ESIM-${randomDigits(rng, 6)}`;
+          const lpa = `LPA:1$mock.smdp.travelkit.dev$${matchingId}`;
+          const expiredAt = new Date(nowMs + pkg.day * 86400 * 1000).toISOString();
+          const stored: StoredAiraloSim = {
+            iccid,
+            orderId,
+            orderCode,
+            packageId,
+            countryCode,
+            lpa,
+            matchingId,
+            totalMb: pkg.amount,
+            remainingMb: pkg.amount,
+            status: "NOT_ACTIVE",
+            expiredAt,
+            createdAt: new Date(nowMs).toISOString(),
+          };
+          await ctx.store.set(sessionId, `al_sim:${iccid}`, stored, SIM_TTL_SECONDS);
+          sims.push({
+            iccid,
+            lpa,
+            matching_id: matchingId,
+            qrcode: lpa,
+            qrcode_url: `https://mock.travelkit.dev/airalo/v2/sims/${iccid}/instructions`,
+            apn_type: "automatic",
+          });
+        }
 
-      for (let i = 0; i < quantity; i++) {
-        const iccid = `89010000${randomDigits(rng, 11)}`;
-        if (i === 0) firstIccid = iccid;
-        const matchingId = `TK-ESIM-${randomDigits(rng, 6)}`;
-        const lpa = `LPA:1$mock.smdp.travelkit.dev$${matchingId}`;
-        const expiredAt = new Date(nowMs + pkg.day * 86400 * 1000).toISOString();
-        const stored: StoredAiraloSim = {
-          iccid,
-          orderId,
-          orderCode,
-          packageId,
-          countryCode,
-          lpa,
-          matchingId,
-          totalMb: pkg.amount,
-          remainingMb: pkg.amount,
-          status: "NOT_ACTIVE",
-          expiredAt,
-          createdAt: new Date(nowMs).toISOString(),
-        };
-        await ctx.store.set(sessionId, `al_sim:${iccid}`, stored, SIM_TTL_SECONDS);
-        sims.push({
-          iccid,
-          lpa,
-          matching_id: matchingId,
-          qrcode: lpa,
-          qrcode_url: `https://mock.travelkit.dev/airalo/v2/sims/${iccid}/instructions`,
-          apn_type: "automatic",
-        });
-      }
+        if (idemKey && firstIccid) {
+          await ctx.store.set(
+            sessionId,
+            `al_idem_ord:${idemKey}`,
+            { orderId, orderCode, packageId, quantity, sims },
+            SIM_TTL_SECONDS,
+          );
+        }
 
-      if (idemKey && firstIccid) {
-        await ctx.store.set(
-          sessionId,
-          `al_idem_ord:${idemKey}`,
-          { orderId, orderCode, packageId, quantity, sims },
-          SIM_TTL_SECONDS,
-        );
-      }
-
-      return jsonResponse(
-        {
-          data: {
-            id: orderId,
-            code: orderCode,
-            package_id: packageId,
-            quantity,
-            currency: "USD",
-            price: Number((pkg.price * quantity).toFixed(2)),
-            net_price: Number((pkg.net_price * quantity).toFixed(2)),
-            description: descCheck.value ?? "Synthetic TravelKit eSIM order",
-            sims,
+        return jsonResponse(
+          {
+            data: {
+              id: orderId,
+              code: orderCode,
+              package_id: packageId,
+              quantity,
+              currency: "USD",
+              price: Number((pkg.price * quantity).toFixed(2)),
+              net_price: Number((pkg.net_price * quantity).toFixed(2)),
+              description: descCheck.value ?? "Synthetic TravelKit eSIM order",
+              sims,
+            },
+            meta: { message: "success" },
           },
-          meta: { message: "success" },
-        },
-        { ...alMeta(ctx), status: 201 },
-      );
+          { ...alMeta(ctx), status: 201 },
+        );
+      };
+
+      if (idemKey) {
+        return withSessionLock(ctx.store, sessionId, `al_idem_lk:${idemKey}`, createAiraloOrder, {
+          onContention: () =>
+            alError(ctx, 409, `Order creation for Idempotency-Key '${idemKey}' is currently in progress.`),
+        });
+      }
+      return createAiraloOrder();
     }
 
     // 3. POST /v2/orders/topups

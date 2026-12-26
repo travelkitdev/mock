@@ -136,6 +136,59 @@ export interface RateLimitState {
   readonly exceeded: boolean;
 }
 
+export interface AppendToListOptions {
+  readonly maxItems?: number;
+  readonly maxBytes?: number;
+}
+
+export type BoundedListAppendResult<T> =
+  | { readonly ok: true; readonly list: T[] }
+  | { readonly ok: false; readonly status: 400 | 413; readonly error: string };
+
+/**
+ * Pure helper that appends `item` to an existing list (if any), enforces FIFO `maxItems`
+ * and UTF-8 `maxBytes` limits, and validates the resulting array fits within storage bounds.
+ */
+export function appendItemToBoundedList<T>(
+  existing: unknown,
+  item: T,
+  options?: AppendToListOptions,
+): BoundedListAppendResult<T> {
+  const itemCheck = validateStorageValue(item);
+  if (!itemCheck.ok) {
+    return itemCheck;
+  }
+
+  const list: T[] = Array.isArray(existing)
+    ? [...(existing as T[]), structuredClone(item)]
+    : [structuredClone(item)];
+
+  const maxItems =
+    options?.maxItems !== undefined && Number.isInteger(options.maxItems) && options.maxItems >= 1
+      ? options.maxItems
+      : null;
+  if (maxItems !== null) {
+    while (list.length > maxItems) {
+      list.shift();
+    }
+  }
+
+  const maxBytes =
+    options?.maxBytes !== undefined && Number.isFinite(options.maxBytes) && options.maxBytes > 0
+      ? Math.min(MAX_STORAGE_VALUE_BYTES, Math.trunc(options.maxBytes))
+      : MAX_STORAGE_VALUE_BYTES;
+
+  while (list.length > 1 && storageTextEncoder.encode(JSON.stringify(list)).byteLength > maxBytes) {
+    list.shift();
+  }
+
+  const finalCheck = validateStorageValue(list, MAX_STORAGE_VALUE_BYTES);
+  if (!finalCheck.ok) {
+    return finalCheck;
+  }
+  return { ok: true, list };
+}
+
 export interface SessionStore {
   get<T>(sessionId: string, key: string): Promise<T | null>;
   set<T>(sessionId: string, key: string, value: T, ttlSeconds: number): Promise<void>;
@@ -144,12 +197,67 @@ export interface SessionStore {
    * Returns `true` if inserted, `false` if an unexpired value already existed.
    */
   setIfAbsent<T>(sessionId: string, key: string, value: T, ttlSeconds: number): Promise<boolean>;
+  /**
+   * Atomically appends `item` to a JSON array stored at `key`, enforcing optional
+   * `maxItems` and `maxBytes` FIFO trimming without read-modify-write races.
+   */
+  appendToList?<T>(
+    sessionId: string,
+    key: string,
+    item: T,
+    ttlSeconds: number,
+    options?: AppendToListOptions,
+  ): Promise<void>;
   delete(sessionId: string, key: string): Promise<void>;
   listKeys?(sessionId: string, prefix?: string): Promise<string[]>;
   getClockOffsetMs?(sessionId: string): Promise<number>;
   setClockOffsetMs?(sessionId: string, offsetMs: number): Promise<number>;
   advanceClockMs?(sessionId: string, deltaMs: number): Promise<number>;
   checkRateLimit(sessionId: string, limitPerMinute: number, nowMs?: number): Promise<RateLimitState>;
+}
+
+export interface SessionLockOptions<T> {
+  readonly ttlSeconds?: number;
+  readonly maxAttempts?: number;
+  readonly pollDelayMs?: number;
+  readonly onContention?: () => T | Promise<T>;
+}
+
+/**
+ * Serializes a read-modify-write critical section across concurrent requests or isolates
+ * using atomic `SessionStore.setIfAbsent` and guaranteed `delete` cleanup in `finally`.
+ */
+export async function withSessionLock<T>(
+  store: SessionStore,
+  sessionId: string,
+  lockKey: string,
+  fn: () => Promise<T>,
+  options?: SessionLockOptions<T>,
+): Promise<T> {
+  const ttlSeconds = options?.ttlSeconds ?? 5;
+  const maxAttempts = options?.maxAttempts ?? 120;
+  const pollDelayMs = options?.pollDelayMs ?? 5;
+  const lockToken = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  let acquired = false;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    acquired = await store.setIfAbsent(sessionId, lockKey, { lockToken }, ttlSeconds);
+    if (acquired) break;
+    await new Promise<void>((resolve) => setTimeout(resolve, pollDelayMs));
+  }
+
+  if (!acquired) {
+    if (options?.onContention) {
+      return await options.onContention();
+    }
+    throw new Error(`Timed out acquiring session lock '${lockKey}'.`);
+  }
+
+  try {
+    return await fn();
+  } finally {
+    await store.delete(sessionId, lockKey).catch(() => {});
+  }
 }
 
 export function clampClockOffsetMs(offsetMs: number): number {
@@ -363,6 +471,43 @@ export class InMemorySessionStore implements SessionStore {
       expiresAtMs: nowMs + ttlSeconds * 1000,
     });
     return true;
+  }
+
+  async appendToList<T>(
+    sessionId: string,
+    key: string,
+    item: T,
+    ttlSeconds: number,
+    options?: AppendToListOptions,
+  ): Promise<void> {
+    // Perform read-modify-write synchronously before any microtask yield so parallel
+    // Promise.all callers append without losing updates.
+    const nowMs = Date.now();
+    const map = this.getSessionMap(sessionId, nowMs);
+    this.pruneExpired(map, nowMs);
+
+    const existingEntry = map.get(key);
+    const existingVal =
+      existingEntry && existingEntry.expiresAtMs > nowMs ? existingEntry.value : undefined;
+    const bounded = appendItemToBoundedList(existingVal, item, options);
+    if (!bounded.ok) {
+      if (bounded.status === 413) {
+        throw new StorageValueTooLargeError(bounded.error);
+      }
+      throw new RangeError(bounded.error);
+    }
+
+    if (!map.has(key) && map.size >= this.maxKeysPerSession) {
+      const oldestKey = map.keys().next().value;
+      if (oldestKey !== undefined) {
+        map.delete(oldestKey);
+      }
+    }
+
+    map.set(key, {
+      value: bounded.list,
+      expiresAtMs: nowMs + ttlSeconds * 1000,
+    });
   }
 
   async listKeys(sessionId: string, prefix: string = ""): Promise<string[]> {

@@ -1,6 +1,6 @@
 {
   "name": "@travelkit/mock-adapters",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Unofficial contract-shaped stateful travel API mock adapters for 13 travel API providers (Expedia Rapid, Duffel, Hotelbeds, Booking.com, GetYourGuide, Apaleo, Airwallex, Rail Europe, Avis Budget, Amadeus Self-Service, OCTO, RateHawk, Airalo) + signed webhook simulator. Not affiliated with listed providers.",
   "license": "MIT",
   "homepage": "https://travelkit.dev/mock",

@@ -327,7 +327,7 @@ export const OPENAPI_COMPONENTS_SCHEMAS: Readonly<Record<string, OpenApiSchemaOb
     properties: {
       status: { type: "string", enum: ["ok"] },
       service: { type: "string", example: "travelkit-mock-api" },
-      version: { type: "string", example: "0.2.1" },
+      version: { type: "string", example: "0.2.2" },
       buildSha: { type: "string", example: "dev" },
       buildTimestamp: { type: ["string", "null"], format: "date-time", example: null },
       providerCount: { type: "integer", example: 13 },
@@ -339,7 +339,7 @@ export const OPENAPI_COMPONENTS_SCHEMAS: Readonly<Record<string, OpenApiSchemaOb
     example: {
       status: "ok",
       service: "travelkit-mock-api",
-      version: "0.2.1",
+      version: "0.2.2",
       buildSha: "dev",
       buildTimestamp: null,
       providerCount: 13,
@@ -3383,11 +3383,20 @@ export const OPENAPI_COMPONENTS_SCHEMAS: Readonly<Record<string, OpenApiSchemaOb
     required: ["partner"],
     properties: {
       partner: { type: "object", properties: { partner_order_id: { type: "string" } } },
+      payment_type: {
+        type: "object",
+        properties: {
+          type: { type: "string", enum: ["deposit"] },
+          amount: { type: "string" },
+          currency_code: { type: "string" },
+        },
+      },
       user: { type: "object", properties: { email: { type: "string", format: "email" } } },
       rooms: { type: "array", items: { type: "object", properties: { guests: { type: "array", items: { type: "object", properties: { first_name: { type: "string" }, last_name: { type: "string" } } } } } } },
     },
     example: {
       partner: { partner_order_id: "tk-etg-ord-001" },
+      payment_type: { type: "deposit", amount: "257.60", currency_code: "EUR" },
       user: { email: "ada@example.test" },
       rooms: [{ guests: [{ first_name: "Ada", last_name: "Lovelace" }] }],
     },

@@ -4,6 +4,19 @@ All notable changes to `travelkitdev/mock` (`@travelkit/mock-core`, `@travelkit/
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.2.2] - 2026-12-26
+
+### Added
+- `@travelkit/mock-core`: atomic `SessionStore.appendToList`, `appendItemToBoundedList`, `withSessionLock`, and origin-aware CORS helpers (`isValidCorsOrigin`, `appendVaryHeader`, `applyCorsHeaders`).
+
+### Fixed
+- **Cloudflare Worker CORS & browser sessions**: cross-origin requests carrying an `Origin` header no longer mint a fresh ephemeral cookie session on every request (preventing 404s on subsequent offer/booking lookups); responses with a valid `Origin` header now echo `Access-Control-Allow-Origin`, set `Access-Control-Allow-Credentials: true`, append `Vary: Origin`, and issue `SameSite=None; Secure` cookies over HTTPS while preserving `undici` / non-browser HMAC-IP isolation.
+- **Durable Object & Duffel atomicity**: serialized all mutating `BookingSessionDO` operations (`set`, `setIfAbsent`, `appendToList`, `delete`, `setClock`, `advanceClock`, `alarm`) via `blockConcurrencyWhile`, added atomic `setIfAbsent` idempotency + per-offer locking on Duffel `POST /air/orders`, and added atomic per-order locking on Duffel cancellation confirmation (plus OCTO, RateHawk, Expedia Rapid, Hotelbeds, Apaleo, Amadeus, and Airalo locks) so parallel orders deduplicate to one order and parallel cancellations cannot double-refund.
+- **Parallel webhook persistence**: replaced read-modify-write webhook array logging with atomic `SessionStore.appendToList` / DO `appendToList` RPC so concurrent bookings never lose webhook records.
+- **Airwallex Issuing**: `POST /api/v1/issuing/cards/{card_id}/update` now enforces terminal `CLOSED` state and rejects reopening or modifying closed virtual cards with HTTP `409`.
+- **RateHawk / ETG v3**: persisted quotes from `/search/serp/region` and `/search/hp`, rejected fabricated/unknown `book_hash` values on `/hotel/prebook` and `/hotel/order/booking/form` with HTTP `422`, and strictly validated `payment_type` (`type`, `currency_code`, `amount`) against the stored booking total on `/hotel/order/booking/finish`.
+- **Release versions**: bumped `@travelkit/mock-core`, `@travelkit/mock-adapters`, `@travelkit/mock-cli`, and `@travelkit/mock-api-worker` together to `0.2.2`.
+
 ## [0.2.1] - 2026-12-26
 
 ### Added

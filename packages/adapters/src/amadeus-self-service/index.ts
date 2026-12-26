@@ -28,6 +28,7 @@ import {
   validateOptionalStorageKeyPart,
   validateStorageKeyPart,
   verifySignedDemoToken,
+  withSessionLock,
   type AuthMode,
   type MockControlHeaders,
   type RateLimitState,
@@ -661,120 +662,130 @@ export function createAmadeusSelfServiceHandler(options: AmadeusSelfServiceAdapt
       const idemCheck = validateOptionalStorageKeyPart(request.headers.get("idempotency-key"), "Idempotency-Key");
       if (!idemCheck.ok) return amaError(ctx, 400, 477, "INVALID HEADER", idemCheck.error);
       const idemKey = idemCheck.value;
-      if (idemKey) {
-        const existingId = await ctx.store.get<string>(sessionId, `ama_idem:${idemKey}`);
-        if (existingId) {
-          const existing = await ctx.store.get<StoredFlightOrder>(sessionId, `ama_ord:${existingId}`);
-          if (existing) return jsonResponse({ data: existing }, { ...amaMeta(ctx), status: 201 });
-        }
-      }
-
-      const dataObj = asObject(parsedBody.data.data);
-      const rawOffers = dataObj ? asArray(dataObj.flightOffers) : null;
-      const rawTravelers = dataObj ? asArray(dataObj.travelers) : null;
-      if (!rawOffers || rawOffers.length === 0 || !rawTravelers || rawTravelers.length === 0) {
-        return amaError(ctx, 400, 32171, "MANDATORY DATA MISSING", "data.flightOffers and data.travelers are required.");
-      }
-
-      const offerObjects: Record<string, unknown>[] = [];
-      for (let i = 0; i < rawOffers.length; i++) {
-        const obj = asObject(rawOffers[i]);
-        if (!obj) {
-          return amaError(ctx, 400, 477, "INVALID FORMAT", `data.flightOffers[${i}] must be a flight-offer object.`);
-        }
-        const destCheck = extractSafeDestinationCode(obj);
-        if (!destCheck.ok) {
-          return amaError(ctx, 400, 477, "INVALID FORMAT", destCheck.error);
-        }
-        offerObjects.push(obj);
-      }
-
-      const validatedTravelers: StoredFlightOrder["travelers"] = [];
-      for (let i = 0; i < rawTravelers.length; i++) {
-        const t = asObject(rawTravelers[i]);
-        if (!t) {
-          return amaError(ctx, 400, 477, "INVALID FORMAT", `data.travelers[${i}] must be an object.`);
-        }
-        const idCheck = asOptionalString(t.id);
-        if (!idCheck.ok) {
-          return amaError(ctx, 400, 477, "INVALID FORMAT", `data.travelers[${i}].id must be a string.`);
-        }
-        let firstName = "JANE";
-        let lastName = "DOE";
-        if (t.name !== undefined && t.name !== null) {
-          const nameObj = asObject(t.name);
-          if (!nameObj) {
-            return amaError(ctx, 400, 477, "INVALID FORMAT", `data.travelers[${i}].name must be an object.`);
+      const createOrderBody = async (): Promise<Response> => {
+        if (idemKey) {
+          const existingId = await ctx.store.get<string>(sessionId, `ama_idem:${idemKey}`);
+          if (existingId) {
+            const existing = await ctx.store.get<StoredFlightOrder>(sessionId, `ama_ord:${existingId}`);
+            if (existing) return jsonResponse({ data: existing }, { ...amaMeta(ctx), status: 201 });
           }
-          const fnCheck = asOptionalString(nameObj.firstName);
-          const lnCheck = asOptionalString(nameObj.lastName);
-          if (!fnCheck.ok || !lnCheck.ok) {
-            return amaError(ctx, 400, 477, "INVALID FORMAT", `data.travelers[${i}].name fields must be strings.`);
-          }
-          if (fnCheck.value) firstName = fnCheck.value;
-          if (lnCheck.value) lastName = lnCheck.value;
         }
-        let emailAddress: string | undefined;
-        if (t.contact !== undefined && t.contact !== null) {
-          const contactObj = asObject(t.contact);
-          if (!contactObj) {
-            return amaError(ctx, 400, 477, "INVALID FORMAT", `data.travelers[${i}].contact must be an object.`);
-          }
-          const emailCheck = asOptionalString(contactObj.emailAddress);
-          if (!emailCheck.ok) {
-            return amaError(ctx, 400, 477, "INVALID FORMAT", `data.travelers[${i}].contact.emailAddress must be a string.`);
-          }
-          emailAddress = emailCheck.value;
+
+        const dataObj = asObject(parsedBody.data.data);
+        const rawOffers = dataObj ? asArray(dataObj.flightOffers) : null;
+        const rawTravelers = dataObj ? asArray(dataObj.travelers) : null;
+        if (!rawOffers || rawOffers.length === 0 || !rawTravelers || rawTravelers.length === 0) {
+          return amaError(ctx, 400, 32171, "MANDATORY DATA MISSING", "data.flightOffers and data.travelers are required.");
         }
-        validatedTravelers.push({
-          id: idCheck.value ?? String(i + 1),
-          name: { firstName, lastName },
-          ...(emailAddress ? { contact: { emailAddress } } : {}),
-        });
-      }
 
-      const firstDestCheck = extractSafeDestinationCode(offerObjects[0]!);
-      const firstDest = firstDestCheck.ok ? firstDestCheck.code : "";
-      if (firstDest === "SO1" || control.scenario === "sold-out") {
-        return amaError(ctx, 400, 34651, "SEGMENT SELL FAILURE", "Could not confirm seat inventory for selected offer.", {
-          scenarioApplied: control.scenario ?? "magic:sold-out",
-        });
-      }
-      const firstEmail = validatedTravelers[0]?.contact?.emailAddress?.toLowerCase() ?? "";
-      if (control.scenario === "payment-failed" || firstEmail === "decline@mock.travelkit.dev") {
-        return amaError(ctx, 402, 34655, "PAYMENT FAILED", "Simulated ticketing payment authorization declined.", {
-          scenarioApplied: control.scenario ?? "magic:payment-failed",
-        });
-      }
+        const offerObjects: Record<string, unknown>[] = [];
+        for (let i = 0; i < rawOffers.length; i++) {
+          const obj = asObject(rawOffers[i]);
+          if (!obj) {
+            return amaError(ctx, 400, 477, "INVALID FORMAT", `data.flightOffers[${i}] must be a flight-offer object.`);
+          }
+          const destCheck = extractSafeDestinationCode(obj);
+          if (!destCheck.ok) {
+            return amaError(ctx, 400, 477, "INVALID FORMAT", destCheck.error);
+          }
+          offerObjects.push(obj);
+        }
 
-      const firstOfferId = typeof offerObjects[0]?.id === "string" ? offerObjects[0].id : "1";
-      const rng = createPrng(hashStringToSeed(`${sessionId}:${firstOfferId}:${validatedTravelers[0]?.name.lastName ?? "G"}:${nowMs}`));
-      const orderId = `eJzTd9f3${randomTokenId("ama", 8)}`;
-      const pnr = `TK${randomDigits(rng, 4)}`;
-      const order: StoredFlightOrder = {
-        type: "flight-order",
-        id: orderId,
-        queuingOfficeId: "NCE1A0950",
-        status: "CONFIRMED",
-        associatedRecords: [
-          {
-            reference: pnr,
-            creationDate: new Date(nowMs).toISOString(),
-            originSystemCode: "GDS",
-            flightOfferId: firstOfferId,
-          },
-        ],
-        flightOffers: offerObjects as unknown as SyntheticFlightOffer[],
-        travelers: validatedTravelers,
-        createdAt: new Date(nowMs).toISOString(),
+        const validatedTravelers: StoredFlightOrder["travelers"] = [];
+        for (let i = 0; i < rawTravelers.length; i++) {
+          const t = asObject(rawTravelers[i]);
+          if (!t) {
+            return amaError(ctx, 400, 477, "INVALID FORMAT", `data.travelers[${i}] must be an object.`);
+          }
+          const idCheck = asOptionalString(t.id);
+          if (!idCheck.ok) {
+            return amaError(ctx, 400, 477, "INVALID FORMAT", `data.travelers[${i}].id must be a string.`);
+          }
+          let firstName = "JANE";
+          let lastName = "DOE";
+          if (t.name !== undefined && t.name !== null) {
+            const nameObj = asObject(t.name);
+            if (!nameObj) {
+              return amaError(ctx, 400, 477, "INVALID FORMAT", `data.travelers[${i}].name must be an object.`);
+            }
+            const fnCheck = asOptionalString(nameObj.firstName);
+            const lnCheck = asOptionalString(nameObj.lastName);
+            if (!fnCheck.ok || !lnCheck.ok) {
+              return amaError(ctx, 400, 477, "INVALID FORMAT", `data.travelers[${i}].name fields must be strings.`);
+            }
+            if (fnCheck.value) firstName = fnCheck.value;
+            if (lnCheck.value) lastName = lnCheck.value;
+          }
+          let emailAddress: string | undefined;
+          if (t.contact !== undefined && t.contact !== null) {
+            const contactObj = asObject(t.contact);
+            if (!contactObj) {
+              return amaError(ctx, 400, 477, "INVALID FORMAT", `data.travelers[${i}].contact must be an object.`);
+            }
+            const emailCheck = asOptionalString(contactObj.emailAddress);
+            if (!emailCheck.ok) {
+              return amaError(ctx, 400, 477, "INVALID FORMAT", `data.travelers[${i}].contact.emailAddress must be a string.`);
+            }
+            emailAddress = emailCheck.value;
+          }
+          validatedTravelers.push({
+            id: idCheck.value ?? String(i + 1),
+            name: { firstName, lastName },
+            ...(emailAddress ? { contact: { emailAddress } } : {}),
+          });
+        }
+
+        const firstDestCheck = extractSafeDestinationCode(offerObjects[0]!);
+        const firstDest = firstDestCheck.ok ? firstDestCheck.code : "";
+        if (firstDest === "SO1" || control.scenario === "sold-out") {
+          return amaError(ctx, 400, 34651, "SEGMENT SELL FAILURE", "Could not confirm seat inventory for selected offer.", {
+            scenarioApplied: control.scenario ?? "magic:sold-out",
+          });
+        }
+        const firstEmail = validatedTravelers[0]?.contact?.emailAddress?.toLowerCase() ?? "";
+        if (control.scenario === "payment-failed" || firstEmail === "decline@mock.travelkit.dev") {
+          return amaError(ctx, 402, 34655, "PAYMENT FAILED", "Simulated ticketing payment authorization declined.", {
+            scenarioApplied: control.scenario ?? "magic:payment-failed",
+          });
+        }
+
+        const firstOfferId = typeof offerObjects[0]?.id === "string" ? offerObjects[0].id : "1";
+        const rng = createPrng(hashStringToSeed(`${sessionId}:${firstOfferId}:${validatedTravelers[0]?.name.lastName ?? "G"}:${nowMs}`));
+        const orderId = `eJzTd9f3${randomTokenId("ama", 8)}`;
+        const pnr = `TK${randomDigits(rng, 4)}`;
+        const order: StoredFlightOrder = {
+          type: "flight-order",
+          id: orderId,
+          queuingOfficeId: "NCE1A0950",
+          status: "CONFIRMED",
+          associatedRecords: [
+            {
+              reference: pnr,
+              creationDate: new Date(nowMs).toISOString(),
+              originSystemCode: "GDS",
+              flightOfferId: firstOfferId,
+            },
+          ],
+          flightOffers: offerObjects as unknown as SyntheticFlightOffer[],
+          travelers: validatedTravelers,
+          createdAt: new Date(nowMs).toISOString(),
+        };
+
+        await ctx.store.set(sessionId, `ama_ord:${orderId}`, order, ORDER_TTL_SECONDS);
+        if (idemKey) {
+          await ctx.store.set(sessionId, `ama_idem:${idemKey}`, orderId, ORDER_TTL_SECONDS);
+        }
+
+        return jsonResponse({ data: order }, { ...amaMeta(ctx), status: 201 });
       };
 
-      await ctx.store.set(sessionId, `ama_ord:${orderId}`, order, ORDER_TTL_SECONDS);
       if (idemKey) {
-        await ctx.store.set(sessionId, `ama_idem:${idemKey}`, orderId, ORDER_TTL_SECONDS);
+        return withSessionLock(ctx.store, sessionId, `ama_idem_lk:${idemKey}`, createOrderBody, {
+          onContention: () =>
+            amaError(ctx, 409, 34657, "IN PROGRESS", `Order creation for Idempotency-Key '${idemKey}' is in progress.`),
+        });
       }
-
-      return jsonResponse({ data: order }, { ...amaMeta(ctx), status: 201 });
+      return createOrderBody();
     }
 
     // 4. GET / DELETE /v1/booking/flight-orders/{id}

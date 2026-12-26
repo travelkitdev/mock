@@ -1532,7 +1532,7 @@ export function buildOpenApiDocument(baseOrigin = "https://mock.travelkit.dev") 
     openapi: "3.1.0",
     info: {
       title: "TravelKit Mock Platform API",
-      version: "0.2.0",
+      version: "0.2.2",
       description:
         "Independent, unofficial contract-shaped stateful travel API sandboxes for 13 travel providers plus signed webhook simulation. Synthetic data only — never send real provider credentials.",
       license: {

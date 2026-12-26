@@ -12,8 +12,10 @@ import {
   createPrng,
   diffNights,
   formatMinorUnits,
+  getCurrencyMinorUnits,
   hashStringToSeed,
   invalidScenarioResponse,
+  isSupportedCurrency,
   jsonResponse,
   parseIsoDate,
   parseMockControlHeaders,
@@ -25,6 +27,7 @@ import {
   todayIsoUtc,
   usdToMinorUnits,
   validateStorageKeyPart,
+  withSessionLock,
   type AuthMode,
   type MockControlHeaders,
   type RateLimitState,
@@ -56,6 +59,16 @@ interface RateHawkCtx {
   store: SessionStore;
 }
 
+interface StoredEtgQuote {
+  hotelId: string;
+  roomName: string;
+  amount: string;
+  amountMinor: number;
+  currency: string;
+  paymentType: string;
+  magicBehavior?: "none" | "price-changed" | "sold-out";
+}
+
 interface StoredEtgOrder {
   order_id: number;
   item_id: number;
@@ -64,11 +77,38 @@ interface StoredEtgOrder {
   hotel_id: string;
   status: "form" | "confirmed" | "cancelled" | "expired";
   amount: string;
+  amount_minor: number;
   currency_code: string;
+  payment_type: string;
   user_email?: string;
   created_at: string;
   expires_at?: string;
   cancelled_at?: string;
+}
+
+function parsePositiveDecimalToMinorUnits(raw: unknown, currency: string): number | null {
+  const minorUnits = getCurrencyMinorUnits(currency);
+  let normalized: string;
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw) || raw <= 0) return null;
+    normalized = raw.toFixed(minorUnits);
+  } else if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!/^\d+(?:\.\d+)?$/.test(trimmed)) return null;
+    normalized = trimmed;
+  } else {
+    return null;
+  }
+  const [wholePart, fracPart = ""] = normalized.split(".");
+  if (fracPart.length > minorUnits && fracPart.slice(minorUnits).replace(/0/g, "").length > 0) {
+    return null;
+  }
+  const paddedFrac = fracPart.slice(0, minorUnits).padEnd(minorUnits, "0");
+  const whole = Number.parseInt(wholePart!, 10);
+  const frac = minorUnits > 0 ? Number.parseInt(paddedFrac, 10) : 0;
+  if (!Number.isSafeInteger(whole) || !Number.isSafeInteger(frac)) return null;
+  const total = whole * 10 ** minorUnits + frac;
+  return Number.isSafeInteger(total) && total > 0 ? total : null;
 }
 
 function rhMeta(ctx: RateHawkCtx, scenarioApplied?: string | null) {
@@ -286,8 +326,45 @@ export function createRateHawkHandler(options: RateHawkAdapterOptions) {
       }
 
       const currency = (currencyCheck.value?.trim() || "EUR").toUpperCase();
-      const baseMinor = usdToMinorUnits(140 * nights, currency);
-      const amount = formatMinorUnits(baseMinor, currency);
+      if (!isSupportedCurrency(currency)) {
+        return rhError(ctx, 400, "invalid_params", `Unsupported currency '${currency}'.`);
+      }
+      const bosphorusMinor = usdToMinorUnits(140 * nights, currency);
+      const bosphorusAmount = formatMinorUnits(bosphorusMinor, currency);
+      const bosphorusHash = `h-tk-bosphorus-${nights}-${currency}`;
+
+      const galataMinor = usdToMinorUnits(110 * nights, currency);
+      const galataAmount = formatMinorUnits(galataMinor, currency);
+      const galataHash = `h-tk-galata-${nights}-${currency}`;
+
+      await ctx.store.set<StoredEtgQuote>(
+        sessionId,
+        `rh_offer:${bosphorusHash}`,
+        {
+          hotelId: "tk_etg_bosphorus_grand",
+          roomName: "Superior Double Room",
+          amount: bosphorusAmount,
+          amountMinor: bosphorusMinor,
+          currency,
+          paymentType: "deposit",
+          magicBehavior: "none",
+        },
+        ORDER_TTL_SECONDS,
+      );
+      await ctx.store.set<StoredEtgQuote>(
+        sessionId,
+        `rh_offer:${galataHash}`,
+        {
+          hotelId: "tk_etg_galata_boutique",
+          roomName: "Standard Queen Room",
+          amount: galataAmount,
+          amountMinor: galataMinor,
+          currency,
+          paymentType: "deposit",
+          magicBehavior: "none",
+        },
+        ORDER_TTL_SECONDS,
+      );
 
       return jsonResponse(
         {
@@ -298,11 +375,13 @@ export function createRateHawkHandler(options: RateHawkAdapterOptions) {
                 rates: [
                   {
                     match_hash: "m-tk-001",
-                    book_hash: `h-tk-bosphorus-${nights}-${currency}`,
+                    book_hash: bosphorusHash,
                     meal: "breakfast",
                     room_name: "Superior Double Room",
                     payment_options: {
-                      payment_types: [{ amount, show_amount: amount, currency_code: currency, type: "deposit" }],
+                      payment_types: [
+                        { amount: bosphorusAmount, show_amount: bosphorusAmount, currency_code: currency, type: "deposit" },
+                      ],
                     },
                   },
                 ],
@@ -312,14 +391,14 @@ export function createRateHawkHandler(options: RateHawkAdapterOptions) {
                 rates: [
                   {
                     match_hash: "m-tk-002",
-                    book_hash: `h-tk-galata-${nights}-${currency}`,
+                    book_hash: galataHash,
                     meal: "nomeal",
                     room_name: "Standard Queen Room",
                     payment_options: {
                       payment_types: [
                         {
-                          amount: formatMinorUnits(usdToMinorUnits(110 * nights, currency), currency),
-                          show_amount: formatMinorUnits(usdToMinorUnits(110 * nights, currency), currency),
+                          amount: galataAmount,
+                          show_amount: galataAmount,
                           currency_code: currency,
                           type: "deposit",
                         },
@@ -359,26 +438,57 @@ export function createRateHawkHandler(options: RateHawkAdapterOptions) {
       ) {
         return rhError(ctx, 400, "invalid_params", "id, checkin, checkout, and optional currency must be strings.");
       }
+      const hotelIdCheck = validateStorageKeyPart(b.id, "id", 180);
+      if (!hotelIdCheck.ok) {
+        return rhError(ctx, 400, "invalid_params", hotelIdCheck.error);
+      }
+      const hotelId = hotelIdCheck.value;
       const nights = diffNights(b.checkin, b.checkout);
       if (!nights || nights < 1) {
         return rhError(ctx, 400, "invalid_params", "id, checkin and checkout are required.");
       }
-      const currency = (b.currency ?? "EUR").toUpperCase();
-      const isGalata = b.id === "tk_etg_galata_boutique" || b.id.includes("galata");
+      const currency = (b.currency ?? "EUR").trim().toUpperCase();
+      if (!isSupportedCurrency(currency)) {
+        return rhError(ctx, 400, "invalid_params", `Unsupported currency '${currency}'.`);
+      }
+      const isGalata = hotelId === "tk_etg_galata_boutique" || hotelId.includes("galata");
       const nightlyUsd = isGalata ? 110 : 140;
       const roomName = isGalata
         ? "Deluxe Bosphorus Room (Free Cancellation)"
         : "Superior Double Room (Free Cancellation)";
-      const amount = formatMinorUnits(usdToMinorUnits(nightlyUsd * nights, currency), currency);
+      const amountMinor = usdToMinorUnits(nightlyUsd * nights, currency);
+      const amount = formatMinorUnits(amountMinor, currency);
+      const bookHash = `h-tk-${hotelId}-${nights}-${currency}`;
+      const magicBehavior: StoredEtgQuote["magicBehavior"] = hotelId.includes("sold_out")
+        ? "sold-out"
+        : hotelId.includes("price_changed")
+          ? "price-changed"
+          : "none";
+
+      await ctx.store.set<StoredEtgQuote>(
+        sessionId,
+        `rh_offer:${bookHash}`,
+        {
+          hotelId,
+          roomName,
+          amount,
+          amountMinor,
+          currency,
+          paymentType: "deposit",
+          magicBehavior,
+        },
+        ORDER_TTL_SECONDS,
+      );
+
       return jsonResponse(
         {
           data: {
             hotels: [
               {
-                id: b.id,
+                id: hotelId,
                 rates: [
                   {
-                    book_hash: `h-tk-${b.id}-${nights}-${currency}`,
+                    book_hash: bookHash,
                     meal: "breakfast",
                     room_name: roomName,
                     payment_options: {
@@ -398,48 +508,6 @@ export function createRateHawkHandler(options: RateHawkAdapterOptions) {
     }
 
     // 3. POST /hotel/prebook
-    const resolveHashQuote = (rawHash: string, forcePriceChange: boolean) => {
-      const stripped = rawHash.startsWith("p-") ? rawHash.slice(2) : rawHash;
-      let hotelId = "tk_etg_bosphorus_grand";
-      let roomName = "Superior Double Room";
-      let nightlyUsd = 140;
-      let nights = 2;
-      let currency = "EUR";
-
-      const m = /^h-tk-(.+)-(\d+)-([A-Z]{3})$/.exec(stripped);
-      if (m) {
-        const rawHotel = m[1]!;
-        nights = Math.max(1, Number(m[2]));
-        currency = m[3]!;
-        if (rawHotel === "bosphorus") {
-          hotelId = "tk_etg_bosphorus_grand";
-          roomName = "Superior Double Room";
-          nightlyUsd = 140;
-        } else if (rawHotel === "galata" || rawHotel === "tk_etg_galata_boutique") {
-          hotelId = "tk_etg_galata_boutique";
-          roomName = "Standard Queen Room";
-          nightlyUsd = 110;
-        } else {
-          hotelId = rawHotel;
-          roomName = rawHotel.includes("galata")
-            ? "Standard Queen Room (Free Cancellation)"
-            : "Superior Double Room (Free Cancellation)";
-          nightlyUsd = rawHotel.includes("galata") ? 110 : 140;
-        }
-      }
-
-      const priceChanged = forcePriceChange || rawHash.includes("price_changed");
-      const baseMinor = usdToMinorUnits(nightlyUsd * nights, currency);
-      const finalMinor = priceChanged ? applyPercentMinor(baseMinor, 12) : baseMinor;
-      return {
-        hotelId,
-        roomName,
-        currency,
-        amount: formatMinorUnits(finalMinor, currency),
-        priceChanged,
-      };
-    };
-
     if (path === "/hotel/prebook") {
       if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS");
       const parsedBody = await readLimitedJsonBody<Record<string, unknown>>(
@@ -449,6 +517,9 @@ export function createRateHawkHandler(options: RateHawkAdapterOptions) {
       if (!parsedBody.ok) return rhError(ctx, parsedBody.status, "invalid_params", parsedBody.error);
       const hash = asNonEmptyString(parsedBody.data.hash) ?? "";
       if (!hash) return rhError(ctx, 400, "invalid_params", "hash (book_hash) is required and must be a non-empty string.");
+      const hashKeyCheck = validateStorageKeyPart(hash, "hash");
+      if (!hashKeyCheck.ok) return rhError(ctx, 400, "invalid_params", hashKeyCheck.error);
+      const validHash = hashKeyCheck.value;
       if (
         parsedBody.data.price_increase_percent !== undefined &&
         parsedBody.data.price_increase_percent !== null &&
@@ -457,17 +528,49 @@ export function createRateHawkHandler(options: RateHawkAdapterOptions) {
         return rhError(ctx, 400, "invalid_params", "price_increase_percent must be a finite number.");
       }
 
-      if (hash.includes("sold_out") || control.scenario === "sold-out") {
+      if (control.scenario === "sold-out") {
         return rhError(ctx, 422, "no_available_rates", "Selected book_hash is no longer available.", {
-          scenarioApplied: control.scenario ?? "magic:sold-out",
+          scenarioApplied: "sold-out",
         });
       }
-      const quote = resolveHashQuote(hash, control.scenario === "price-changed");
-      const prebookHash = hash.startsWith("p-") ? hash : `p-${hash}`;
-      await ctx.store.set(
+
+      const storedQuote =
+        (await ctx.store.get<StoredEtgQuote>(sessionId, `rh_offer:${validHash}`)) ??
+        (await ctx.store.get<StoredEtgQuote>(sessionId, `rh_pb:${validHash}`));
+      if (!storedQuote) {
+        return rhError(
+          ctx,
+          422,
+          "book_hash_not_found",
+          `book_hash '${validHash}' was not found or has expired in this session. Fetch a valid book_hash from /search/serp/region or /search/hp first.`,
+        );
+      }
+      if (storedQuote.magicBehavior === "sold-out") {
+        return rhError(ctx, 422, "no_available_rates", "Selected book_hash is no longer available.", {
+          scenarioApplied: "magic:sold-out",
+        });
+      }
+
+      const priceChanged =
+        control.scenario === "price-changed" || storedQuote.magicBehavior === "price-changed";
+      const finalMinor = priceChanged
+        ? applyPercentMinor(storedQuote.amountMinor, 12)
+        : storedQuote.amountMinor;
+      const finalAmount = formatMinorUnits(finalMinor, storedQuote.currency);
+      const prebookHash = validHash.startsWith("p-") ? validHash : `p-${validHash}`;
+
+      await ctx.store.set<StoredEtgQuote>(
         sessionId,
         `rh_pb:${prebookHash}`,
-        { hotelId: quote.hotelId, roomName: quote.roomName, amount: quote.amount, currency: quote.currency },
+        {
+          hotelId: storedQuote.hotelId,
+          roomName: storedQuote.roomName,
+          amount: finalAmount,
+          amountMinor: finalMinor,
+          currency: storedQuote.currency,
+          paymentType: storedQuote.paymentType,
+          magicBehavior: "none",
+        },
         ORDER_TTL_SECONDS,
       );
 
@@ -476,27 +579,32 @@ export function createRateHawkHandler(options: RateHawkAdapterOptions) {
           data: {
             hotels: [
               {
-                id: quote.hotelId,
+                id: storedQuote.hotelId,
                 rates: [
                   {
                     book_hash: prebookHash,
-                    room_name: quote.roomName,
+                    room_name: storedQuote.roomName,
                     payment_options: {
                       payment_types: [
-                        { amount: quote.amount, show_amount: quote.amount, currency_code: quote.currency, type: "deposit" },
+                        {
+                          amount: finalAmount,
+                          show_amount: finalAmount,
+                          currency_code: storedQuote.currency,
+                          type: storedQuote.paymentType,
+                        },
                       ],
                     },
                   },
                 ],
               },
             ],
-            changes: { price_changed: quote.priceChanged },
+            changes: { price_changed: priceChanged },
           },
           debug: null,
           status: "ok",
           error: null,
         },
-        rhMeta(ctx, quote.priceChanged ? (control.scenario ?? "magic:price-changed") : null),
+        rhMeta(ctx, priceChanged ? (control.scenario ?? "magic:price-changed") : null),
       );
     }
 
@@ -524,65 +632,114 @@ export function createRateHawkHandler(options: RateHawkAdapterOptions) {
       if (!idCheck.ok) return rhError(ctx, 400, "invalid_params", idCheck.error);
       const hashKeyCheck = validateStorageKeyPart(bookHash, "book_hash");
       if (!hashKeyCheck.ok) return rhError(ctx, 400, "invalid_params", hashKeyCheck.error);
+      const validPartnerOrderId = idCheck.value;
+      const validBookHash = hashKeyCheck.value;
 
-      const existing = await ctx.store.get<StoredEtgOrder>(sessionId, `rh_ord:${partnerOrderId}`);
-      if (existing) {
-        return jsonResponse(
-          {
-            data: {
-              order_id: existing.order_id,
-              partner_order_id: existing.partner_order_id,
-              item_id: existing.item_id,
-              payment_types: [{ type: "deposit", amount: existing.amount, currency_code: existing.currency_code }],
-            },
-            debug: null,
-            status: "ok",
-            error: null,
-          },
-          rhMeta(ctx),
-        );
-      }
+      return withSessionLock(
+        ctx.store,
+        sessionId,
+        `rh_ord_lk:${validPartnerOrderId}`,
+        async () => {
+          const existing = await ctx.store.get<StoredEtgOrder>(
+            sessionId,
+            `rh_ord:${validPartnerOrderId}`,
+          );
+          if (existing) {
+            if (existing.book_hash !== validBookHash) {
+              return rhError(
+                ctx,
+                409,
+                "duplicate_partner_order_id",
+                `partner_order_id '${validPartnerOrderId}' was already created with a different book_hash.`,
+              );
+            }
+            return jsonResponse(
+              {
+                data: {
+                  order_id: existing.order_id,
+                  partner_order_id: existing.partner_order_id,
+                  item_id: existing.item_id,
+                  payment_types: [
+                    {
+                      type: existing.payment_type || "deposit",
+                      amount: existing.amount,
+                      currency_code: existing.currency_code,
+                    },
+                  ],
+                },
+                debug: null,
+                status: "ok",
+                error: null,
+              },
+              rhMeta(ctx),
+            );
+          }
 
-      const storedPrebook = await ctx.store.get<{
-        hotelId: string;
-        roomName: string;
-        amount: string;
-        currency: string;
-      }>(sessionId, `rh_pb:${bookHash}`);
-      const quote = storedPrebook ?? resolveHashQuote(bookHash, false);
+          const quote =
+            (await ctx.store.get<StoredEtgQuote>(sessionId, `rh_pb:${validBookHash}`)) ??
+            (await ctx.store.get<StoredEtgQuote>(sessionId, `rh_offer:${validBookHash}`));
+          if (!quote) {
+            return rhError(
+              ctx,
+              422,
+              "book_hash_not_found",
+              `book_hash '${validBookHash}' was not found or has expired in this session. Obtain a valid book_hash via /search/serp/region, /search/hp, or /hotel/prebook first.`,
+            );
+          }
 
-      const rng = createPrng(hashStringToSeed(`${sessionId}:${partnerOrderId}:${bookHash}`));
-      const orderId = Number(randomDigits(rng, 8));
-      const itemId = orderId + 1;
-      const expiresAt = new Date(nowMs + FORM_HOLD_TTL_SECONDS * 1000).toISOString();
-      const order: StoredEtgOrder = {
-        order_id: orderId,
-        item_id: itemId,
-        partner_order_id: partnerOrderId,
-        book_hash: bookHash,
-        hotel_id: quote.hotelId,
-        status: "form",
-        amount: quote.amount,
-        currency_code: quote.currency,
-        created_at: new Date(nowMs).toISOString(),
-        expires_at: expiresAt,
-      };
-      await ctx.store.set(sessionId, `rh_ord:${partnerOrderId}`, order, ORDER_TTL_SECONDS);
-
-      return jsonResponse(
-        {
-          data: {
-            order_id: order.order_id,
-            partner_order_id: order.partner_order_id,
-            item_id: order.item_id,
+          const rng = createPrng(
+            hashStringToSeed(`${sessionId}:${validPartnerOrderId}:${validBookHash}`),
+          );
+          const orderId = Number(randomDigits(rng, 8));
+          const itemId = orderId + 1;
+          const expiresAt = new Date(nowMs + FORM_HOLD_TTL_SECONDS * 1000).toISOString();
+          const order: StoredEtgOrder = {
+            order_id: orderId,
+            item_id: itemId,
+            partner_order_id: validPartnerOrderId,
+            book_hash: validBookHash,
+            hotel_id: quote.hotelId,
+            status: "form",
+            amount: quote.amount,
+            amount_minor: quote.amountMinor,
+            currency_code: quote.currency,
+            payment_type: quote.paymentType || "deposit",
+            created_at: new Date(nowMs).toISOString(),
             expires_at: expiresAt,
-            payment_types: [{ type: "deposit", amount: order.amount, currency_code: order.currency_code }],
-          },
-          debug: null,
-          status: "ok",
-          error: null,
+          };
+          await ctx.store.set(sessionId, `rh_ord:${validPartnerOrderId}`, order, ORDER_TTL_SECONDS);
+
+          return jsonResponse(
+            {
+              data: {
+                order_id: order.order_id,
+                partner_order_id: order.partner_order_id,
+                item_id: order.item_id,
+                expires_at: expiresAt,
+                payment_types: [
+                  {
+                    type: order.payment_type,
+                    amount: order.amount,
+                    currency_code: order.currency_code,
+                  },
+                ],
+              },
+              debug: null,
+              status: "ok",
+              error: null,
+            },
+            rhMeta(ctx),
+          );
         },
-        rhMeta(ctx),
+        {
+          onContention: () =>
+            rhError(
+              ctx,
+              409,
+              "order_in_progress",
+              `Concurrent booking form creation in progress for '${validPartnerOrderId}'. Retry shortly.`,
+            ),
+        },
       );
     }
 
@@ -600,6 +757,7 @@ export function createRateHawkHandler(options: RateHawkAdapterOptions) {
       if (!partnerOrderId) return rhError(ctx, 400, "invalid_params", "partner.partner_order_id must be a non-empty string.");
       const idCheck = validateStorageKeyPart(partnerOrderId, "partner_order_id");
       if (!idCheck.ok) return rhError(ctx, 400, "invalid_params", idCheck.error);
+      const validPartnerOrderId = idCheck.value;
 
       let userEmail: string | undefined;
       if (parsedBody.data.user !== undefined && parsedBody.data.user !== null) {
@@ -615,90 +773,205 @@ export function createRateHawkHandler(options: RateHawkAdapterOptions) {
           return rhError(ctx, 400, "invalid_params", "rooms must be an array of room objects.");
         }
       }
-      if (
-        parsedBody.data.payment_type !== undefined &&
-        parsedBody.data.payment_type !== null &&
-        !asObject(parsedBody.data.payment_type)
-      ) {
-        return rhError(ctx, 400, "invalid_params", "payment_type must be an object.");
+
+      let requestedPayment:
+        | { type?: string; currencyCode: string; amountMinor: number; rawAmount: string }
+        | null = null;
+      if (parsedBody.data.payment_type !== undefined) {
+        const payObj = asObject(parsedBody.data.payment_type);
+        if (!payObj) {
+          return rhError(ctx, 400, "invalid_params", "payment_type must be an object when provided.");
+        }
+        const payTypeCheck = asOptionalString(payObj.type);
+        if (!payTypeCheck.ok) {
+          return rhError(ctx, 400, "invalid_params", "payment_type.type must be a string.");
+        }
+        const payCurrencyRaw = asNonEmptyString(payObj.currency_code);
+        if (!payCurrencyRaw) {
+          return rhError(
+            ctx,
+            400,
+            "invalid_params",
+            "payment_type.currency_code is required and must be a non-empty ISO 4217 currency code.",
+          );
+        }
+        const payCurrency = payCurrencyRaw.toUpperCase();
+        if (!isSupportedCurrency(payCurrency)) {
+          return rhError(
+            ctx,
+            422,
+            "invalid_currency",
+            `Unsupported payment currency '${payCurrency}'.`,
+          );
+        }
+        const parsedAmountMinor = parsePositiveDecimalToMinorUnits(payObj.amount, payCurrency);
+        if (parsedAmountMinor === null) {
+          return rhError(
+            ctx,
+            400,
+            "invalid_params",
+            `payment_type.amount must be a valid positive decimal amount for ${payCurrency}.`,
+          );
+        }
+        requestedPayment = {
+          type: payTypeCheck.value?.trim(),
+          currencyCode: payCurrency,
+          amountMinor: parsedAmountMinor,
+          rawAmount: String(payObj.amount),
+        };
       }
 
-      const order = await ctx.store.get<StoredEtgOrder>(sessionId, `rh_ord:${partnerOrderId}`);
-      if (!order) return rhError(ctx, 404, "order_not_found", `Order '${partnerOrderId}' not found. Call /hotel/order/booking/form first.`);
-      if (order.status === "cancelled") {
-        return rhError(
-          ctx,
-          409,
-          "order_already_cancelled",
-          `Order '${partnerOrderId}' is cancelled and cannot be confirmed.`,
-        );
-      }
-      if (
-        order.status === "expired" ||
-        (order.status === "form" && order.expires_at && Date.parse(order.expires_at) <= nowMs)
-      ) {
-        const wasForm = order.status === "form";
-        order.status = "expired";
-        await ctx.store.set(sessionId, `rh_ord:${partnerOrderId}`, order, ORDER_TTL_SECONDS);
-        if (wasForm) {
+      return withSessionLock(
+        ctx.store,
+        sessionId,
+        `rh_ord_lk:${validPartnerOrderId}`,
+        async () => {
+          const order = await ctx.store.get<StoredEtgOrder>(
+            sessionId,
+            `rh_ord:${validPartnerOrderId}`,
+          );
+          if (!order) {
+            return rhError(
+              ctx,
+              404,
+              "order_not_found",
+              `Order '${validPartnerOrderId}' not found. Call /hotel/order/booking/form first.`,
+            );
+          }
+          if (order.status === "cancelled") {
+            return rhError(
+              ctx,
+              409,
+              "order_already_cancelled",
+              `Order '${validPartnerOrderId}' is cancelled and cannot be confirmed.`,
+            );
+          }
+          if (
+            order.status === "expired" ||
+            (order.status === "form" && order.expires_at && Date.parse(order.expires_at) <= nowMs)
+          ) {
+            const wasForm = order.status === "form";
+            order.status = "expired";
+            await ctx.store.set(sessionId, `rh_ord:${validPartnerOrderId}`, order, ORDER_TTL_SECONDS);
+            if (wasForm) {
+              await recordSessionWebhookEvent(ctx.store, sessionId, {
+                provider: "ratehawk",
+                eventType: "order.expired",
+                resourceId: validPartnerOrderId,
+                nowMs,
+                fallbackSessionId: control.sessionId ? null : "default",
+                payload: {
+                  order_id: order.order_id,
+                  partner_order_id: validPartnerOrderId,
+                  status: "expired",
+                  expires_at: order.expires_at,
+                },
+              });
+            }
+            return rhError(
+              ctx,
+              410,
+              "order_expired",
+              `Booking form hold for '${validPartnerOrderId}' expired at ${order.expires_at ?? "unknown"}.`,
+            );
+          }
+
+          if (requestedPayment) {
+            const expectedType = order.payment_type || "deposit";
+            if (requestedPayment.type && requestedPayment.type !== expectedType) {
+              return rhError(
+                ctx,
+                422,
+                "invalid_payment_type",
+                `Expected payment_type.type '${expectedType}', received '${requestedPayment.type}'.`,
+              );
+            }
+            if (requestedPayment.currencyCode !== order.currency_code) {
+              return rhError(
+                ctx,
+                422,
+                "payment_currency_mismatch",
+                `Expected payment currency '${order.currency_code}', received '${requestedPayment.currencyCode}'.`,
+              );
+            }
+            const expectedMinor =
+              typeof order.amount_minor === "number"
+                ? order.amount_minor
+                : parsePositiveDecimalToMinorUnits(order.amount, order.currency_code);
+            if (expectedMinor === null || requestedPayment.amountMinor !== expectedMinor) {
+              return rhError(
+                ctx,
+                422,
+                "payment_amount_mismatch",
+                `Expected payment amount ${order.amount} ${order.currency_code}, received ${requestedPayment.rawAmount} ${requestedPayment.currencyCode}.`,
+              );
+            }
+          }
+
+          if (order.status === "confirmed") {
+            return jsonResponse(
+              {
+                data: {
+                  order_id: order.order_id,
+                  partner_order_id: order.partner_order_id,
+                  status: "ok",
+                },
+                debug: null,
+                status: "ok",
+                error: null,
+              },
+              rhMeta(ctx),
+            );
+          }
+
+          if (
+            control.scenario === "payment-failed" ||
+            userEmail?.toLowerCase() === "decline@mock.travelkit.dev"
+          ) {
+            return rhError(ctx, 402, "insufficient_b2b_balance", "Simulated RateHawk B2B deposit/payment decline.", {
+              scenarioApplied: control.scenario ?? "magic:payment-failed",
+            });
+          }
+
+          order.status = "confirmed";
+          order.user_email = userEmail;
+          await ctx.store.set(sessionId, `rh_ord:${validPartnerOrderId}`, order, ORDER_TTL_SECONDS);
           await recordSessionWebhookEvent(ctx.store, sessionId, {
             provider: "ratehawk",
-            eventType: "order.expired",
-            resourceId: partnerOrderId,
+            eventType: "order.confirmed",
+            resourceId: validPartnerOrderId,
             nowMs,
             fallbackSessionId: control.sessionId ? null : "default",
             payload: {
               order_id: order.order_id,
-              partner_order_id: partnerOrderId,
-              status: "expired",
-              expires_at: order.expires_at,
+              partner_order_id: validPartnerOrderId,
+              status: "confirmed",
             },
           });
-        }
-        return rhError(
-          ctx,
-          410,
-          "order_expired",
-          `Booking form hold for '${partnerOrderId}' expired at ${order.expires_at ?? "unknown"}.`,
-        );
-      }
-      if (
-        control.scenario === "payment-failed" ||
-        userEmail?.toLowerCase() === "decline@mock.travelkit.dev"
-      ) {
-        return rhError(ctx, 402, "insufficient_b2b_balance", "Simulated RateHawk B2B deposit/payment decline.", {
-          scenarioApplied: control.scenario ?? "magic:payment-failed",
-        });
-      }
 
-      order.status = "confirmed";
-      order.user_email = userEmail;
-      await ctx.store.set(sessionId, `rh_ord:${partnerOrderId}`, order, ORDER_TTL_SECONDS);
-      await recordSessionWebhookEvent(ctx.store, sessionId, {
-        provider: "ratehawk",
-        eventType: "order.confirmed",
-        resourceId: partnerOrderId,
-        nowMs,
-        fallbackSessionId: control.sessionId ? null : "default",
-        payload: {
-          order_id: order.order_id,
-          partner_order_id: partnerOrderId,
-          status: "confirmed",
+          return jsonResponse(
+            {
+              data: {
+                order_id: order.order_id,
+                partner_order_id: order.partner_order_id,
+                status: "ok",
+              },
+              debug: null,
+              status: "ok",
+              error: null,
+            },
+            rhMeta(ctx),
+          );
         },
-      });
-
-      return jsonResponse(
         {
-          data: {
-            order_id: order.order_id,
-            partner_order_id: order.partner_order_id,
-            status: "ok",
-          },
-          debug: null,
-          status: "ok",
-          error: null,
+          onContention: () =>
+            rhError(
+              ctx,
+              409,
+              "order_in_progress",
+              `Concurrent booking finish in progress for '${validPartnerOrderId}'. Retry shortly.`,
+            ),
         },
-        rhMeta(ctx),
       );
     }
 
@@ -715,40 +988,60 @@ export function createRateHawkHandler(options: RateHawkAdapterOptions) {
       if (!partnerOrderId) return rhError(ctx, 400, "invalid_params", "partner_order_id must be a non-empty string.");
       const idCheck = validateStorageKeyPart(partnerOrderId, "partner_order_id");
       if (!idCheck.ok) return rhError(ctx, 400, "invalid_params", idCheck.error);
+      const validPartnerOrderId = idCheck.value;
 
-      const order = await ctx.store.get<StoredEtgOrder>(sessionId, `rh_ord:${partnerOrderId}`);
-      if (!order) return rhError(ctx, 404, "order_not_found", `Order '${partnerOrderId}' not found.`);
-      if (order.status === "cancelled") {
-        return rhError(ctx, 409, "order_already_cancelled", `Order '${partnerOrderId}' is already cancelled.`);
-      }
-      order.status = "cancelled";
-      order.cancelled_at = new Date(nowMs).toISOString();
-      await ctx.store.set(sessionId, `rh_ord:${partnerOrderId}`, order, ORDER_TTL_SECONDS);
-      await recordSessionWebhookEvent(ctx.store, sessionId, {
-        provider: "ratehawk",
-        eventType: "order.cancelled",
-        resourceId: partnerOrderId,
-        nowMs,
-        fallbackSessionId: control.sessionId ? null : "default",
-        payload: {
-          order_id: order.order_id,
-          partner_order_id: partnerOrderId,
-          status: "cancelled",
+      return withSessionLock(
+        ctx.store,
+        sessionId,
+        `rh_ord_lk:${validPartnerOrderId}`,
+        async () => {
+          const order = await ctx.store.get<StoredEtgOrder>(
+            sessionId,
+            `rh_ord:${validPartnerOrderId}`,
+          );
+          if (!order) return rhError(ctx, 404, "order_not_found", `Order '${validPartnerOrderId}' not found.`);
+          if (order.status === "cancelled") {
+            return rhError(ctx, 409, "order_already_cancelled", `Order '${validPartnerOrderId}' is already cancelled.`);
+          }
+          order.status = "cancelled";
+          order.cancelled_at = new Date(nowMs).toISOString();
+          await ctx.store.set(sessionId, `rh_ord:${validPartnerOrderId}`, order, ORDER_TTL_SECONDS);
+          await recordSessionWebhookEvent(ctx.store, sessionId, {
+            provider: "ratehawk",
+            eventType: "order.cancelled",
+            resourceId: validPartnerOrderId,
+            nowMs,
+            fallbackSessionId: control.sessionId ? null : "default",
+            payload: {
+              order_id: order.order_id,
+              partner_order_id: validPartnerOrderId,
+              status: "cancelled",
+            },
+          });
+
+          return jsonResponse(
+            {
+              data: {
+                partner_order_id: order.partner_order_id,
+                amount_payable: { amount: "0.00", currency_code: order.currency_code },
+                amount_refunded: { amount: order.amount, currency_code: order.currency_code },
+              },
+              debug: null,
+              status: "ok",
+              error: null,
+            },
+            rhMeta(ctx),
+          );
         },
-      });
-
-      return jsonResponse(
         {
-          data: {
-            partner_order_id: order.partner_order_id,
-            amount_payable: { amount: "0.00", currency_code: order.currency_code },
-            amount_refunded: { amount: order.amount, currency_code: order.currency_code },
-          },
-          debug: null,
-          status: "ok",
-          error: null,
+          onContention: () =>
+            rhError(
+              ctx,
+              409,
+              "order_in_progress",
+              `Concurrent cancellation in progress for '${validPartnerOrderId}'. Retry shortly.`,
+            ),
         },
-        rhMeta(ctx),
       );
     }
 

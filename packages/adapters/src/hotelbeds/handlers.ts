@@ -26,6 +26,7 @@ import {
   todayIsoUtc,
   usdToMinorUnits,
   validateStorageKeyPart,
+  withSessionLock,
   type MockControlHeaders,
   type RateLimitState,
   type SessionStore,
@@ -960,29 +961,40 @@ async function handleCancelBooking(ctx: HotelbedsCtx, reference: string): Promis
     );
   }
 
-  const booking = await ctx.store.get<StoredHbBooking>(ctx.sessionId, `hb_book:${reference}`);
-  if (!booking) {
-    return hbError(ctx, 404, "BOOKING_NOT_FOUND", `Booking '${reference}' was not found in this session.`);
-  }
-  if (booking.status === "CANCELLED") {
-    return hbError(ctx, 409, "ALREADY_CANCELLED", `Booking '${reference}' is already cancelled.`);
-  }
+  return withSessionLock(
+    ctx.store,
+    ctx.sessionId,
+    `hb_cxl_lk:${reference}`,
+    async () => {
+      const booking = await ctx.store.get<StoredHbBooking>(ctx.sessionId, `hb_book:${reference}`);
+      if (!booking) {
+        return hbError(ctx, 404, "BOOKING_NOT_FOUND", `Booking '${reference}' was not found in this session.`);
+      }
+      if (booking.status === "CANCELLED") {
+        return hbError(ctx, 409, "ALREADY_CANCELLED", `Booking '${reference}' is already cancelled.`);
+      }
 
-  booking.status = "CANCELLED";
-  booking.cancellationReference = `TK-CXL-${reference}`;
-  for (const room of booking.hotel.rooms) {
-    room.status = "CANCELLED";
-  }
+      booking.status = "CANCELLED";
+      booking.cancellationReference = `TK-CXL-${reference}`;
+      for (const room of booking.hotel.rooms) {
+        room.status = "CANCELLED";
+      }
 
-  await ctx.store.set(ctx.sessionId, `hb_book:${reference}`, booking, BOOKING_TTL_SECONDS);
-  await recordSessionWebhookEvent(ctx.store, ctx.sessionId, {
-    provider: "hotelbeds",
-    eventType: "booking.cancelled_by_hotel",
-    resourceId: reference,
-    nowMs: ctx.nowMs,
-    fallbackSessionId: ctx.control.sessionId ? null : "default",
-  });
-  return jsonResponse({ auditData: auditData(ctx), booking }, hbMeta(ctx));
+      await ctx.store.set(ctx.sessionId, `hb_book:${reference}`, booking, BOOKING_TTL_SECONDS);
+      await recordSessionWebhookEvent(ctx.store, ctx.sessionId, {
+        provider: "hotelbeds",
+        eventType: "booking.cancelled_by_hotel",
+        resourceId: reference,
+        nowMs: ctx.nowMs,
+        fallbackSessionId: ctx.control.sessionId ? null : "default",
+      });
+      return jsonResponse({ auditData: auditData(ctx), booking }, hbMeta(ctx));
+    },
+    {
+      onContention: () =>
+        hbError(ctx, 409, "CANCELLATION_IN_PROGRESS", `Concurrent cancellation in progress for '${reference}'.`),
+    },
+  );
 }
 
 export function createHotelbedsHandler(options: HotelbedsAdapterOptions) {

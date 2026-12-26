@@ -29,6 +29,7 @@ import {
   validateOptionalStorageKeyPart,
   validateStorageKeyPart,
   verifySignedDemoToken,
+  withSessionLock,
   type AuthMode,
   type MockControlHeaders,
   type RateLimitState,
@@ -756,25 +757,36 @@ export function createApaleoHandler(options: ApaleoAdapterOptions) {
       if (!idCheck.ok) {
         return apError(ctx, 400, "Validation Error", [idCheck.error]);
       }
-      const res = await ctx.store.get<StoredApaleoReservation>(sessionId, `ap_res:${id}`);
-      if (!res) return apError(ctx, 404, "Not Found", [`Reservation '${id}' not found.`]);
-      if (res.status === "Canceled") {
-        return apError(ctx, 409, "Already Canceled", [`Reservation '${id}' is already canceled.`]);
-      }
-      res.status = "Canceled";
-      res.canceled = new Date(nowMs).toISOString();
-      await ctx.store.set(sessionId, `ap_res:${id}`, res, RESERVATION_TTL_SECONDS);
-      await recordSessionWebhookEvent(ctx.store, sessionId, {
-        provider: "apaleo",
-        eventType: "reservation.canceled",
-        resourceId: id,
-        nowMs,
-        fallbackSessionId: control.sessionId ? null : "default",
-      });
-      return jsonResponse(null, {
-        ...apMeta(ctx, hasCancellationFee(res) ? "magic:partial-cancellation" : null),
-        status: 204,
-      });
+      return withSessionLock(
+        ctx.store,
+        sessionId,
+        `ap_cxl_lk:${id}`,
+        async () => {
+          const res = await ctx.store.get<StoredApaleoReservation>(sessionId, `ap_res:${id}`);
+          if (!res) return apError(ctx, 404, "Not Found", [`Reservation '${id}' not found.`]);
+          if (res.status === "Canceled") {
+            return apError(ctx, 409, "Already Canceled", [`Reservation '${id}' is already canceled.`]);
+          }
+          res.status = "Canceled";
+          res.canceled = new Date(nowMs).toISOString();
+          await ctx.store.set(sessionId, `ap_res:${id}`, res, RESERVATION_TTL_SECONDS);
+          await recordSessionWebhookEvent(ctx.store, sessionId, {
+            provider: "apaleo",
+            eventType: "reservation.canceled",
+            resourceId: id,
+            nowMs,
+            fallbackSessionId: control.sessionId ? null : "default",
+          });
+          return jsonResponse(null, {
+            ...apMeta(ctx, hasCancellationFee(res) ? "magic:partial-cancellation" : null),
+            status: 204,
+          });
+        },
+        {
+          onContention: () =>
+            apError(ctx, 409, "Conflict", [`Concurrent cancellation in progress for '${id}'.`]),
+        },
+      );
     }
 
     return apError(ctx, 404, "Not Found", [`Unsupported Apaleo PMS endpoint: ${request.method} ${path}.`]);

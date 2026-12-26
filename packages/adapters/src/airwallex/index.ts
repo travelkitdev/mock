@@ -25,6 +25,7 @@ import {
   timingSafeEqual,
   validateStorageKeyPart,
   verifySignedDemoToken,
+  withSessionLock,
   type AuthMode,
   type MockControlHeaders,
   type RateLimitState,
@@ -753,8 +754,6 @@ export function createAirwallexHandler(options: AirwallexAdapterOptions) {
       if (!cardIdCheck.ok) {
         return awxError(ctx, 400, "invalid_argument", cardIdCheck.error);
       }
-      const card = await ctx.store.get<StoredVirtualCard>(sessionId, `awx_card:${cardId}`);
-      if (!card) return awxError(ctx, 404, "not_found", `Virtual card '${cardId}' not found.`);
       const parsed = await readLimitedJsonBody<{ card_status?: unknown }>(
         request,
         MAX_REQUEST_BODY_BYTES,
@@ -778,9 +777,50 @@ export function createAirwallexHandler(options: AirwallexAdapterOptions) {
           "card_status must be one of ACTIVE, INACTIVE, or CLOSED.",
         );
       }
-      card.card_status = parsed.data.card_status as StoredVirtualCard["card_status"];
-      await ctx.store.set(sessionId, `awx_card:${cardId}`, card, CARD_TTL_SECONDS);
-      return jsonResponse(card, awxMeta(ctx));
+      const nextStatus = parsed.data.card_status as StoredVirtualCard["card_status"];
+
+      return withSessionLock(
+        ctx.store,
+        sessionId,
+        `awx_lock:${cardIdCheck.value}`,
+        async () => {
+          const card = await ctx.store.get<StoredVirtualCard>(
+            sessionId,
+            `awx_card:${cardIdCheck.value}`,
+          );
+          if (!card) {
+            return awxError(ctx, 404, "not_found", `Virtual card '${cardIdCheck.value}' not found.`);
+          }
+          if (card.card_status === "CLOSED") {
+            if (nextStatus !== "CLOSED") {
+              return awxError(
+                ctx,
+                409,
+                "card_closed",
+                `Virtual card '${cardIdCheck.value}' is permanently CLOSED and cannot transition to '${nextStatus}'.`,
+              );
+            }
+            return awxError(
+              ctx,
+              409,
+              "card_already_closed",
+              `Virtual card '${cardIdCheck.value}' is already CLOSED and cannot be modified.`,
+            );
+          }
+          card.card_status = nextStatus;
+          await ctx.store.set(sessionId, `awx_card:${cardIdCheck.value}`, card, CARD_TTL_SECONDS);
+          return jsonResponse(card, awxMeta(ctx));
+        },
+        {
+          onContention: () =>
+            awxError(
+              ctx,
+              409,
+              "concurrent_update_conflict",
+              `Concurrent update in progress for card '${cardIdCheck.value}'. Retry shortly.`,
+            ),
+        },
+      );
     }
 
     return awxError(ctx, 404, "not_found", `Unsupported Airwallex VCC endpoint: ${request.method} ${path}.`);

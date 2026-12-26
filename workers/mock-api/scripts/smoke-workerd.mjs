@@ -340,8 +340,182 @@ async function main() {
       );
     }
 
+    // Issue #1: Cross-origin browser request with Origin header keeps stable session (201 -> 200, not 404)
+    // and echoes Access-Control-Allow-Origin + Access-Control-Allow-Credentials: true.
+    const browserOrigin = "https://travelkit.dev";
+    const duffelOriginHeaders = {
+      Authorization: "Bearer duffel_test_tk_demo",
+      "Duffel-Version": "v2",
+      "Content-Type": "application/json",
+      Origin: browserOrigin,
+      "Sec-Fetch-Site": "same-site",
+      "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+      "CF-Connecting-IP": "203.0.113.55",
+    };
+    const dfSearchRes = await fetch(`${baseUrl}/duffel/air/offer_requests`, {
+      method: "POST",
+      headers: duffelOriginHeaders,
+      body: JSON.stringify({
+        data: {
+          slices: [{ origin: "IST", destination: "LHR", departure_date: checkin }],
+          passengers: [{ type: "adult" }],
+        },
+      }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (dfSearchRes.status !== 201) {
+      throw new Error(`Expected 201 from Origin Duffel search, got ${dfSearchRes.status}: ${await dfSearchRes.text()}`);
+    }
+    if (
+      dfSearchRes.headers.get("Access-Control-Allow-Origin") !== browserOrigin ||
+      dfSearchRes.headers.get("Access-Control-Allow-Credentials") !== "true"
+    ) {
+      throw new Error(
+        `Expected credentialed CORS headers for Origin=${browserOrigin}, got ACAO=${dfSearchRes.headers.get("Access-Control-Allow-Origin")} ACAC=${dfSearchRes.headers.get("Access-Control-Allow-Credentials")}`,
+      );
+    }
+    const dfSearchBody = await dfSearchRes.json();
+    const dfOffer = dfSearchBody?.data?.offers?.[1];
+    if (!dfOffer?.id) {
+      throw new Error(`Missing offer in Duffel search response: ${JSON.stringify(dfSearchBody)}`);
+    }
+    const dfReadRes = await fetch(`${baseUrl}/duffel/air/offers/${dfOffer.id}`, {
+      headers: duffelOriginHeaders,
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (dfReadRes.status !== 200) {
+      throw new Error(`Expected 200 reading Duffel offer with Origin header (not 404), got ${dfReadRes.status}: ${await dfReadRes.text()}`);
+    }
+
+    // Issue #3: 4 parallel Duffel orders with identical Idempotency-Key in real workerd DO -> 1 unique order ID,
+    // and 2 parallel cancellation confirms -> 1x 200 + 1x 409 (no double refund).
+    const dfOrderHeaders = {
+      Authorization: "Bearer duffel_test_tk_demo",
+      "Duffel-Version": "v2",
+      "Content-Type": "application/json",
+      "X-TravelKit-Session": "workerd-duffel-atomic",
+    };
+    const dfOrq2 = await (
+      await fetch(`${baseUrl}/duffel/air/offer_requests`, {
+        method: "POST",
+        headers: dfOrderHeaders,
+        body: JSON.stringify({
+          data: {
+            slices: [{ origin: "IST", destination: "LHR", departure_date: checkin }],
+            passengers: [{ type: "adult" }],
+          },
+        }),
+        signal: AbortSignal.timeout(10_000),
+      })
+    ).json();
+    const offer2 = dfOrq2.data.offers[1];
+    const orderPayload = JSON.stringify({
+      data: {
+        type: "instant",
+        selected_offers: [offer2.id],
+        passengers: [
+          {
+            id: offer2.passengers[0].id,
+            given_name: "Ada",
+            family_name: "Lovelace",
+            born_on: "1990-05-10",
+          },
+        ],
+        payments: [{ type: "balance", amount: offer2.total_amount, currency: offer2.total_currency }],
+      },
+    });
+    const parallelOrderResponses = await Promise.all(
+      Array.from({ length: 4 }, () =>
+        fetch(`${baseUrl}/duffel/air/orders`, {
+          method: "POST",
+          headers: { ...dfOrderHeaders, "Idempotency-Key": "workerd-4x-idem" },
+          body: orderPayload,
+          signal: AbortSignal.timeout(10_000),
+        }),
+      ),
+    );
+    for (const r of parallelOrderResponses) {
+      if (r.status !== 201) {
+        throw new Error(`Expected 201 from parallel Duffel order in workerd, got ${r.status}: ${await r.text()}`);
+      }
+    }
+    const parallelOrderBodies = await Promise.all(parallelOrderResponses.map((r) => r.json()));
+    const uniqueOrderIds = new Set(parallelOrderBodies.map((b) => b.data.id));
+    if (uniqueOrderIds.size !== 1) {
+      throw new Error(`Expected 1 unique Duffel order ID across 4 parallel requests in workerd, got ${uniqueOrderIds.size}: ${JSON.stringify([...uniqueOrderIds])}`);
+    }
+    const workerdOrderId = parallelOrderBodies[0].data.id;
+
+    const [cxlA, cxlB] = await Promise.all([
+      fetch(`${baseUrl}/duffel/air/order_cancellations`, {
+        method: "POST",
+        headers: dfOrderHeaders,
+        body: JSON.stringify({ data: { order_id: workerdOrderId } }),
+        signal: AbortSignal.timeout(10_000),
+      }).then((r) => r.json()),
+      fetch(`${baseUrl}/duffel/air/order_cancellations`, {
+        method: "POST",
+        headers: dfOrderHeaders,
+        body: JSON.stringify({ data: { order_id: workerdOrderId } }),
+        signal: AbortSignal.timeout(10_000),
+      }).then((r) => r.json()),
+    ]);
+    const parallelCancelConfirms = await Promise.all([
+      fetch(`${baseUrl}/duffel/air/order_cancellations/${cxlA.data.id}/actions/confirm`, {
+        method: "POST",
+        headers: dfOrderHeaders,
+        signal: AbortSignal.timeout(10_000),
+      }),
+      fetch(`${baseUrl}/duffel/air/order_cancellations/${cxlB.data.id}/actions/confirm`, {
+        method: "POST",
+        headers: dfOrderHeaders,
+        signal: AbortSignal.timeout(10_000),
+      }),
+    ]);
+    const okCancels = parallelCancelConfirms.filter((r) => r.status === 200).length;
+    const conflictCancels = parallelCancelConfirms.filter((r) => r.status === 409).length;
+    if (okCancels !== 1 || conflictCancels !== 1) {
+      throw new Error(`Expected 1x 200 and 1x 409 for parallel Duffel cancels in workerd, got 200=${okCancels}, 409=${conflictCancels}`);
+    }
+
+    // Issue #4: 10 parallel OCTO bookings in real workerd DO -> all 10 webhook events recorded!
+    const octoWhHeaders = {
+      Authorization: "Bearer tk_octo_demo_token",
+      "Content-Type": "application/json",
+      "X-TravelKit-Session": "workerd-10-webhooks",
+    };
+    const tenOctoRes = await Promise.all(
+      Array.from({ length: 10 }, (_, i) =>
+        fetch(`${baseUrl}/octo/bookings`, {
+          method: "POST",
+          headers: octoWhHeaders,
+          body: JSON.stringify({
+            productId: "prod_tk_bosphorus_cruise",
+            optionId: "opt_standard",
+            availabilityId: `${checkin}T10:00:00Z`,
+            unitItems: [{ unitId: "unit_adult" }],
+            resellerReference: `workerd-wh-${i + 1}`,
+          }),
+          signal: AbortSignal.timeout(10_000),
+        }),
+      ),
+    );
+    for (const r of tenOctoRes) {
+      if (r.status !== 200) {
+        throw new Error(`Expected 200 from parallel OCTO booking in workerd, got ${r.status}: ${await r.text()}`);
+      }
+    }
+    const workerdWhRes = await fetch(`${baseUrl}/_control/webhooks?provider=octo`, {
+      headers: octoWhHeaders,
+      signal: AbortSignal.timeout(10_000),
+    });
+    const workerdWh = await workerdWhRes.json();
+    if (workerdWh.count !== 10) {
+      throw new Error(`Expected all 10 parallel webhooks recorded in workerd DO, got ${workerdWh.count}`);
+    }
+
     process.stdout.write(
-      `workerd smoke test passed on ${baseUrl}: /health OK, signed anon cookie (${sessionHeader}) + DO roundtrip + stateless IP HMAC (${statelessSessionHeader}) OK.\n`,
+      `workerd smoke test passed on ${baseUrl}: /health OK, signed anon cookie (${sessionHeader}) + DO roundtrip + Origin CORS + 4x atomic Duffel orders + parallel cancel guard + 10x parallel webhooks + stateless IP HMAC (${statelessSessionHeader}) OK.\n`,
     );
   } finally {
     await terminateProcessTree(child);

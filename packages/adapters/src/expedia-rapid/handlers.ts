@@ -26,6 +26,7 @@ import {
   timingSafeEqual,
   todayIsoUtc,
   validateStorageKeyPart,
+  withSessionLock,
   type MockControlHeaders,
   type RateLimitState,
   type SessionStore,
@@ -1334,61 +1335,76 @@ async function handleCancelItinerary(
     );
   }
 
-  const itinerary = await ctx.store.get<StoredItinerary>(
+  return withSessionLock(
+    ctx.store,
     ctx.sessionId,
-    `itinerary:${itineraryId}`,
+    `er_cxl_lk:${itineraryId}`,
+    async () => {
+      const itinerary = await ctx.store.get<StoredItinerary>(
+        ctx.sessionId,
+        `itinerary:${itineraryId}`,
+      );
+      if (!itinerary) {
+        return notFoundError(`Itinerary '${itineraryId}' was not found in this session.`, responseMeta(ctx));
+      }
+      if (!timingSafeEqual(itinerary.retrieve_token, token)) {
+        return unauthorizedError(
+          "Invalid itinerary cancellation token.",
+          "itinerary-token-mismatch",
+          responseMeta(ctx),
+        );
+      }
+
+      if (roomConfirmationId) {
+        const room = itinerary.rooms.find((r) => r.confirmation_id === roomConfirmationId);
+        if (!room) {
+          return notFoundError(
+            `Room confirmation '${roomConfirmationId}' was not found on itinerary '${itineraryId}'.`,
+            responseMeta(ctx),
+          );
+        }
+        if (room.status === "canceled") {
+          return conflictError(
+            "already_canceled",
+            `Room '${roomConfirmationId}' is already canceled.`,
+            responseMeta(ctx),
+          );
+        }
+        room.status = "canceled";
+      } else {
+        const anyActive = itinerary.rooms.some((r) => r.status === "booked");
+        if (!anyActive) {
+          return conflictError(
+            "already_canceled",
+            `Itinerary '${itineraryId}' has already been canceled.`,
+            responseMeta(ctx),
+          );
+        }
+        for (const room of itinerary.rooms) {
+          room.status = "canceled";
+        }
+      }
+
+      await ctx.store.set(ctx.sessionId, `itinerary:${itineraryId}`, itinerary, ITINERARY_TTL_SECONDS);
+      await recordSessionWebhookEvent(ctx.store, ctx.sessionId, {
+        provider: "expedia-rapid",
+        eventType: "itinerary.hotel.cancel",
+        resourceId: itineraryId,
+        nowMs: ctx.nowMs,
+        fallbackSessionId: ctx.control.sessionId ? null : "default",
+      });
+
+      return jsonResponse(null, { ...responseMeta(ctx), status: 204 });
+    },
+    {
+      onContention: () =>
+        conflictError(
+          "cancellation_in_progress",
+          `Concurrent cancellation in progress for itinerary '${itineraryId}'.`,
+          responseMeta(ctx),
+        ),
+    },
   );
-  if (!itinerary) {
-    return notFoundError(`Itinerary '${itineraryId}' was not found in this session.`, responseMeta(ctx));
-  }
-  if (!timingSafeEqual(itinerary.retrieve_token, token)) {
-    return unauthorizedError(
-      "Invalid itinerary cancellation token.",
-      "itinerary-token-mismatch",
-      responseMeta(ctx),
-    );
-  }
-
-  if (roomConfirmationId) {
-    const room = itinerary.rooms.find((r) => r.confirmation_id === roomConfirmationId);
-    if (!room) {
-      return notFoundError(
-        `Room confirmation '${roomConfirmationId}' was not found on itinerary '${itineraryId}'.`,
-        responseMeta(ctx),
-      );
-    }
-    if (room.status === "canceled") {
-      return conflictError(
-        "already_canceled",
-        `Room '${roomConfirmationId}' is already canceled.`,
-        responseMeta(ctx),
-      );
-    }
-    room.status = "canceled";
-  } else {
-    const anyActive = itinerary.rooms.some((r) => r.status === "booked");
-    if (!anyActive) {
-      return conflictError(
-        "already_canceled",
-        `Itinerary '${itineraryId}' has already been canceled.`,
-        responseMeta(ctx),
-      );
-    }
-    for (const room of itinerary.rooms) {
-      room.status = "canceled";
-    }
-  }
-
-  await ctx.store.set(ctx.sessionId, `itinerary:${itineraryId}`, itinerary, ITINERARY_TTL_SECONDS);
-  await recordSessionWebhookEvent(ctx.store, ctx.sessionId, {
-    provider: "expedia-rapid",
-    eventType: "itinerary.hotel.cancel",
-    resourceId: itineraryId,
-    nowMs: ctx.nowMs,
-    fallbackSessionId: ctx.control.sessionId ? null : "default",
-  });
-
-  return jsonResponse(null, { ...responseMeta(ctx), status: 204 });
 }
 
 export function createExpediaRapidHandler(options: ExpediaRapidAdapterOptions) {
