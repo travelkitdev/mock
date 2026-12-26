@@ -32,6 +32,18 @@ const res = await mockFetch("https://mock.travelkit.dev/duffel/air/offer_request
 });
 ```
 
+## Apaleo cancellation fee fixture
+
+Request offers with `propertyId=TKCF` for two or more nights, then book the returned
+rate plan (e.g. `TKCF-FLEX-BB`). Cancel the reservation with
+`PUT /booking/v1/reservation-actions/{id}/cancel` and read `GET /finance/v1/folios/{folioId}`.
+The closed folio retains the original accommodation charge, reverses it with an
+`Adjustment`, and adds a one-night `CancellationFee`. The balance is zero. For
+three nights the synthetic charges are EUR 455.40, −455.40 and 151.80 respectively.
+
+Single-night stays and other properties use the standard cancellation behavior.
+This fixture models a reconciliation scenario for offline tests.
+
 ## Links
 
 - Interactive playgrounds & docs: [travelkit.dev/mock](https://travelkit.dev/mock)

@@ -249,7 +249,11 @@ test("Apaleo PMS API full OAuth2 client_credentials -> Offers -> Booking -> Rese
   const folioAfter = await handler(
     new Request(`${BASE}/finance/v1/folios/${reservation.folioId}`, { headers: authHeaders }),
   );
-  assert.equal((await folioAfter.json()).status, "Closed");
+  const closed = await folioAfter.json();
+  assert.equal(closed.status, "Closed");
+  assert.deepEqual(closed.balance, { amount: 0, currency: "EUR" });
+  assert.equal(closed.charges.length, 1);
+  assert.deepEqual(closed.charges[0].amount, reservation.totalGrossAmount);
 });
 
 test("createMockFetch helper works offline for all 9 providers", async () => {
@@ -258,4 +262,67 @@ test("createMockFetch helper works offline for all 9 providers", async () => {
     headers: { "X-Access-Token": GYG_DEMO_TOKEN },
   });
   assert.equal(r.status, 200);
+});
+
+test("Apaleo advertises the cancellation fee fixture in endpoint discovery", async () => {
+  const mockFetch = createMockFetch("apaleo", { now: () => FIXED_NOW_MS });
+  const doc = await (await mockFetch("https://mock.travelkit.dev/apaleo/_endpoints")).json();
+  const fixture = doc.magicFixtures.find(({ trigger }) => trigger.includes("TKCF"));
+  assert.match(fixture?.behavior, /one night/i);
+});
+
+test("Apaleo TKCF reverses accommodation and retains one night only for multi-night stays", async () => {
+  const mockFetch = createMockFetch("apaleo", { now: () => FIXED_NOW_MS });
+  const request = (path, init = {}) =>
+    mockFetch(`https://mock.travelkit.dev/apaleo${path}`, {
+      headers: { "X-TravelKit-Auth-Mode": "permissive", "Content-Type": "application/json" },
+      ...init,
+    });
+
+  for (const [departure, nights] of [["2027-06-13", 3], ["2027-06-11", 1]]) {
+    const arrival = "2027-06-10";
+    const offers = await request(`/booking/v1/offers?propertyId=TKCF&arrival=${arrival}&departure=${departure}`);
+    const ratePlanId = (await offers.json()).offers[0].ratePlan.id;
+    const booking = await request("/booking/v1/bookings", {
+      method: "POST",
+      body: JSON.stringify({
+        booker: { lastName: `Guest${nights}` },
+        reservations: [{ arrival, departure, ratePlanId }],
+      }),
+    });
+    assert.equal(booking.status, 201);
+    const id = (await booking.json()).reservationIds[0].id;
+    const reservation = await (await request(`/booking/v1/reservations/${id}`)).json();
+    const folioPath = `/finance/v1/folios/${reservation.folioId}`;
+    const before = await (await request(folioPath)).json();
+    assert.equal(before.status, "Open");
+    assert.equal(before.charges.length, 1);
+    assert.deepEqual(before.charges[0].amount, reservation.totalGrossAmount);
+
+    const cancel = () => request(`/booking/v1/reservation-actions/${id}/cancel`, { method: "PUT" });
+    const canceled = await cancel();
+    assert.equal(canceled.status, 204);
+    assert.equal(canceled.headers.get("X-TravelKit-Scenario-Applied"), nights > 1 ? "magic:partial-cancellation" : null);
+    const after = await (await request(`/booking/v1/reservations/${id}`)).json();
+    assert.equal(after.status, "Canceled");
+    assert.deepEqual(after.totalGrossAmount, reservation.totalGrossAmount);
+    const result = await request(folioPath);
+    const folio = await result.json();
+    assert.equal(folio.status, "Closed");
+    assert.deepEqual(folio.balance, { amount: 0, currency: "EUR" });
+    assert.deepEqual(folio.charges[0], before.charges[0]);
+    if (nights === 1) {
+      assert.deepEqual(folio.charges, before.charges);
+      assert.equal(result.headers.get("X-TravelKit-Scenario-Applied"), null);
+      continue;
+    }
+    assert.equal(result.headers.get("X-TravelKit-Scenario-Applied"), "magic:partial-cancellation");
+    assert.deepEqual(folio.charges.map(({ serviceType, amount }) => [serviceType, amount]), [
+      ["Accommodation", { amount: 455.4, currency: "EUR" }],
+      ["Adjustment", { amount: -455.4, currency: "EUR" }],
+      ["CancellationFee", { amount: 151.8, currency: "EUR" }],
+    ]);
+    assert.equal((await cancel()).status, 409);
+    assert.deepEqual(await (await request(folioPath)).json(), folio);
+  }
 });

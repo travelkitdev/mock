@@ -633,6 +633,10 @@ export const PROVIDER_DISCOVERY_SPECS: readonly ProviderDiscoverySpec[] = [
       { trigger: "propertyId=TKEM", behavior: "200 OK with empty offers: []" },
       { trigger: "propertyId=TKPC", behavior: "+12% adjusted offer total" },
       { trigger: "ratePlanId prefix TKSO", behavior: "422 Sold Out on booking" },
+      {
+        trigger: "propertyId=TKCF (book the returned rate plan for at least two nights)",
+        behavior: "Cancellation reverses the room charge and retains one night as a fee on the closed folio.",
+      },
       { trigger: "booker.email=decline@mock.travelkit.dev", behavior: "402 Payment Failed" },
     ],
     coverageAndLimitations: [
