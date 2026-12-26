@@ -1,6 +1,6 @@
 {
   "name": "@travelkit/mock-cli",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Unofficial zero third-party dependency local HTTP mock server CLI (`npx @travelkit/mock-cli`) running all 9 TravelKit independent contract-shaped travel API sandboxes offline for local dev & CI. Not affiliated with simulated providers.",
   "license": "MIT",
   "homepage": "https://travelkit.dev/mock",

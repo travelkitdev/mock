@@ -121,7 +121,7 @@ jobs:
             await verifyWithRetry("/health", async () => {
               const healthRes = await getOk(`${ORIGIN}/health`);
               const health = await healthRes.json();
-              if (health?.status !== "ok" || !Array.isArray(health?.providers) || health.providers.length !== 9) {
+              if (health?.status !== "ok" || !Array.isArray(health?.providers) || health.providers.length !== 13) {
                 throw new Error(`Unexpected /health payload: ${JSON.stringify(health)}`);
               }
             });

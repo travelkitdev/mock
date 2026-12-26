@@ -503,9 +503,23 @@ export function createApaleoHandler(options: ApaleoAdapterOptions) {
 
       const nights = Math.max(1, diffNights(r0.arrival.slice(0, 10), r0.departure.slice(0, 10)) ?? 1);
       const propId = r0.ratePlanId.split("-")[0] || "MUC";
-      const rng = createPrng(hashStringToSeed(`${sessionId}:${r0.ratePlanId}:${body.booker.lastName}`));
-      const bookingId = `TK${randomDigits(rng, 6)}`;
-      const resId = `${bookingId}-1`;
+      const seqKey = `ap_seq:${sessionId}`;
+      let seq = ((await ctx.store.get<number>(sessionId, seqKey)) ?? 0) + 1;
+      let bookingId = "";
+      let resId = "";
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const rng = createPrng(
+          hashStringToSeed(
+            `${sessionId}:${r0.ratePlanId}:${body.booker.lastName}:${r0.arrival}:${r0.departure}:${seq}`,
+          ),
+        );
+        bookingId = `TK${randomDigits(rng, 6)}`;
+        resId = `${bookingId}-1`;
+        const clash = await ctx.store.get<StoredApaleoReservation>(sessionId, `ap_res:${resId}`);
+        if (!clash) break;
+        seq += 1;
+      }
+      await ctx.store.set(sessionId, seqKey, seq, RESERVATION_TTL_SECONDS);
       const folioId = `${resId}-1`;
       const amount = roomAmount(nights);
 

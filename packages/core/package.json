@@ -1,6 +1,6 @@
 {
   "name": "@travelkit/mock-core",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Zero-dependency travel-aware mock primitives: seeded PRNG, integer minor-unit pricing, signed tokens, session stores, and TravelKit reference datasets.",
   "license": "(MIT AND CC-BY-4.0)",
   "homepage": "https://travelkit.dev/mock",

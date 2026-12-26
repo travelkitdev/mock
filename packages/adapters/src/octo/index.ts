@@ -52,7 +52,7 @@ interface StoredOctoBooking {
   testMode: true;
   resellerReference: string | null;
   supplierReference: string;
-  status: "ON_HOLD" | "CONFIRMED" | "CANCELLED";
+  status: "ON_HOLD" | "CONFIRMED" | "CANCELLED" | "EXPIRED";
   utcCreatedAt: string;
   utcUpdatedAt: string;
   utcExpiresAt: string | null;
@@ -356,12 +356,8 @@ export function createOctoHandler(options: OctoAdapterOptions) {
       }
       const isSoldOut = productId === "prod_tk_soldout" || control.scenario === "sold-out";
       const product = DEMO_PRODUCTS.find((p) => p.id === productId) ?? DEMO_PRODUCTS[0];
-      const baseRetail = product.options[0].units[0].retailMinor;
-      const baseNet = product.options[0].units[0].netMinor;
-      const retail =
-        productId === "prod_tk_pricechange" || control.scenario === "price-changed"
-          ? applyPercentMinor(baseRetail, 12)
-          : baseRetail;
+      const option = product.options.find((o) => o.id === optionId) ?? product.options[0];
+      const applyPriceChange = productId === "prod_tk_pricechange" || control.scenario === "price-changed";
 
       const slots = ["10:00:00", "17:30:00"].map((time) => ({
         id: `${localDateStart}T${time}Z`,
@@ -373,12 +369,21 @@ export function createOctoHandler(options: OctoAdapterOptions) {
         vacancies: isSoldOut ? 0 : 14,
         capacity: 20,
         productId,
-        optionId,
+        optionId: option.id,
         ...(ctx.pricingCapability
           ? {
-              unitPricing: [
-                { unitId: "unit_adult", original: retail, retail, net: baseNet, currency, currencyPrecision: 2 },
-              ],
+              unitPricing: option.units.map((u) => {
+                const retail = applyPriceChange ? applyPercentMinor(u.retailMinor, 12) : u.retailMinor;
+                const net = applyPriceChange ? applyPercentMinor(u.netMinor, 12) : u.netMinor;
+                return {
+                  unitId: u.id,
+                  original: retail,
+                  retail,
+                  net,
+                  currency,
+                  currencyPrecision: 2,
+                };
+              }),
             }
           : {}),
       }));
@@ -427,12 +432,16 @@ export function createOctoHandler(options: OctoAdapterOptions) {
       const rng = createPrng(hashStringToSeed(`${sessionId}:${b.productId}:${b.availabilityId}:${nowMs}`));
       const uuid = randomTokenId("octo", 8);
       const supplierRef = `OCTO-${randomDigits(rng, 6)}`;
-      const unitPrice =
-        b.productId === "prod_tk_pricechange" || control.scenario === "price-changed"
-          ? applyPercentMinor(3900, 12)
-          : 3900;
-      const totalRetail = unitPrice * b.unitItems.length;
-      const totalNet = Math.round(totalRetail * 0.75);
+      const product = DEMO_PRODUCTS.find((p) => p.id === b.productId) ?? DEMO_PRODUCTS[0];
+      const option = product.options.find((o) => o.id === b.optionId) ?? product.options[0];
+      const applyPriceChange = b.productId === "prod_tk_pricechange" || control.scenario === "price-changed";
+      let totalRetail = 0;
+      let totalNet = 0;
+      for (const item of b.unitItems) {
+        const unit = option.units.find((u) => u.id === item.unitId) ?? option.units[0];
+        totalRetail += applyPriceChange ? applyPercentMinor(unit.retailMinor, 12) : unit.retailMinor;
+        totalNet += applyPriceChange ? applyPercentMinor(unit.netMinor, 12) : unit.netMinor;
+      }
       const nowIso = new Date(nowMs).toISOString();
       const expiresIso = new Date(nowMs + 15 * 60 * 1000).toISOString();
 
@@ -499,6 +508,23 @@ export function createOctoHandler(options: OctoAdapterOptions) {
         return octoError(ctx, 409, "BOOKING_ALREADY_CANCELLED", `Booking '${uuid}' is cancelled and cannot be confirmed.`);
       }
       if (
+        booking.status === "EXPIRED" ||
+        (booking.status === "ON_HOLD" &&
+          booking.utcExpiresAt !== null &&
+          Date.parse(booking.utcExpiresAt) <= nowMs)
+      ) {
+        booking.status = "EXPIRED";
+        booking.utcUpdatedAt = new Date(nowMs).toISOString();
+        booking.unitItems = booking.unitItems.map((u) => ({ ...u, status: "EXPIRED" }));
+        await ctx.store.set(sessionId, `octo_bk:${uuid}`, booking, BOOKING_TTL_SECONDS);
+        return octoError(
+          ctx,
+          409,
+          "BOOKING_EXPIRED",
+          `Booking '${uuid}' hold expired at ${booking.utcExpiresAt ?? "unknown"} and cannot be confirmed.`,
+        );
+      }
+      if (
         control.scenario === "payment-failed" ||
         parsedBody.data.contact?.emailAddress?.toLowerCase() === "decline@mock.travelkit.dev"
       ) {
@@ -559,6 +585,16 @@ export function createOctoHandler(options: OctoAdapterOptions) {
 
       const booking = await ctx.store.get<StoredOctoBooking>(sessionId, `octo_bk:${uuid}`);
       if (!booking) return octoError(ctx, 404, "INVALID_BOOKING_UUID", `Booking '${uuid}' not found.`);
+      if (
+        booking.status === "ON_HOLD" &&
+        booking.utcExpiresAt !== null &&
+        Date.parse(booking.utcExpiresAt) <= nowMs
+      ) {
+        booking.status = "EXPIRED";
+        booking.utcUpdatedAt = new Date(nowMs).toISOString();
+        booking.unitItems = booking.unitItems.map((u) => ({ ...u, status: "EXPIRED" }));
+        await ctx.store.set(sessionId, `octo_bk:${uuid}`, booking, BOOKING_TTL_SECONDS);
+      }
       return jsonResponse(booking, octoMeta(ctx));
     }
 

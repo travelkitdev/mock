@@ -352,6 +352,48 @@ export function createRateHawkHandler(options: RateHawkAdapterOptions) {
     }
 
     // 3. POST /hotel/prebook
+    const resolveHashQuote = (rawHash: string, forcePriceChange: boolean) => {
+      const stripped = rawHash.startsWith("p-") ? rawHash.slice(2) : rawHash;
+      let hotelId = "tk_etg_bosphorus_grand";
+      let roomName = "Superior Double Room";
+      let nightlyUsd = 140;
+      let nights = 2;
+      let currency = "EUR";
+
+      const m = /^h-tk-(.+)-(\d+)-([A-Z]{3})$/.exec(stripped);
+      if (m) {
+        const rawHotel = m[1]!;
+        nights = Math.max(1, Number(m[2]));
+        currency = m[3]!;
+        if (rawHotel === "bosphorus") {
+          hotelId = "tk_etg_bosphorus_grand";
+          roomName = "Superior Double Room";
+          nightlyUsd = 140;
+        } else if (rawHotel === "galata" || rawHotel === "tk_etg_galata_boutique") {
+          hotelId = "tk_etg_galata_boutique";
+          roomName = "Standard Queen Room";
+          nightlyUsd = 110;
+        } else {
+          hotelId = rawHotel;
+          roomName = rawHotel.includes("galata")
+            ? "Standard Queen Room (Free Cancellation)"
+            : "Superior Double Room (Free Cancellation)";
+          nightlyUsd = rawHotel.includes("galata") ? 110 : 140;
+        }
+      }
+
+      const priceChanged = forcePriceChange || rawHash.includes("price_changed");
+      const baseMinor = usdToMinorUnits(nightlyUsd * nights, currency);
+      const finalMinor = priceChanged ? applyPercentMinor(baseMinor, 12) : baseMinor;
+      return {
+        hotelId,
+        roomName,
+        currency,
+        amount: formatMinorUnits(finalMinor, currency),
+        priceChanged,
+      };
+    };
+
     if (path === "/hotel/prebook") {
       if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS");
       const parsedBody = await readLimitedJsonBody<{
@@ -367,36 +409,41 @@ export function createRateHawkHandler(options: RateHawkAdapterOptions) {
           scenarioApplied: control.scenario ?? "magic:sold-out",
         });
       }
-      const priceChanged = hash.includes("price_changed") || control.scenario === "price-changed";
-      const baseMinor = usdToMinorUnits(280, "EUR");
-      const finalMinor = priceChanged ? applyPercentMinor(baseMinor, 12) : baseMinor;
-      const amount = formatMinorUnits(finalMinor, "EUR");
+      const quote = resolveHashQuote(hash, control.scenario === "price-changed");
       const prebookHash = hash.startsWith("p-") ? hash : `p-${hash}`;
+      await ctx.store.set(
+        sessionId,
+        `rh_pb:${prebookHash}`,
+        { hotelId: quote.hotelId, roomName: quote.roomName, amount: quote.amount, currency: quote.currency },
+        ORDER_TTL_SECONDS,
+      );
 
       return jsonResponse(
         {
           data: {
             hotels: [
               {
-                id: "tk_etg_bosphorus_grand",
+                id: quote.hotelId,
                 rates: [
                   {
                     book_hash: prebookHash,
-                    room_name: "Superior Double Room",
+                    room_name: quote.roomName,
                     payment_options: {
-                      payment_types: [{ amount, show_amount: amount, currency_code: "EUR", type: "deposit" }],
+                      payment_types: [
+                        { amount: quote.amount, show_amount: quote.amount, currency_code: quote.currency, type: "deposit" },
+                      ],
                     },
                   },
                 ],
               },
             ],
-            changes: { price_changed: priceChanged },
+            changes: { price_changed: quote.priceChanged },
           },
           debug: null,
           status: "ok",
           error: null,
         },
-        rhMeta(ctx, priceChanged ? (control.scenario ?? "magic:price-changed") : null),
+        rhMeta(ctx, quote.priceChanged ? (control.scenario ?? "magic:price-changed") : null),
       );
     }
 
@@ -436,6 +483,14 @@ export function createRateHawkHandler(options: RateHawkAdapterOptions) {
         );
       }
 
+      const storedPrebook = await ctx.store.get<{
+        hotelId: string;
+        roomName: string;
+        amount: string;
+        currency: string;
+      }>(sessionId, `rh_pb:${b.book_hash}`);
+      const quote = storedPrebook ?? resolveHashQuote(b.book_hash, false);
+
       const rng = createPrng(hashStringToSeed(`${sessionId}:${b.partner_order_id}:${b.book_hash}`));
       const orderId = Number(randomDigits(rng, 8));
       const itemId = orderId + 1;
@@ -444,10 +499,10 @@ export function createRateHawkHandler(options: RateHawkAdapterOptions) {
         item_id: itemId,
         partner_order_id: b.partner_order_id,
         book_hash: b.book_hash,
-        hotel_id: "tk_etg_bosphorus_grand",
+        hotel_id: quote.hotelId,
         status: "form",
-        amount: "280.00",
-        currency_code: "EUR",
+        amount: quote.amount,
+        currency_code: quote.currency,
         created_at: new Date(nowMs).toISOString(),
       };
       await ctx.store.set(sessionId, `rh_ord:${b.partner_order_id}`, order, ORDER_TTL_SECONDS);
@@ -486,6 +541,14 @@ export function createRateHawkHandler(options: RateHawkAdapterOptions) {
 
       const order = await ctx.store.get<StoredEtgOrder>(sessionId, `rh_ord:${partnerOrderId}`);
       if (!order) return rhError(ctx, 404, "order_not_found", `Order '${partnerOrderId}' not found. Call /hotel/order/booking/form first.`);
+      if (order.status === "cancelled") {
+        return rhError(
+          ctx,
+          409,
+          "order_already_cancelled",
+          `Order '${partnerOrderId}' is cancelled and cannot be confirmed.`,
+        );
+      }
       if (
         control.scenario === "payment-failed" ||
         parsedBody.data.user?.email?.toLowerCase() === "decline@mock.travelkit.dev"

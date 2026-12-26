@@ -321,3 +321,167 @@ test("Airalo Partner eSIM v2 mock: OAuth2 -> packages -> order -> instructions -
   assert.equal(usageAfter.data.total, 1024 + 5120);
   assert.equal(usageAfter.data.status, "ACTIVE");
 });
+
+test("OCTO preserves €54 Colosseum product pricing and rejects confirming an expired hold", async () => {
+  let clockMs = FIXED_NOW;
+  const handler = createUnifiedMockHandler({ now: () => clockMs });
+  const headers = {
+    Authorization: `Bearer ${OCTO_DEMO_TOKEN}`,
+    "Octo-Capabilities": "octo/pricing",
+    "X-TravelKit-Session": "octo-price-expire-1",
+    "Content-Type": "application/json",
+  };
+
+  const holdRes = await handler(
+    new Request("https://mock.travelkit.dev/octo/bookings", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        productId: "prod_tk_colosseum_guided",
+        optionId: "opt_morning",
+        availabilityId: "2027-06-15T10:00:00Z",
+        unitItems: [{ unitId: "unit_adult" }, { unitId: "unit_child" }],
+      }),
+    }),
+  );
+  assert.equal(holdRes.status, 200);
+  const held = await holdRes.json();
+  // Adult 5400 + Child 3200 = 8600 retail, 4050 + 2400 = 6450 net
+  assert.equal(held.pricing.retail, 8600);
+  assert.equal(held.pricing.net, 6450);
+
+  // Advance clock 16 minutes past the 15-minute hold expiry
+  clockMs += 16 * 60 * 1000;
+  const expiredConfirm = await handler(
+    new Request(`https://mock.travelkit.dev/octo/bookings/${held.uuid}/confirm`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ contact: { fullName: "Ada", emailAddress: "ada@example.test" } }),
+    }),
+  );
+  assert.equal(expiredConfirm.status, 409);
+  assert.equal((await expiredConfirm.json()).error, "BOOKING_EXPIRED");
+});
+
+test("RateHawk preserves Galata hotel & price through prebook/form and blocks re-confirming cancelled orders", async () => {
+  const handler = createUnifiedMockHandler({ now: () => FIXED_NOW });
+  const basic = `Basic ${btoa(`${RATEHAWK_DEMO_KEY_ID}:${RATEHAWK_DEMO_API_KEY}`)}`;
+  const headers = {
+    Authorization: basic,
+    "X-TravelKit-Session": "rh-regression-1",
+    "Content-Type": "application/json",
+  };
+
+  const serp = await (
+    await handler(
+      new Request("https://mock.travelkit.dev/ratehawk/search/serp/region", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ checkin: "2027-06-10", checkout: "2027-06-13", region_id: 2395, currency: "USD" }),
+      }),
+    )
+  ).json();
+  const galata = serp.data.hotels[1];
+  assert.equal(galata.id, "tk_etg_galata_boutique");
+  const expectedAmount = galata.rates[0].payment_options.payment_types[0].amount;
+
+  const prebook = await (
+    await handler(
+      new Request("https://mock.travelkit.dev/ratehawk/hotel/prebook", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ hash: galata.rates[0].book_hash }),
+      }),
+    )
+  ).json();
+  assert.equal(prebook.data.hotels[0].id, "tk_etg_galata_boutique");
+  assert.equal(prebook.data.hotels[0].rates[0].payment_options.payment_types[0].amount, expectedAmount);
+  assert.equal(prebook.data.hotels[0].rates[0].payment_options.payment_types[0].currency_code, "USD");
+
+  const form = await (
+    await handler(
+      new Request("https://mock.travelkit.dev/ratehawk/hotel/order/booking/form", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          partner_order_id: "etg-galata-1",
+          book_hash: prebook.data.hotels[0].rates[0].book_hash,
+        }),
+      }),
+    )
+  ).json();
+  assert.equal(form.data.payment_types[0].amount, expectedAmount);
+  assert.equal(form.data.payment_types[0].currency_code, "USD");
+
+  const finish1 = await handler(
+    new Request("https://mock.travelkit.dev/ratehawk/hotel/order/booking/finish", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ partner: { partner_order_id: "etg-galata-1" }, user: { email: "ada@example.test" } }),
+    }),
+  );
+  assert.equal(finish1.status, 200);
+
+  const cancel = await (
+    await handler(
+      new Request("https://mock.travelkit.dev/ratehawk/hotel/order/cancel", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ partner_order_id: "etg-galata-1" }),
+      }),
+    )
+  ).json();
+  assert.equal(cancel.data.amount_refunded.amount, expectedAmount);
+  assert.equal(cancel.data.amount_refunded.currency_code, "USD");
+
+  // Re-confirming a cancelled order must fail with 409
+  const finishAfterCancel = await handler(
+    new Request("https://mock.travelkit.dev/ratehawk/hotel/order/booking/finish", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ partner: { partner_order_id: "etg-galata-1" }, user: { email: "ada@example.test" } }),
+    }),
+  );
+  assert.equal(finishAfterCancel.status, 409);
+  assert.equal((await finishAfterCancel.json()).error, "order_already_cancelled");
+});
+
+test("Apaleo creates distinct reservations for sequential bookings in the same session without overwriting", async () => {
+  const handler = createUnifiedMockHandler({ now: () => FIXED_NOW });
+  const headers = {
+    "X-TravelKit-Auth-Mode": "permissive",
+    "X-TravelKit-Session": "apaleo-multi-1",
+    "Content-Type": "application/json",
+  };
+  const body = JSON.stringify({
+    booker: { lastName: "Lovelace" },
+    reservations: [{ arrival: "2027-06-10", departure: "2027-06-13", ratePlanId: "TKCF-FLEX-BB" }],
+  });
+
+  const first = await (
+    await handler(new Request("https://mock.travelkit.dev/apaleo/booking/v1/bookings", { method: "POST", headers, body }))
+  ).json();
+  const second = await (
+    await handler(new Request("https://mock.travelkit.dev/apaleo/booking/v1/bookings", { method: "POST", headers, body }))
+  ).json();
+
+  assert.notEqual(first.reservationIds[0].id, second.reservationIds[0].id);
+
+  // Cancel only the first; the second must remain Confirmed
+  const cancelFirst = await handler(
+    new Request(`https://mock.travelkit.dev/apaleo/booking/v1/reservation-actions/${first.reservationIds[0].id}/cancel`, {
+      method: "PUT",
+      headers,
+    }),
+  );
+  assert.equal(cancelFirst.status, 204);
+
+  const firstAfter = await (
+    await handler(new Request(`https://mock.travelkit.dev/apaleo/booking/v1/reservations/${first.reservationIds[0].id}`, { headers }))
+  ).json();
+  const secondAfter = await (
+    await handler(new Request(`https://mock.travelkit.dev/apaleo/booking/v1/reservations/${second.reservationIds[0].id}`, { headers }))
+  ).json();
+  assert.equal(firstAfter.status, "Canceled");
+  assert.equal(secondAfter.status, "Confirmed");
+});
