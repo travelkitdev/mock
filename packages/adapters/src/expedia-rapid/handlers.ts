@@ -22,6 +22,7 @@ import {
   readLimitedJsonBody,
   resolveVirtualNowMs,
   safeDecodePathSegment,
+  setManyEntries,
   sha256Hex,
   sleepMs,
   timingSafeEqual,
@@ -32,6 +33,7 @@ import {
   type MockControlHeaders,
   type RateLimitState,
   type SessionStore,
+  type SessionStoreEntry,
 } from "@travelkit/mock-core";
 import { recordSessionWebhookEvent } from "../webhooks/index.js";
 import { verifyExpediaRapidAuth } from "./auth.js";
@@ -604,6 +606,7 @@ async function handleAvailability(ctx: RequestCtx): Promise<Response> {
 
   const seed = ctx.control.seed ?? hashStringToSeed(`${ctx.sessionId}:${checkin}:${checkout}:${currency}`);
   const results: unknown[] = [];
+  const pendingQuotes: SessionStoreEntry<StoredPriceCheckQuote>[] = [];
 
   for (const prop of resolvedProps) {
     if (prop.magicBehavior === "empty-result") continue;
@@ -703,7 +706,11 @@ async function handleAvailability(ctx: RequestCtx): Promise<Response> {
           expiresAtMs: ctx.nowMs + QUOTE_TTL_SECONDS * 1000,
         };
 
-        await ctx.store.set(ctx.sessionId, `quote:${quoteToken}`, quote, QUOTE_TTL_SECONDS);
+        pendingQuotes.push({
+          key: `quote:${quoteToken}`,
+          value: quote,
+          ttlSeconds: QUOTE_TTL_SECONDS,
+        });
 
         const priceCheckHref = `/v3/properties/${prop.propertyId}/rooms/${room.id}/rates/${plan.id}?token=${encodeURIComponent(quoteToken)}`;
 
@@ -755,6 +762,8 @@ async function handleAvailability(ctx: RequestCtx): Promise<Response> {
       rooms: roomEntries,
     });
   }
+
+  await setManyEntries(ctx.store, ctx.sessionId, pendingQuotes);
 
   return jsonResponse(results, responseMeta(ctx));
 }

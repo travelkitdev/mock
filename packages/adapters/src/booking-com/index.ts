@@ -23,6 +23,7 @@ import {
   randomTokenId,
   readLimitedJsonBody,
   resolveVirtualNowMs,
+  setManyEntries,
   sha256Hex,
   sleepMs,
   todayIsoUtc,
@@ -35,6 +36,7 @@ import {
   type MockControlHeaders,
   type RateLimitState,
   type SessionStore,
+  type SessionStoreEntry,
 } from "@travelkit/mock-core";
 
 export const BOOKING_DEMO_TOKEN = "tk_bk_demo_token";
@@ -415,6 +417,7 @@ async function handleSearchOrAvailability(ctx: BookingCtx, isAvailability: boole
   const seed = ctx.control.seed ?? hashStringToSeed(`${ctx.sessionId}:${checkin}:${checkout}:${currency}`);
   const rng = createPrng(seed);
   const data: unknown[] = [];
+  const pendingBlocks: SessionStoreEntry<StoredBlock>[] = [];
 
   for (const acc of selected) {
     if (acc.magic === "empty-result") continue;
@@ -441,7 +444,11 @@ async function handleSearchOrAvailability(ctx: BookingCtx, isAvailability: boole
       freeCancellationUntil: freeUntil,
       magic: acc.magic,
     };
-    await ctx.store.set(ctx.sessionId, `bk_block:${blockId}`, stored, QUOTE_TTL_SECONDS);
+    pendingBlocks.push({
+      key: `bk_block:${blockId}`,
+      value: stored,
+      ttlSeconds: QUOTE_TTL_SECONDS,
+    });
 
     data.push({
       id: acc.id,
@@ -474,6 +481,8 @@ async function handleSearchOrAvailability(ctx: BookingCtx, isAvailability: boole
       ],
     });
   }
+
+  await setManyEntries(ctx.store, ctx.sessionId, pendingBlocks);
 
   return jsonResponse({ request_id: ctx.requestId, data }, bkMeta(ctx));
 }

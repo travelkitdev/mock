@@ -99,7 +99,7 @@ function isValidLuhn(digits) {
 // ============================================================================
 // Issue #10 — v0.2.3 Version Synchronization
 // ============================================================================
-test("v0.2.3 release: all package.json files, OpenAPI, release-meta, and CHANGELOG are synchronized at 0.2.3", () => {
+test("v0.2.4 release: all package.json files, OpenAPI, release-meta, and CHANGELOG are synchronized at 0.2.4", () => {
   const pkgPaths = [
     "package.json",
     "packages/core/package.json",
@@ -109,19 +109,19 @@ test("v0.2.3 release: all package.json files, OpenAPI, release-meta, and CHANGEL
   ];
   for (const rel of pkgPaths) {
     const json = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, rel), "utf8"));
-    assert.equal(json.version, "0.2.3", `${rel} version must be 0.2.3`);
+    assert.equal(json.version, "0.2.4", `${rel} version must be 0.2.4`);
   }
   const openapi = buildOpenApiDocument("https://mock.travelkit.dev");
-  assert.equal(openapi.info.version, "0.2.3");
+  assert.equal(openapi.info.version, "0.2.4");
 
   const releaseMeta = fs.readFileSync(
     path.join(REPO_ROOT, "workers/mock-api/src/release-meta.generated.ts"),
     "utf8",
   );
-  assert.match(releaseMeta, /MOCK_PLATFORM_VERSION = "0\.2\.3"/);
+  assert.match(releaseMeta, /MOCK_PLATFORM_VERSION = "0\.2\.4"/);
 
   const changelog = fs.readFileSync(path.join(REPO_ROOT, "CHANGELOG.md"), "utf8");
-  assert.match(changelog, /^## \[0\.2\.3\]/m);
+  assert.match(changelog, /^## \[0\.2\.4\]/m);
 });
 
 // ============================================================================

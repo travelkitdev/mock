@@ -1,5 +1,6 @@
 import { createUnifiedMockHandler } from "@travelkit/mock-adapters";
 import {
+  CORS_ALLOW_HEADERS,
   CORS_EXPOSE_HEADERS,
   InMemorySessionStore,
   MAX_REQUEST_BODY_BYTES,
@@ -17,6 +18,7 @@ import {
   type AppendToListOptions,
   type RateLimitState,
   type SessionStore,
+  type SessionStoreEntry,
 } from "@travelkit/mock-core";
 import {
   MOCK_PLATFORM_VERSION,
@@ -612,6 +614,9 @@ function applyWorkerCorsForOrigin(request: Request, response: Response): Respons
   const outHeaders = new Headers(response.headers);
   outHeaders.set("Access-Control-Allow-Origin", validOrigin);
   outHeaders.set("Access-Control-Allow-Credentials", "true");
+  if (!outHeaders.has("Access-Control-Allow-Headers")) {
+    outHeaders.set("Access-Control-Allow-Headers", CORS_ALLOW_HEADERS);
+  }
   if (!outHeaders.has("Access-Control-Expose-Headers")) {
     outHeaders.set("Access-Control-Expose-Headers", CORS_EXPOSE_HEADERS);
   }
@@ -640,6 +645,17 @@ class NamespacedSessionStore implements SessionStore {
 
   set<T>(sessionId: string, key: string, value: T, ttlSeconds: number): Promise<void> {
     return this.inner.set<T>(this.qualify(sessionId), key, value, ttlSeconds);
+  }
+
+  async setMany(sessionId: string, entries: ReadonlyArray<SessionStoreEntry>): Promise<void> {
+    if (entries.length === 0) return;
+    const qualified = this.qualify(sessionId);
+    if (this.inner.setMany) {
+      return this.inner.setMany(qualified, entries);
+    }
+    for (const entry of entries) {
+      await this.inner.set(qualified, entry.key, entry.value, entry.ttlSeconds);
+    }
   }
 
   setIfAbsent<T>(sessionId: string, key: string, value: T, ttlSeconds: number): Promise<boolean> {

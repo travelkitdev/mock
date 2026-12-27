@@ -7,12 +7,59 @@
 export const MAX_IDEMPOTENCY_KEY_LENGTH = 255;
 export const MAX_STORAGE_KEY_BYTES = 1024;
 export const MAX_STORAGE_VALUE_BYTES = 32 * 1024;
+export const MAX_KEYS_PER_SESSION = 500;
 export const MAX_CLOCK_OFFSET_SECONDS = 365 * 24 * 60 * 60;
 export const MAX_CLOCK_OFFSET_MS = MAX_CLOCK_OFFSET_SECONDS * 1000;
 export const CLOCK_OFFSET_STORAGE_KEY = "__tk_clock_offset_ms";
 export const SESSION_LOCK_KEY_PREFIX = "__tk_lock:";
 
 const LEGACY_LOCK_KEY_RE = /(?:^|[:_])(?:lk|lock)(?:$|:)/i;
+
+const EPHEMERAL_SESSION_KEY_PREFIXES: readonly string[] = [
+  "quote:",
+  "book:",
+  "df_offer:",
+  "hb_rate:",
+  "bk_block:",
+  "bk_prev:",
+  "era_off:",
+  "abg_quote:",
+  "octo_avail:",
+  "rh_offer:",
+  "rh_pb:",
+];
+
+const STATEFUL_SESSION_KEY_PREFIXES: readonly string[] = [
+  "itinerary:",
+  "ref:",
+  "df_order:",
+  "df_cancel:",
+  "df_idem:",
+  "hb_book:",
+  "hb_cref:",
+  "bk_order:",
+  "bk_ref:",
+  "bk_idem:",
+  "gyg_book:",
+  "gyg_cart:",
+  "ap_res:",
+  "ap_seq:",
+  "ap_idem:",
+  "awx_card:",
+  "awx_req:",
+  "awx_single_used:",
+  "era_bk:",
+  "era_idem:",
+  "abg_res:",
+  "abg_idem:",
+  "ama_ord:",
+  "ama_idem:",
+  "octo_bk:",
+  "octo_idem:",
+  "rh_ord:",
+  "al_sim:",
+  "al_idem_ord:",
+];
 
 /**
  * Identifies session lock keys so storage backends route them to a dedicated
@@ -32,6 +79,36 @@ export function isProtectedSessionKey(key: string): boolean {
     key === "tk_webhook_log" ||
     key.startsWith("tk_clock")
   );
+}
+
+/**
+ * Identifies ephemeral search/offer/quote/availability cache keys that should be evicted FIRST
+ * when a session reaches its key cap.
+ */
+export function isEphemeralSessionKey(key: string): boolean {
+  return EPHEMERAL_SESSION_KEY_PREFIXES.some((prefix) => key.startsWith(prefix));
+}
+
+/**
+ * Identifies durable stateful booking/order/reservation/card/SIM/itinerary/cart/cancellation/
+ * idempotency keys that must be spared while any ephemeral or unclassified keys exist.
+ */
+export function isStatefulSessionKey(key: string): boolean {
+  return STATEFUL_SESSION_KEY_PREFIXES.some((prefix) => key.startsWith(prefix));
+}
+
+/**
+ * Returns the eviction tier for a session key (lower number = evicted first):
+ * - 0: Ephemeral search/quote/offer/availability cache keys
+ * - 1: Unclassified / general keys
+ * - 2: Stateful booking/order/reservation/card/SIM/itinerary/cart/cancellation/idempotency keys
+ * - 3: Critical system keys (webhook log, virtual clock, locks)
+ */
+export function getSessionKeyEvictionPriority(key: string): number {
+  if (isProtectedSessionKey(key)) return 3;
+  if (isStatefulSessionKey(key)) return 2;
+  if (isEphemeralSessionKey(key)) return 0;
+  return 1;
 }
 
 export class StorageValueTooLargeError extends RangeError {
@@ -212,9 +289,20 @@ export function appendItemToBoundedList<T>(
   return { ok: true, list };
 }
 
+export interface SessionStoreEntry<T = unknown> {
+  readonly key: string;
+  readonly value: T;
+  readonly ttlSeconds: number;
+}
+
 export interface SessionStore {
   get<T>(sessionId: string, key: string): Promise<T | null>;
   set<T>(sessionId: string, key: string, value: T, ttlSeconds: number): Promise<void>;
+  /**
+   * Batches multiple session writes into a single storage/RPC operation when supported by the
+   * underlying store (e.g. a single Durable Object RPC + batched `storage.put`).
+   */
+  setMany?(sessionId: string, entries: ReadonlyArray<SessionStoreEntry>): Promise<void>;
   /**
    * Atomically sets `key` only if it does not currently exist (or has expired).
    * Returns `true` if inserted, `false` if an unexpired value already existed.
@@ -238,6 +326,25 @@ export interface SessionStore {
   setClockOffsetMs?(sessionId: string, offsetMs: number): Promise<number>;
   advanceClockMs?(sessionId: string, deltaMs: number): Promise<number>;
   checkRateLimit(sessionId: string, limitPerMinute: number, nowMs?: number): Promise<RateLimitState>;
+}
+
+/**
+ * Writes multiple entries using `store.setMany` when available, falling back to sequential
+ * `store.set` calls for minimal custom `SessionStore` implementations.
+ */
+export async function setManyEntries(
+  store: SessionStore,
+  sessionId: string,
+  entries: ReadonlyArray<SessionStoreEntry>,
+): Promise<void> {
+  if (entries.length === 0) return;
+  if (store.setMany) {
+    await store.setMany(sessionId, entries);
+    return;
+  }
+  for (const entry of entries) {
+    await store.set(sessionId, entry.key, entry.value, entry.ttlSeconds);
+  }
 }
 
 export interface SessionLockOptions<T> {
@@ -392,7 +499,7 @@ export class InMemorySessionStore implements SessionStore {
   private readonly maxSessions: number;
 
   constructor(options?: { maxKeysPerSession?: number; maxSessions?: number }) {
-    this.maxKeysPerSession = options?.maxKeysPerSession ?? 200;
+    this.maxKeysPerSession = options?.maxKeysPerSession ?? MAX_KEYS_PER_SESSION;
     this.maxSessions = options?.maxSessions ?? 2000;
   }
 
@@ -405,21 +512,38 @@ export class InMemorySessionStore implements SessionStore {
     return map;
   }
 
-  private evictOneIfFull(map: Map<string, StoredEntry>, incomingKey: string): void {
-    if (map.has(incomingKey) || map.size < this.maxKeysPerSession) return;
-    let victim: string | undefined;
+  private evictToFit(map: Map<string, StoredEntry>, incomingKeys: ReadonlySet<string>): void {
+    let existingDisjointCount = 0;
     for (const k of map.keys()) {
-      if (!isProtectedSessionKey(k)) {
-        victim = k;
-        break;
+      if (!incomingKeys.has(k)) {
+        existingDisjointCount += 1;
       }
     }
-    if (victim === undefined) {
-      victim = map.keys().next().value;
+    const evictCount = existingDisjointCount + incomingKeys.size - this.maxKeysPerSession;
+    if (evictCount <= 0) return;
+
+    const candidates: Array<{ key: string; priority: number; order: number }> = [];
+    let order = 0;
+    for (const k of map.keys()) {
+      if (!incomingKeys.has(k)) {
+        candidates.push({
+          key: k,
+          priority: getSessionKeyEvictionPriority(k),
+          order,
+        });
+      }
+      order += 1;
     }
-    if (victim !== undefined) {
-      map.delete(victim);
+    candidates.sort((a, b) => a.priority - b.priority || a.order - b.order);
+    const limit = Math.min(evictCount, candidates.length);
+    for (let i = 0; i < limit; i++) {
+      map.delete(candidates[i]!.key);
     }
+  }
+
+  private evictOneIfFull(map: Map<string, StoredEntry>, incomingKey: string): void {
+    if (map.has(incomingKey) || map.size < this.maxKeysPerSession) return;
+    this.evictToFit(map, new Set([incomingKey]));
   }
 
   private pruneExpiredSessions(nowMs: number): void {
@@ -515,6 +639,71 @@ export class InMemorySessionStore implements SessionStore {
       value: structuredClone(value),
       expiresAtMs: nowMs + ttlSeconds * 1000,
     });
+  }
+
+  async setMany(sessionId: string, entries: ReadonlyArray<SessionStoreEntry>): Promise<void> {
+    if (entries.length === 0) return;
+
+    // Validate all entries before mutating storage so partial writes never occur.
+    const validatedLocks = new Map<string, { value: unknown; ttlSeconds: number }>();
+    const validatedKv = new Map<string, { value: unknown; ttlSeconds: number }>();
+    for (const entry of entries) {
+      if (typeof entry.key !== "string" || entry.key.length === 0) {
+        throw new RangeError("Storage key must be a non-empty string.");
+      }
+      if (typeof entry.ttlSeconds !== "number" || !Number.isFinite(entry.ttlSeconds)) {
+        throw new RangeError("ttlSeconds must be a finite number.");
+      }
+      const valueCheck = validateStorageValue(entry.value);
+      if (!valueCheck.ok) {
+        if (valueCheck.status === 413) {
+          throw new StorageValueTooLargeError(valueCheck.error);
+        }
+        throw new RangeError(valueCheck.error);
+      }
+      const target = isSessionLockKey(entry.key) ? validatedLocks : validatedKv;
+      // Preserve last-write order for duplicate keys
+      target.delete(entry.key);
+      target.set(entry.key, { value: entry.value, ttlSeconds: entry.ttlSeconds });
+    }
+
+    const nowMs = Date.now();
+
+    if (validatedLocks.size > 0) {
+      const lockMap = this.getLockMap(sessionId, true)!;
+      this.pruneExpired(lockMap, nowMs);
+      for (const [k, rec] of validatedLocks.entries()) {
+        lockMap.set(k, {
+          value: structuredClone(rec.value),
+          expiresAtMs: nowMs + rec.ttlSeconds * 1000,
+        });
+      }
+    }
+
+    if (validatedKv.size > 0) {
+      const map = this.getSessionMap(sessionId, nowMs);
+      this.pruneExpired(map, nowMs);
+
+      // If a single batch alone exceeds maxKeysPerSession, retain the highest-priority / newest entries.
+      let kvToWrite = Array.from(validatedKv.entries());
+      if (kvToWrite.length > this.maxKeysPerSession) {
+        kvToWrite = kvToWrite
+          .map(([k, rec], idx) => ({ k, rec, priority: getSessionKeyEvictionPriority(k), idx }))
+          .sort((a, b) => b.priority - a.priority || b.idx - a.idx)
+          .slice(0, this.maxKeysPerSession)
+          .sort((a, b) => a.idx - b.idx)
+          .map(({ k, rec }) => [k, rec] as [string, { value: unknown; ttlSeconds: number }]);
+      }
+
+      const incomingKeySet = new Set(kvToWrite.map(([k]) => k));
+      this.evictToFit(map, incomingKeySet);
+      for (const [k, rec] of kvToWrite) {
+        map.set(k, {
+          value: structuredClone(rec.value),
+          expiresAtMs: nowMs + rec.ttlSeconds * 1000,
+        });
+      }
+    }
   }
 
   async setIfAbsent<T>(

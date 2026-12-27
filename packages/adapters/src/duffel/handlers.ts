@@ -26,6 +26,7 @@ import {
   readLimitedJsonBody,
   resolveVirtualNowMs,
   safeDecodePathSegment,
+  setManyEntries,
   sha256Hex,
   sleepMs,
   todayIsoUtc,
@@ -38,6 +39,7 @@ import {
   type MockControlHeaders,
   type RateLimitState,
   type SessionStore,
+  type SessionStoreEntry,
 } from "@travelkit/mock-core";
 import { recordSessionWebhookEvent } from "../webhooks/index.js";
 import { verifyDuffelAuth } from "./auth.js";
@@ -769,6 +771,7 @@ async function handleCreateOfferRequest(ctx: DuffelCtx): Promise<Response> {
   };
 
   const offersOut: StoredDuffelOffer[] = [];
+  const pendingOffers: SessionStoreEntry<StoredDuffelOffer>[] = [];
   for (let t = 0; t < fareTiers.length; t++) {
     const tier = fareTiers[t]!;
     const offerId = randomTokenId("off_tk", 10);
@@ -865,9 +868,15 @@ async function handleCreateOfferRequest(ctx: DuffelCtx): Promise<Response> {
       consumedByOrderId: null,
     };
 
-    await ctx.store.set(ctx.sessionId, `df_offer:${offerId}`, offer, OFFER_TTL_SECONDS);
+    pendingOffers.push({
+      key: `df_offer:${offerId}`,
+      value: offer,
+      ttlSeconds: OFFER_TTL_SECONDS,
+    });
     offersOut.push(offer);
   }
+
+  await setManyEntries(ctx.store, ctx.sessionId, pendingOffers);
 
   return jsonResponse(
     {
@@ -1561,7 +1570,9 @@ async function handleCreateCancellation(ctx: DuffelCtx): Promise<Response> {
   }
 
   const cancelId = randomTokenId("ore_tk", 10);
-  const refundMinor = order.refundable ? order.total_minor : 0;
+  const isUnpaid =
+    order.payment_status?.awaiting_payment === true || order.payment_status?.paid_at === null;
+  const refundMinor = order.refundable && !isUnpaid ? order.total_minor : 0;
   const cancellation: StoredOrderCancellation = {
     id: cancelId,
     order_id: orderId,
@@ -1659,6 +1670,10 @@ async function handleConfirmCancellation(ctx: DuffelCtx, cancelId: string): Prom
       const nowIso = new Date(ctx.nowMs).toISOString();
       cancellation.confirmed_at = nowIso;
       order.cancelled_at = nowIso;
+      order.synced_at = nowIso;
+      if (order.payment_status?.awaiting_payment) {
+        order.payment_status.awaiting_payment = false;
+      }
 
       await ctx.store.set(ctx.sessionId, `df_cancel:${cancelId}`, cancellation, ORDER_TTL_SECONDS);
       await ctx.store.set(ctx.sessionId, `df_order:${order.id}`, order, ORDER_TTL_SECONDS);

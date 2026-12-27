@@ -14,7 +14,11 @@ import {
 import { OCTO_DEMO_TOKEN } from "@travelkit/mock-adapters/octo";
 import { InMemorySessionStore } from "@travelkit/mock-core";
 import { BookingSessionDO, handleWorkerRequest } from "../dist/worker.js";
-import { DurableObjectSessionStore, MAX_STORAGE_VALUE_BYTES } from "../dist/session-do.js";
+import {
+  DurableObjectSessionStore,
+  MAX_KEYS_PER_SESSION,
+  MAX_STORAGE_VALUE_BYTES,
+} from "../dist/session-do.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "../../..");
@@ -336,6 +340,8 @@ test("Worker enforces streaming UTF-8 byte body limit (413) on POST/PUT/PATCH be
 function createMockDurableObjectState(options = {}) {
   const kv = new Map();
   let alarmAt = null;
+  let putCalls = 0;
+  let deleteCalls = 0;
   const delayMs = options.delayMs ?? 0;
   const maybeDelay = () => (delayMs > 0 ? new Promise((r) => setTimeout(r, delayMs)) : Promise.resolve());
   let serialChain = Promise.resolve();
@@ -354,6 +360,12 @@ function createMockDurableObjectState(options = {}) {
   return {
     kv,
     getAlarm: () => alarmAt,
+    getPutCalls: () => putCalls,
+    getDeleteCalls: () => deleteCalls,
+    resetStats: () => {
+      putCalls = 0;
+      deleteCalls = 0;
+    },
     state: {
       ...(blockConcurrencyWhile ? { blockConcurrencyWhile } : {}),
       storage: {
@@ -361,13 +373,28 @@ function createMockDurableObjectState(options = {}) {
           await maybeDelay();
           return kv.get(key);
         },
-        async put(key, value) {
+        async put(keyOrEntries, value) {
           await maybeDelay();
-          kv.set(key, structuredClone(value));
+          putCalls += 1;
+          if (typeof keyOrEntries === "string") {
+            kv.set(keyOrEntries, structuredClone(value));
+          } else if (keyOrEntries && typeof keyOrEntries === "object") {
+            for (const [k, v] of Object.entries(keyOrEntries)) {
+              kv.set(k, structuredClone(v));
+            }
+          }
         },
-        async delete(key) {
+        async delete(keyOrKeys) {
           await maybeDelay();
-          return kv.delete(key);
+          deleteCalls += 1;
+          if (Array.isArray(keyOrKeys)) {
+            let count = 0;
+            for (const k of keyOrKeys) {
+              if (kv.delete(k)) count += 1;
+            }
+            return count;
+          }
+          return kv.delete(keyOrKeys);
         },
         async list(opts) {
           await maybeDelay();
@@ -393,9 +420,11 @@ function createMockDurableObjectState(options = {}) {
 function createMockDurableObjectNamespace(stateOptions = {}) {
   const instances = new Map();
   const seenNames = [];
+  const rpcCalls = [];
   return {
     instances,
     seenNames,
+    rpcCalls,
     namespace: {
       idFromName(name) {
         seenNames.push(name);
@@ -411,6 +440,14 @@ function createMockDurableObjectNamespace(stateOptions = {}) {
         }
         return {
           fetch(url, init) {
+            if (typeof init?.body === "string") {
+              try {
+                const parsed = JSON.parse(init.body);
+                rpcCalls.push({ session: key, op: parsed.op });
+              } catch {
+                rpcCalls.push({ session: key, op: "invalid" });
+              }
+            }
             return entry.doInstance.fetch(new Request(url, init));
           },
         };
@@ -419,7 +456,7 @@ function createMockDurableObjectNamespace(stateOptions = {}) {
   };
 }
 
-test("BookingSessionDO supports get/set/delete/TTL expiry/200-key eviction/alarm cleanup and rejects unknown ops", async () => {
+test("BookingSessionDO supports get/set/delete/TTL expiry/cap eviction/alarm cleanup and rejects unknown ops", async () => {
   const mock = createMockDurableObjectState();
   const sessionDo = new BookingSessionDO(mock.state);
 
@@ -451,16 +488,16 @@ test("BookingSessionDO supports get/set/delete/TTL expiry/200-key eviction/alarm
   assert.deepEqual(await expGet.json(), { found: false, value: null });
   assert.equal(mock.kv.has("kv:expired"), false);
 
-  // 200-key cap evicts oldest-expiring entry
+  // Session key cap evicts oldest-expiring entry
   await rpc({ op: "set", key: "soonest", value: 0, ttlSeconds: 10 });
-  for (let i = 1; i < 200; i++) {
+  for (let i = 1; i < MAX_KEYS_PER_SESSION; i++) {
     await rpc({ op: "set", key: `item-${i}`, value: i, ttlSeconds: 600 + i });
   }
-  assert.equal(mock.kv.size, 200);
-  await rpc({ op: "set", key: "item-200", value: 200, ttlSeconds: 1200 });
-  assert.equal(mock.kv.size, 200);
+  assert.equal(mock.kv.size, MAX_KEYS_PER_SESSION);
+  await rpc({ op: "set", key: `item-${MAX_KEYS_PER_SESSION}`, value: MAX_KEYS_PER_SESSION, ttlSeconds: 1200 });
+  assert.equal(mock.kv.size, MAX_KEYS_PER_SESSION);
   assert.equal(mock.kv.has("kv:soonest"), false, "oldest-expiring key must be evicted");
-  assert.equal(mock.kv.has("kv:item-200"), true);
+  assert.equal(mock.kv.has(`kv:item-${MAX_KEYS_PER_SESSION}`), true);
 
   // Removed rateLimit op / unknown op returns 400
   const unknownRes = await rpc({ op: "rateLimit", limitPerMinute: 10, nowMs: Date.now() });
@@ -2134,11 +2171,11 @@ test("v0.2.2 Issues #3 & #4: Worker + BookingSessionDO serializes 4 parallel Duf
   }
 });
 
-test("v0.2.3 #2: Full 200-entry BookingSessionDO session NEVER evicts lock keys during 5 parallel RateHawk cancellations", async () => {
+test("v0.2.3 #2: Full BookingSessionDO session NEVER evicts lock keys during 5 parallel RateHawk cancellations", async () => {
   const { namespace, instances } = createMockDurableObjectNamespace({ delayMs: 2 });
   const doStore = new DurableObjectSessionStore(namespace);
   const env = { BOOKING_SESSIONS: namespace, SESSION_HASH_SECRET: "do-lock-evict-secret" };
-  const session = "rh-full-200-session";
+  const session = "rh-full-cap-session";
   const basic = `Basic ${btoa("tk_etg_key_id:tk_etg_demo_secret")}`;
   const rhHeaders = {
     Authorization: basic,
@@ -2146,12 +2183,17 @@ test("v0.2.3 #2: Full 200-entry BookingSessionDO session NEVER evicts lock keys 
     "X-TravelKit-Session": session,
   };
 
-  // 1. Pre-fill the DO session to 200 entries (1200s-1400s TTLs) so the session is at full capacity
-  for (let i = 1; i <= 200; i++) {
-    await doStore.set(`u:${session}`, `filler:${i}`, { idx: i }, 1200 + i);
-  }
+  // 1. Pre-fill the DO session to MAX_KEYS_PER_SESSION entries so the session is at full capacity
+  await doStore.setMany(
+    `u:${session}`,
+    Array.from({ length: MAX_KEYS_PER_SESSION }, (_, i) => ({
+      key: `filler:${i + 1}`,
+      value: { idx: i + 1 },
+      ttlSeconds: 1200 + i + 1,
+    })),
+  );
 
-  // 2. Create and confirm a RateHawk order on the full 200-entry session (1800s TTL)
+  // 2. Create and confirm a RateHawk order on the full session (1800s TTL)
   const serp = await (
     await handleWorkerRequest(
       new Request("https://mock.travelkit.dev/ratehawk/search/serp/region", {
@@ -2203,9 +2245,9 @@ test("v0.2.3 #2: Full 200-entry BookingSessionDO session NEVER evicts lock keys 
   );
   assert.equal(finishRes.status, 200);
 
-  // Confirm DO session is at exact 200-key capacity and RateHawk order is intact
+  // Confirm DO session is at exact MAX_KEYS_PER_SESSION capacity and RateHawk order is intact
   const kvKeysBefore = await doStore.listKeys(`u:${session}`);
-  assert.equal(kvKeysBefore.length, 200, "DO session must be full at 200 kv entries");
+  assert.equal(kvKeysBefore.length, MAX_KEYS_PER_SESSION, `DO session must be full at ${MAX_KEYS_PER_SESSION} kv entries`);
   const ordVal = await doStore.get(`u:${session}`, "rh_ord:rh-full-sess-ord-1");
   assert.ok(ordVal, "RateHawk order must exist before parallel cancel burst");
 
@@ -2416,4 +2458,235 @@ test("v0.2.3 #4: Cookieless non-Origin clients with User-Agent: Mozilla/5.0 (wit
   assert.equal(getRes.headers.get("X-TravelKit-Session"), sessionId);
   assert.equal(getRes.headers.get("Set-Cookie"), null);
   assert.equal((await getRes.json()).data.id, offerId);
+});
+
+test("Item 7: Expedia Rapid 20-hotel search through Worker + BookingSessionDO performs 1 batched setMany DO RPC and 1 storage.put", async () => {
+  const { namespace, instances, rpcCalls } = createMockDurableObjectNamespace();
+  const env = { BOOKING_SESSIONS: namespace, SESSION_HASH_SECRET: "do-batch-secret" };
+  const auth = await createEanAuthHeader("tk_demo_key", "tk_demo_secret", FIXED_TS_SEC);
+  const session = "worker-expedia-batch-20";
+  const headers = {
+    Authorization: auth,
+    Accept: "application/json",
+    "Customer-Ip": "198.51.100.77",
+    "X-TravelKit-Session": session,
+  };
+
+  const query = new URLSearchParams({
+    checkin: "2027-06-10",
+    checkout: "2027-06-12",
+    currency: "USD",
+    country_code: "US",
+    language: "en-US",
+    occupancy: "2",
+    sales_channel: "website",
+    sales_environment: "hotel_only",
+  });
+  for (let i = 10001; i <= 10020; i++) query.append("property_id", String(i));
+
+  const availRes = await handleWorkerRequest(
+    new Request(`https://mock.travelkit.dev/expedia-rapid/v3/properties/availability?${query}`, {
+      headers,
+    }),
+    env,
+    { now: () => FIXED_NOW_MS },
+  );
+  assert.equal(availRes.status, 200);
+  const avail = await availRes.json();
+  assert.equal(avail.length, 20);
+
+  const writeRpcs = rpcCalls.filter((c) => c.op === "set" || c.op === "setMany");
+  assert.deepEqual(
+    writeRpcs,
+    [{ session: `u:${session}`, op: "setMany" }],
+    `Expected strictly 1 setMany DO RPC (not 120 sequential set RPCs), got ${JSON.stringify(writeRpcs)}`,
+  );
+
+  const doEntry = instances.get(`u:${session}`);
+  assert.ok(doEntry);
+  assert.equal(
+    doEntry.mock.getPutCalls(),
+    1,
+    `Expected strictly 1 batched storage.put call, got ${doEntry.mock.getPutCalls()}`,
+  );
+  const storedQuotes = Array.from(doEntry.mock.kv.keys()).filter((k) => k.startsWith("kv:quote:"));
+  assert.ok(storedQuotes.length >= 40 && storedQuotes.length <= 120);
+
+  // Follow-up price check on first and last quotes succeeds
+  const firstHref = Object.values(avail[0].rooms[0].rates[0].bed_groups)[0].links.price_check.href;
+  const lastProp = avail[avail.length - 1];
+  const lastRoom = lastProp.rooms[lastProp.rooms.length - 1];
+  const lastRate = lastRoom.rates[lastRoom.rates.length - 1];
+  const lastHref = Object.values(lastRate.bed_groups)[0].links.price_check.href;
+
+  for (const href of [firstHref, lastHref]) {
+    const pcRes = await handleWorkerRequest(
+      new Request(`https://mock.travelkit.dev/expedia-rapid${href}`, { headers }),
+      env,
+      { now: () => FIXED_NOW_MS },
+    );
+    assert.equal(pcRes.status, 200);
+    assert.equal((await pcRes.json()).status, "matched");
+  }
+});
+
+test("Item 26: Worker CORS preflight and origin responses allow Octo-Capabilities", async () => {
+  const preflight = await handleWorkerRequest(
+    new Request("https://mock.travelkit.dev/octo/products", {
+      method: "OPTIONS",
+      headers: {
+        Origin: "https://travelkit.dev",
+        "Access-Control-Request-Method": "GET",
+        "Access-Control-Request-Headers": "Authorization, Octo-Capabilities",
+      },
+    }),
+  );
+  assert.equal(preflight.status, 204);
+  assert.equal(preflight.headers.get("Access-Control-Allow-Origin"), "https://travelkit.dev");
+  assert.match(preflight.headers.get("Access-Control-Allow-Headers") ?? "", /\bOcto-Capabilities\b/);
+
+  const productsRes = await handleWorkerRequest(
+    new Request("https://mock.travelkit.dev/octo/products", {
+      headers: {
+        Authorization: `Bearer ${OCTO_DEMO_TOKEN}`,
+        "Octo-Capabilities": "octo/pricing",
+        Origin: "https://travelkit.dev",
+      },
+    }),
+  );
+  assert.equal(productsRes.status, 200);
+  assert.match(productsRes.headers.get("Access-Control-Allow-Headers") ?? "", /\bOcto-Capabilities\b/);
+});
+
+test("Item 27: BookingSessionDO purges expired keys first and spares active Duffel orders across 70+ searches exceeding session cap", async () => {
+  const { namespace } = createMockDurableObjectNamespace();
+  const doStore = new DurableObjectSessionStore(namespace);
+  const env = { BOOKING_SESSIONS: namespace, SESSION_HASH_SECRET: "do-evict-order-secret" };
+  const session = "do-order-survives-searches";
+  const dfHeaders = {
+    Authorization: `Bearer ${DUFFEL_DEMO_TOKEN}`,
+    "Duffel-Version": "v2",
+    "Content-Type": "application/json",
+    "X-TravelKit-Session": session,
+  };
+
+  // Seed some expired ephemeral entries to verify expired purge runs first
+  await doStore.setMany(
+    `u:${session}`,
+    Array.from({ length: 10 }, (_, i) => ({
+      key: `quote:already-expired-${i}`,
+      value: { i },
+      ttlSeconds: -10,
+    })),
+  );
+
+  // 1. Create a Duffel order in the DO session
+  const firstSearch = await (
+    await handleWorkerRequest(
+      new Request("https://mock.travelkit.dev/duffel/air/offer_requests", {
+        method: "POST",
+        headers: dfHeaders,
+        body: JSON.stringify({
+          data: {
+            slices: [{ origin: "IST", destination: "LHR", departure_date: "2027-06-15" }],
+            passengers: [{ type: "adult" }],
+          },
+        }),
+      }),
+      env,
+      { now: () => FIXED_NOW_MS },
+    )
+  ).json();
+  const offer = firstSearch.data.offers[1];
+
+  const ordRes = await handleWorkerRequest(
+    new Request("https://mock.travelkit.dev/duffel/air/orders", {
+      method: "POST",
+      headers: dfHeaders,
+      body: JSON.stringify({
+        data: {
+          type: "instant",
+          selected_offers: [offer.id],
+          passengers: [
+            {
+              id: offer.passengers[0].id,
+              given_name: "Ada",
+              family_name: "Lovelace",
+              born_on: "1990-05-10",
+            },
+          ],
+          payments: [{ type: "balance", amount: offer.total_amount, currency: offer.total_currency }],
+        },
+      }),
+    }),
+    env,
+    { now: () => FIXED_NOW_MS },
+  );
+  assert.equal(ordRes.status, 201);
+  const orderId = (await ordRes.json()).data.id;
+
+  // 2. Flood the DO session with 70 Duffel searches (210 offers) + 6 full 20-hotel Expedia searches (> 500 cap!)
+  //    using advancing mock timestamps so rate limit resets cleanly across minutes.
+  let nowCursor = FIXED_NOW_MS;
+  for (let i = 0; i < 70; i++) {
+    if (i > 0 && i % 50 === 0) nowCursor += 61_000;
+    const res = await handleWorkerRequest(
+      new Request("https://mock.travelkit.dev/duffel/air/offer_requests", {
+        method: "POST",
+        headers: dfHeaders,
+        body: JSON.stringify({
+          data: {
+            slices: [{ origin: "IST", destination: "AMS", departure_date: "2027-07-01" }],
+            passengers: [{ type: "adult" }],
+          },
+        }),
+      }),
+      env,
+      { now: () => nowCursor },
+    );
+    assert.equal(res.status, 201);
+  }
+
+  const eanAuth = await createEanAuthHeader("tk_demo_key", "tk_demo_secret", Math.floor(nowCursor / 1000));
+  const expQuery = new URLSearchParams({
+    checkin: "2027-06-10",
+    checkout: "2027-06-12",
+    currency: "USD",
+    country_code: "US",
+    language: "en-US",
+    occupancy: "2",
+    sales_channel: "website",
+    sales_environment: "hotel_only",
+  });
+  for (let i = 10001; i <= 10020; i++) expQuery.append("property_id", String(i));
+  for (let i = 0; i < 6; i++) {
+    const res = await handleWorkerRequest(
+      new Request(`https://mock.travelkit.dev/expedia-rapid/v3/properties/availability?${expQuery}`, {
+        headers: {
+          Authorization: eanAuth,
+          Accept: "application/json",
+          "Customer-Ip": "198.51.100.78",
+          "X-TravelKit-Session": session,
+        },
+      }),
+      env,
+      { now: () => nowCursor },
+    );
+    assert.equal(res.status, 200);
+  }
+
+  // Session cap is enforced at MAX_KEYS_PER_SESSION
+  const remainingKeys = await doStore.listKeys(`u:${session}`);
+  assert.ok(remainingKeys.length <= MAX_KEYS_PER_SESSION);
+
+  // 3. The Duffel order MUST STILL BE READABLE (200 OK)!
+  const readOrder = await handleWorkerRequest(
+    new Request(`https://mock.travelkit.dev/duffel/air/orders/${orderId}`, {
+      headers: dfHeaders,
+    }),
+    env,
+    { now: () => nowCursor },
+  );
+  assert.equal(readOrder.status, 200, "Active Duffel order in DO must survive heavy search traffic");
+  assert.equal((await readOrder.json()).data.id, orderId);
 });

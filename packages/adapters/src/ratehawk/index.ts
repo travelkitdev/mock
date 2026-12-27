@@ -22,6 +22,7 @@ import {
   randomDigits,
   readLimitedJsonBody,
   resolveVirtualNowMs,
+  setManyEntries,
   sleepMs,
   timingSafeEqual,
   todayIsoUtc,
@@ -337,34 +338,34 @@ export function createRateHawkHandler(options: RateHawkAdapterOptions) {
       const galataAmount = formatMinorUnits(galataMinor, currency);
       const galataHash = `h-tk-galata-${nights}-${currency}`;
 
-      await ctx.store.set<StoredEtgQuote>(
-        sessionId,
-        `rh_offer:${bosphorusHash}`,
+      await setManyEntries(ctx.store, sessionId, [
         {
-          hotelId: "tk_etg_bosphorus_grand",
-          roomName: "Superior Double Room",
-          amount: bosphorusAmount,
-          amountMinor: bosphorusMinor,
-          currency,
-          paymentType: "deposit",
-          magicBehavior: "none",
+          key: `rh_offer:${bosphorusHash}`,
+          value: {
+            hotelId: "tk_etg_bosphorus_grand",
+            roomName: "Superior Double Room",
+            amount: bosphorusAmount,
+            amountMinor: bosphorusMinor,
+            currency,
+            paymentType: "deposit",
+            magicBehavior: "none",
+          } satisfies StoredEtgQuote,
+          ttlSeconds: ORDER_TTL_SECONDS,
         },
-        ORDER_TTL_SECONDS,
-      );
-      await ctx.store.set<StoredEtgQuote>(
-        sessionId,
-        `rh_offer:${galataHash}`,
         {
-          hotelId: "tk_etg_galata_boutique",
-          roomName: "Standard Queen Room",
-          amount: galataAmount,
-          amountMinor: galataMinor,
-          currency,
-          paymentType: "deposit",
-          magicBehavior: "none",
+          key: `rh_offer:${galataHash}`,
+          value: {
+            hotelId: "tk_etg_galata_boutique",
+            roomName: "Standard Queen Room",
+            amount: galataAmount,
+            amountMinor: galataMinor,
+            currency,
+            paymentType: "deposit",
+            magicBehavior: "none",
+          } satisfies StoredEtgQuote,
+          ttlSeconds: ORDER_TTL_SECONDS,
         },
-        ORDER_TTL_SECONDS,
-      );
+      ]);
 
       return jsonResponse(
         {
@@ -1006,6 +1007,7 @@ export function createRateHawkHandler(options: RateHawkAdapterOptions) {
           if (order.status === "cancelled") {
             return rhError(ctx, 409, "order_already_cancelled", `Order '${validPartnerOrderId}' is already cancelled.`);
           }
+          const wasConfirmed = order.status === "confirmed";
           order.status = "cancelled";
           order.cancelled_at = new Date(nowMs).toISOString();
           await ctx.store.set(sessionId, `rh_ord:${validPartnerOrderId}`, order, ORDER_TTL_SECONDS);
@@ -1022,12 +1024,15 @@ export function createRateHawkHandler(options: RateHawkAdapterOptions) {
             },
           });
 
+          const zeroAmount = formatMinorUnits(0, order.currency_code);
+          const refundedAmount = wasConfirmed ? order.amount : zeroAmount;
+
           return jsonResponse(
             {
               data: {
                 partner_order_id: order.partner_order_id,
-                amount_payable: { amount: "0.00", currency_code: order.currency_code },
-                amount_refunded: { amount: order.amount, currency_code: order.currency_code },
+                amount_payable: { amount: zeroAmount, currency_code: order.currency_code },
+                amount_refunded: { amount: refundedAmount, currency_code: order.currency_code },
               },
               debug: null,
               status: "ok",

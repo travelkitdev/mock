@@ -42,7 +42,7 @@ test("v0.2.2 release: core, adapters, cli, worker, root package.json, and OpenAP
 
   const expected = versions[0].version;
   assert.notEqual(expected, "0.2.1", "Package versions must be bumped beyond 0.2.1 for npm publish");
-  assert.equal(expected, "0.2.3");
+  assert.equal(expected, "0.2.4");
   for (const entry of versions) {
     assert.equal(entry.version, expected, `${entry.rel} version must match ${expected}`);
   }

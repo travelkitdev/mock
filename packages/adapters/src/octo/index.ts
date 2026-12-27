@@ -1,5 +1,6 @@
 import {
   MAX_REQUEST_BODY_BYTES,
+  addDays,
   applyPercentMinor,
   asArray,
   asNonEmptyString,
@@ -9,6 +10,7 @@ import {
   canonicalJsonStringify,
   computeTimeoutExtraDelayMs,
   createPrng,
+  diffNights,
   hashStringToSeed,
   invalidScenarioResponse,
   jsonResponse,
@@ -19,6 +21,7 @@ import {
   readLimitedJsonBody,
   resolveVirtualNowMs,
   safeDecodePathSegment,
+  setManyEntries,
   sha256Hex,
   sleepMs,
   todayIsoUtc,
@@ -29,12 +32,14 @@ import {
   type MockControlHeaders,
   type RateLimitState,
   type SessionStore,
+  type SessionStoreEntry,
 } from "@travelkit/mock-core";
 import { recordSessionWebhookEvent } from "../webhooks/index.js";
 
 export const OCTO_DEMO_TOKEN = "tk_octo_demo_token";
 
 const BOOKING_TTL_SECONDS = 30 * 60;
+const MAX_AVAILABILITY_RANGE_DAYS = 31;
 const IDEM_POLL_ATTEMPTS = 40;
 const IDEM_POLL_DELAY_MS = 5;
 
@@ -466,59 +471,72 @@ export function createOctoHandler(options: OctoAdapterOptions) {
       const isSoldOut = productId === "prod_tk_soldout" || control.scenario === "sold-out";
       const applyPriceChange = productId === "prod_tk_pricechange" || control.scenario === "price-changed";
 
-      const slots: Array<Record<string, unknown>> = [];
-      for (const time of ["10:00:00", "17:30:00"] as const) {
-        const slotId = `${localDateStart}T${time}Z`;
-        const availKey = octoAvailabilityStorageKey(productId, option.id, slotId);
-        const existingSlot = await ctx.store.get<StoredOctoAvailability>(sessionId, availKey);
-        const storedSlot: StoredOctoAvailability =
-          existingSlot && !isSoldOut
-            ? existingSlot
-            : {
-                id: slotId,
-                productId,
-                optionId: option.id,
-                localDate: localDateStart,
-                localDateTimeStart: `${localDateStart}T${time}+03:00`,
-                localDateTimeEnd: `${localDateStart}T${time === "10:00:00" ? "12:30:00" : "20:00:00"}+03:00`,
-                available: !isSoldOut,
-                status: isSoldOut ? "SOLD_OUT" : "AVAILABLE",
-                vacancies: isSoldOut ? 0 : 14,
-                capacity: 20,
-              };
-        if (!existingSlot || isSoldOut) {
-          await ctx.store.set(sessionId, availKey, storedSlot, BOOKING_TTL_SECONDS);
-        }
+      const effectiveEnd = localDateEnd || localDateStart;
+      const spanDays = (diffNights(localDateStart, effectiveEnd) ?? 0) + 1;
+      const dayCount = Math.min(Math.max(1, spanDays), MAX_AVAILABILITY_RANGE_DAYS);
 
-        slots.push({
-          id: storedSlot.id,
-          localDateTimeStart: storedSlot.localDateTimeStart,
-          localDateTimeEnd: storedSlot.localDateTimeEnd,
-          allDay: false,
-          available: storedSlot.available,
-          status: storedSlot.status,
-          vacancies: storedSlot.vacancies,
-          capacity: storedSlot.capacity,
-          productId,
-          optionId: option.id,
-          ...(ctx.pricingCapability
-            ? {
-                unitPricing: option.units.map((u) => {
-                  const retail = applyPriceChange ? applyPercentMinor(u.retailMinor, 12) : u.retailMinor;
-                  const net = applyPriceChange ? applyPercentMinor(u.netMinor, 12) : u.netMinor;
-                  return {
-                    unitId: u.id,
-                    original: retail,
-                    retail,
-                    net,
-                    currency,
-                    currencyPrecision: 2,
-                  };
-                }),
-              }
-            : {}),
-        });
+      const slots: Array<Record<string, unknown>> = [];
+      const pendingSlotWrites: SessionStoreEntry<StoredOctoAvailability>[] = [];
+      for (let dayIdx = 0; dayIdx < dayCount; dayIdx++) {
+        const dateIso = addDays(localDateStart, dayIdx);
+        for (const time of ["10:00:00", "17:30:00"] as const) {
+          const slotId = `${dateIso}T${time}Z`;
+          const availKey = octoAvailabilityStorageKey(productId, option.id, slotId);
+          const existingSlot = await ctx.store.get<StoredOctoAvailability>(sessionId, availKey);
+          const storedSlot: StoredOctoAvailability =
+            existingSlot && !isSoldOut
+              ? existingSlot
+              : {
+                  id: slotId,
+                  productId,
+                  optionId: option.id,
+                  localDate: dateIso,
+                  localDateTimeStart: `${dateIso}T${time}+03:00`,
+                  localDateTimeEnd: `${dateIso}T${time === "10:00:00" ? "12:30:00" : "20:00:00"}+03:00`,
+                  available: !isSoldOut,
+                  status: isSoldOut ? "SOLD_OUT" : "AVAILABLE",
+                  vacancies: isSoldOut ? 0 : 14,
+                  capacity: 20,
+                };
+          if (!existingSlot || isSoldOut) {
+            pendingSlotWrites.push({
+              key: availKey,
+              value: storedSlot,
+              ttlSeconds: BOOKING_TTL_SECONDS,
+            });
+          }
+
+          slots.push({
+            id: storedSlot.id,
+            localDateTimeStart: storedSlot.localDateTimeStart,
+            localDateTimeEnd: storedSlot.localDateTimeEnd,
+            allDay: false,
+            available: storedSlot.available,
+            status: storedSlot.status,
+            vacancies: storedSlot.vacancies,
+            capacity: storedSlot.capacity,
+            productId,
+            optionId: option.id,
+            ...(ctx.pricingCapability
+              ? {
+                  unitPricing: option.units.map((u) => {
+                    const retail = applyPriceChange ? applyPercentMinor(u.retailMinor, 12) : u.retailMinor;
+                    const net = applyPriceChange ? applyPercentMinor(u.netMinor, 12) : u.netMinor;
+                    return {
+                      unitId: u.id,
+                      original: retail,
+                      retail,
+                      net,
+                      currency,
+                      currencyPrecision: 2,
+                    };
+                  }),
+                }
+              : {}),
+          });
+        }
       }
+      await setManyEntries(ctx.store, sessionId, pendingSlotWrites);
       return jsonResponse(slots, octoMeta(ctx));
     }
 
@@ -560,6 +578,14 @@ export function createOctoHandler(options: OctoAdapterOptions) {
       const resellerRefCheck = asOptionalString(b.resellerReference);
       if (!resellerRefCheck.ok) {
         return octoError(ctx, 400, "INVALID_BOOKING", "resellerReference must be a string.");
+      }
+      const bodyUuidCheck = validateOptionalStorageKeyPart(b.uuid, "uuid");
+      if (!bodyUuidCheck.ok) {
+        return octoError(ctx, 400, "INVALID_BOOKING", bodyUuidCheck.error);
+      }
+      const clientUuid = bodyUuidCheck.value;
+      if (clientUuid && /[\s/]/.test(clientUuid)) {
+        return octoError(ctx, 400, "INVALID_BOOKING", "uuid must not contain whitespace or '/'.");
       }
 
       if (productId === "prod_tk_soldout" || control.scenario === "sold-out") {
@@ -627,7 +653,7 @@ export function createOctoHandler(options: OctoAdapterOptions) {
 
       const currency = (currencyCheck.value?.trim() || "EUR").toUpperCase();
       const resellerReference = resellerRefCheck.value ?? null;
-      const candidateUuid = randomTokenId("octo", 8);
+      const candidateUuid = clientUuid ?? randomTokenId("octo", 8);
       const payloadHash = await sha256Hex(
         canonicalJsonStringify({
           productId,
@@ -639,35 +665,89 @@ export function createOctoHandler(options: OctoAdapterOptions) {
         }),
       );
 
-      let claimedIdem = false;
-      const idemStorageKey = idemKey ? `octo_idem:${idemKey}` : null;
-      if (idemStorageKey && idemKey) {
-        for (let claimAttempt = 0; claimAttempt < 3; claimAttempt++) {
-          claimedIdem = await ctx.store.setIfAbsent<StoredOctoIdemRecord>(
-            sessionId,
-            idemStorageKey,
-            { status: "pending", uuid: candidateUuid, payloadHash },
-            BOOKING_TTL_SECONDS,
-          );
-          if (claimedIdem) break;
+      const idemClaims: Array<{ storageKey: string; label: string; isHeaderKey: boolean }> = [];
+      if (idemKey) {
+        idemClaims.push({
+          storageKey: `octo_idem:${idemKey}`,
+          label: `Idempotency-Key '${idemKey}'`,
+          isHeaderKey: true,
+        });
+      }
+      if (clientUuid) {
+        idemClaims.push({
+          storageKey: `octo_idem:uuid:${clientUuid}`,
+          label: `Booking uuid '${clientUuid}'`,
+          isHeaderKey: false,
+        });
+      }
 
-          let rec = await ctx.store.get<StoredOctoIdemRecord | string>(sessionId, idemStorageKey);
-          let releasedByPrevious = false;
-          for (let attempt = 0; attempt < IDEM_POLL_ATTEMPTS; attempt++) {
-            if (rec === null) {
-              releasedByPrevious = true;
+      const claimedIdemKeys: string[] = [];
+      let bookingCommitted = false;
+      const availKey = octoAvailabilityStorageKey(productId, optionId, validAvailabilityId);
+      try {
+        for (const claim of idemClaims) {
+          let claimed = false;
+          for (let claimAttempt = 0; claimAttempt < 3; claimAttempt++) {
+            claimed = await ctx.store.setIfAbsent<StoredOctoIdemRecord>(
+              sessionId,
+              claim.storageKey,
+              { status: "pending", uuid: candidateUuid, payloadHash },
+              BOOKING_TTL_SECONDS,
+            );
+            if (claimed) {
+              claimedIdemKeys.push(claim.storageKey);
               break;
             }
-            if (typeof rec === "string") {
-              const existing = await ctx.store.get<StoredOctoBooking>(sessionId, `octo_bk:${rec}`);
-              if (existing) return jsonResponse(existing, { ...octoMeta(ctx), status: 200 });
-            } else if (rec && typeof rec === "object") {
-              if (rec.payloadHash !== payloadHash) {
+
+            let rec = await ctx.store.get<StoredOctoIdemRecord | string>(sessionId, claim.storageKey);
+            let releasedByPrevious = false;
+            for (let attempt = 0; attempt < IDEM_POLL_ATTEMPTS; attempt++) {
+              if (rec === null) {
+                releasedByPrevious = true;
+                break;
+              }
+              if (typeof rec === "string") {
+                if (claim.isHeaderKey && clientUuid && rec !== clientUuid) {
+                  return octoError(
+                    ctx,
+                    409,
+                    "IDEMPOTENCY_CONFLICT",
+                    `${claim.label} was already used with a different booking payload.`,
+                  );
+                }
+                const existing = await ctx.store.get<StoredOctoBooking>(sessionId, `octo_bk:${rec}`);
+                if (existing) return jsonResponse(existing, { ...octoMeta(ctx), status: 200 });
+              } else if (rec && typeof rec === "object") {
+                if (
+                  rec.payloadHash !== payloadHash ||
+                  (claim.isHeaderKey && clientUuid && rec.uuid !== clientUuid)
+                ) {
+                  return octoError(
+                    ctx,
+                    409,
+                    "IDEMPOTENCY_CONFLICT",
+                    `${claim.label} was already used with a different booking payload.`,
+                  );
+                }
+                if (rec.status === "completed") {
+                  const existing = await ctx.store.get<StoredOctoBooking>(sessionId, `octo_bk:${rec.uuid}`);
+                  if (existing) return jsonResponse(existing, { ...octoMeta(ctx), status: 200 });
+                }
+              }
+              await sleepMs(IDEM_POLL_DELAY_MS);
+              rec = await ctx.store.get<StoredOctoIdemRecord | string>(sessionId, claim.storageKey);
+            }
+            if (releasedByPrevious) continue;
+            if (rec && typeof rec === "object") {
+              if (
+                rec.payloadHash !== payloadHash ||
+                (claim.isHeaderKey && clientUuid && rec.uuid !== clientUuid)
+              ) {
                 return octoError(
                   ctx,
                   409,
                   "IDEMPOTENCY_CONFLICT",
-                  `Idempotency-Key '${idemKey}' was already used with a different booking payload.`,
+                  `${claim.label} was already used with a different booking payload.`,
                 );
               }
               if (rec.status === "completed") {
@@ -675,49 +755,64 @@ export function createOctoHandler(options: OctoAdapterOptions) {
                 if (existing) return jsonResponse(existing, { ...octoMeta(ctx), status: 200 });
               }
             }
-            await sleepMs(IDEM_POLL_DELAY_MS);
-            rec = await ctx.store.get<StoredOctoIdemRecord | string>(sessionId, idemStorageKey);
+            return octoError(
+              ctx,
+              409,
+              "IDEMPOTENCY_IN_PROGRESS",
+              `Booking for ${claim.label} is currently being processed. Retry shortly.`,
+            );
           }
-          if (releasedByPrevious) continue;
-          if (rec && typeof rec === "object") {
-            if (rec.payloadHash !== payloadHash) {
-              return octoError(
-                ctx,
-                409,
-                "IDEMPOTENCY_CONFLICT",
-                `Idempotency-Key '${idemKey}' was already used with a different booking payload.`,
-              );
-            }
-            if (rec.status === "completed") {
-              const existing = await ctx.store.get<StoredOctoBooking>(sessionId, `octo_bk:${rec.uuid}`);
-              if (existing) return jsonResponse(existing, { ...octoMeta(ctx), status: 200 });
-            }
+          if (!claimed) {
+            return octoError(
+              ctx,
+              409,
+              "IDEMPOTENCY_IN_PROGRESS",
+              `Booking for ${claim.label} is currently being processed. Retry shortly.`,
+            );
           }
-          return octoError(
-            ctx,
-            409,
-            "IDEMPOTENCY_IN_PROGRESS",
-            `Booking for Idempotency-Key '${idemKey}' is currently being processed. Retry shortly.`,
-          );
         }
-        if (!claimedIdem) {
-          return octoError(
-            ctx,
-            409,
-            "IDEMPOTENCY_IN_PROGRESS",
-            `Booking for Idempotency-Key '${idemKey}' is currently being processed. Retry shortly.`,
-          );
-        }
-      }
 
-      let bookingCommitted = false;
-      const availKey = octoAvailabilityStorageKey(productId, optionId, validAvailabilityId);
-      try {
         return await withSessionLock(
           ctx.store,
           sessionId,
           `octo_avail_lk:${availKey}`,
           async () => {
+            if (clientUuid) {
+              const existingByUuid = await ctx.store.get<StoredOctoBooking>(
+                sessionId,
+                `octo_bk:${clientUuid}`,
+              );
+              if (existingByUuid) {
+                const existingUnitIds = existingByUuid.unitItems.map((u) => u.unitId);
+                const matchesPayload =
+                  existingByUuid.productId === productId &&
+                  existingByUuid.optionId === optionId &&
+                  existingByUuid.availabilityId === validAvailabilityId &&
+                  existingByUuid.resellerReference === resellerReference &&
+                  existingUnitIds.length === validatedUnitIds.length &&
+                  existingUnitIds.every((id, idx) => id === validatedUnitIds[idx]) &&
+                  (!existingByUuid.pricing || existingByUuid.pricing.currency === currency);
+                if (!matchesPayload) {
+                  return octoError(
+                    ctx,
+                    409,
+                    "IDEMPOTENCY_CONFLICT",
+                    `Booking uuid '${clientUuid}' was already used with a different booking payload.`,
+                  );
+                }
+                for (const key of claimedIdemKeys) {
+                  await ctx.store.set<StoredOctoIdemRecord>(
+                    sessionId,
+                    key,
+                    { status: "completed", uuid: existingByUuid.uuid, payloadHash },
+                    BOOKING_TTL_SECONDS,
+                  );
+                }
+                bookingCommitted = true;
+                return jsonResponse(existingByUuid, { ...octoMeta(ctx), status: 200 });
+              }
+            }
+
             const slot = await ctx.store.get<StoredOctoAvailability>(sessionId, availKey);
             if (!slot) {
               return octoError(
@@ -793,10 +888,10 @@ export function createOctoHandler(options: OctoAdapterOptions) {
             slot.status = slot.vacancies > 0 ? "AVAILABLE" : "SOLD_OUT";
             await ctx.store.set(sessionId, availKey, slot, BOOKING_TTL_SECONDS);
 
-            if (idemStorageKey) {
+            for (const key of claimedIdemKeys) {
               await ctx.store.set<StoredOctoIdemRecord>(
                 sessionId,
-                idemStorageKey,
+                key,
                 { status: "completed", uuid, payloadHash },
                 BOOKING_TTL_SECONDS,
               );
@@ -830,8 +925,10 @@ export function createOctoHandler(options: OctoAdapterOptions) {
           },
         );
       } finally {
-        if (claimedIdem && idemStorageKey && !bookingCommitted) {
-          await ctx.store.delete(sessionId, idemStorageKey).catch(() => {});
+        if (!bookingCommitted) {
+          for (const key of claimedIdemKeys) {
+            await ctx.store.delete(sessionId, key).catch(() => {});
+          }
         }
       }
     }

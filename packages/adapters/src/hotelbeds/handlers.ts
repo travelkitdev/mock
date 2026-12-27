@@ -23,6 +23,7 @@ import {
   readLimitedJsonBody,
   resolveVirtualNowMs,
   safeDecodePathSegment,
+  setManyEntries,
   sha256Hex,
   sleepMs,
   todayIsoUtc,
@@ -33,6 +34,7 @@ import {
   type MockControlHeaders,
   type RateLimitState,
   type SessionStore,
+  type SessionStoreEntry,
 } from "@travelkit/mock-core";
 import { recordSessionWebhookEvent } from "../webhooks/index.js";
 import { verifyHotelbedsAuth } from "./auth.js";
@@ -452,6 +454,7 @@ async function handleAvailability(ctx: HotelbedsCtx): Promise<Response> {
   const seed = ctx.control.seed ?? hashStringToSeed(`${ctx.sessionId}:${checkIn}:${checkOut}`);
   const rng = createPrng(seed);
   const hotelsOut: unknown[] = [];
+  const pendingRates: SessionStoreEntry<StoredHbRate>[] = [];
 
   for (const hotel of selected) {
     if (hotel.magic === "empty-result") continue;
@@ -520,8 +523,10 @@ async function handleAvailability(ctx: HotelbedsCtx): Promise<Response> {
         cancellationPolicies: bbPolicies,
       };
 
-      await ctx.store.set(ctx.sessionId, `hb_rate:${roKey}`, roRate, RATE_TTL_SECONDS);
-      await ctx.store.set(ctx.sessionId, `hb_rate:${bbKey}`, bbRate, RATE_TTL_SECONDS);
+      pendingRates.push(
+        { key: `hb_rate:${roKey}`, value: roRate, ttlSeconds: RATE_TTL_SECONDS },
+        { key: `hb_rate:${bbKey}`, value: bbRate, ttlSeconds: RATE_TTL_SECONDS },
+      );
 
       roomsOut.push({
         code: roomMeta.code,
@@ -557,6 +562,8 @@ async function handleAvailability(ctx: HotelbedsCtx): Promise<Response> {
       rooms: roomsOut,
     });
   }
+
+  await setManyEntries(ctx.store, ctx.sessionId, pendingRates);
 
   return jsonResponse(
     {

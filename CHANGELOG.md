@@ -4,6 +4,19 @@ All notable changes to `travelkitdev/mock` (`@travelkit/mock-core`, `@travelkit/
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.2.4] - 2026-12-27
+
+### Added
+- `@travelkit/mock-core`: `SessionStore.setMany` and `setManyEntries` helper for batched session writes; complete `SYNTHETIC_USD_RATES` table covering all 151 ISO 4217 `CURRENCIES`.
+
+### Fixed
+- **Expedia Rapid & multi-offer DO write amplification**: replaced per-offer sequential `session.set()` calls with a single batched `{ op: "setMany" }` Durable Object RPC (chunked at 128 entries for Cloudflare DO `storage.put` limits) across Expedia Rapid, Duffel, Hotelbeds, Booking.com, Avis Budget, Rail Europe, RateHawk, and OCTO.
+- **Unpaid booking cancellation refunds**: RateHawk (`form`/`expired`), Rail Europe (`PREBOOKED`), and Duffel (`awaiting_payment === true` / `paid_at === null`) now return zero refund amounts when canceling unpaid bookings.
+- **ISO 4217 FX coverage**: all 151 supported currencies now have realistic synthetic USD rates instead of falling back to 1:1 USD for 122 currencies (e.g., `140 USD` → `3,500,000 VND`).
+- **OCTO completeness**: exposed `Octo-Capabilities` in CORS `Access-Control-Allow-Headers`, honored multi-day `[localDateStart, localDateEnd]` ranges (capped at 31 days) in `POST /availability`, and enforced atomic body `uuid` idempotency/conflict detection in `POST /bookings`.
+- **Prioritized session eviction**: raised `MAX_KEYS_PER_SESSION` from `200` to `500`, purged expired entries first, and evicted ephemeral search/offer quotes before active bookings/orders/itineraries in both `InMemorySessionStore` and `BookingSessionDO`.
+- **Release versions**: bumped `@travelkit/mock-core`, `@travelkit/mock-adapters`, `@travelkit/mock-cli`, and `@travelkit/mock-api-worker` (plus OpenAPI & release attestation metadata) to `0.2.4`.
+
 ## [0.2.3] - 2026-12-26
 
 ### Added

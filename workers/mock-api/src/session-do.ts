@@ -1,23 +1,25 @@
 import {
   MAX_CLOCK_OFFSET_MS,
+  MAX_KEYS_PER_SESSION,
   MAX_STORAGE_KEY_BYTES,
   MAX_STORAGE_VALUE_BYTES,
   StorageValueTooLargeError,
   appendItemToBoundedList,
   clampClockOffsetMs,
-  isProtectedSessionKey,
+  getSessionKeyEvictionPriority,
   isSessionLockKey,
   validateStorageValue,
   type AppendToListOptions,
   type RateLimitState,
   type SessionStore,
+  type SessionStoreEntry,
 } from "@travelkit/mock-core";
 
-export { MAX_STORAGE_VALUE_BYTES };
+export { MAX_KEYS_PER_SESSION, MAX_STORAGE_VALUE_BYTES };
 
 const SESSION_INACTIVITY_TTL_MS = 30 * 60 * 1000;
 const ALARM_REFRESH_INTERVAL_MS = 5 * 60 * 1000;
-const MAX_KEYS_PER_SESSION = 200;
+const MAX_DO_BATCH_KEYS = 128;
 const CLOCK_OFFSET_DO_KEY = "meta:clockOffsetMs";
 const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
 const textEncoder = new TextEncoder();
@@ -59,6 +61,7 @@ interface RateBucket {
 type DoRpcRequest =
   | { op: "get"; key: string }
   | { op: "set"; key: string; value: unknown; ttlSeconds: number }
+  | { op: "setMany"; entries: Array<{ key: string; value: unknown; ttlSeconds: number }> }
   | { op: "setIfAbsent"; key: string; value: unknown; ttlSeconds: number }
   | {
       op: "appendToList";
@@ -114,43 +117,102 @@ export class BookingSessionDO implements DurableObject {
     await this.state.storage.setAlarm(nowMs + SESSION_INACTIVITY_TTL_MS);
   }
 
-  private async ensureKeyCapacity(storageKey: string, nowMs: number): Promise<void> {
+  private async putBatched(records: ReadonlyArray<[string, StoredRecord]>): Promise<void> {
+    if (records.length === 0) return;
+    if (records.length === 1) {
+      const [key, value] = records[0]!;
+      await this.state.storage.put<StoredRecord>(key, value);
+      return;
+    }
+    for (let i = 0; i < records.length; i += MAX_DO_BATCH_KEYS) {
+      const chunk = records.slice(i, i + MAX_DO_BATCH_KEYS);
+      await this.state.storage.put<StoredRecord>(Object.fromEntries(chunk));
+    }
+  }
+
+  private async deleteBatched(keys: readonly string[]): Promise<void> {
+    if (keys.length === 0) return;
+    if (keys.length === 1) {
+      await this.state.storage.delete(keys[0]!);
+      return;
+    }
+    for (let i = 0; i < keys.length; i += MAX_DO_BATCH_KEYS) {
+      await this.state.storage.delete(keys.slice(i, i + MAX_DO_BATCH_KEYS));
+    }
+  }
+
+  private async ensureKeyCapacityForKeys(
+    incomingKvKeys: ReadonlySet<string>,
+    nowMs: number,
+  ): Promise<void> {
     if (this.knownKeys === null) {
       const existing = await this.state.storage.list<StoredRecord>({ prefix: "kv:" });
       this.knownKeys = new Set(existing.keys());
     }
-    if (!this.knownKeys.has(storageKey) && this.knownKeys.size >= MAX_KEYS_PER_SESSION) {
-      const existingKeys = await this.state.storage.list<StoredRecord>({ prefix: "kv:" });
-      this.knownKeys = new Set(existingKeys.keys());
-      let oldestEvictableKey: string | null = null;
-      let oldestEvictableExp = Number.POSITIVE_INFINITY;
-      let oldestFallbackKey: string | null = null;
-      let oldestFallbackExp = Number.POSITIVE_INFINITY;
-      let deletedCount = 0;
-      for (const [k, v] of existingKeys.entries()) {
-        if (v.expiresAtMs <= nowMs) {
-          await this.state.storage.delete(k);
-          this.knownKeys.delete(k);
-          deletedCount += 1;
-          continue;
-        }
-        const rawKey = k.startsWith("kv:") ? k.slice(3) : k;
-        if (!isProtectedSessionKey(rawKey)) {
-          if (v.expiresAtMs < oldestEvictableExp) {
-            oldestEvictableExp = v.expiresAtMs;
-            oldestEvictableKey = k;
-          }
-        } else if (v.expiresAtMs < oldestFallbackExp) {
-          oldestFallbackExp = v.expiresAtMs;
-          oldestFallbackKey = k;
-        }
-      }
-      const victimKey = oldestEvictableKey ?? oldestFallbackKey;
-      if (existingKeys.size - deletedCount >= MAX_KEYS_PER_SESSION && victimKey) {
-        await this.state.storage.delete(victimKey);
-        this.knownKeys.delete(victimKey);
+    let newCount = 0;
+    for (const k of incomingKvKeys) {
+      if (!this.knownKeys.has(k)) {
+        newCount += 1;
       }
     }
+    if (this.knownKeys.size + newCount <= MAX_KEYS_PER_SESSION) {
+      return;
+    }
+
+    const existingKeys = await this.state.storage.list<StoredRecord>({ prefix: "kv:" });
+    this.knownKeys = new Set(existingKeys.keys());
+
+    const expiredKeys: string[] = [];
+    const unexpiredCandidates: Array<{ storageKey: string; priority: number; expiresAtMs: number }> = [];
+
+    for (const [k, v] of existingKeys.entries()) {
+      if (v.expiresAtMs <= nowMs) {
+        expiredKeys.push(k);
+        continue;
+      }
+      if (incomingKvKeys.has(k)) {
+        continue;
+      }
+      const rawKey = k.startsWith("kv:") ? k.slice(3) : k;
+      unexpiredCandidates.push({
+        storageKey: k,
+        priority: getSessionKeyEvictionPriority(rawKey),
+        expiresAtMs: v.expiresAtMs,
+      });
+    }
+
+    const evictCount = Math.max(
+      0,
+      unexpiredCandidates.length + incomingKvKeys.size - MAX_KEYS_PER_SESSION,
+    );
+    const victimKeys: string[] = [];
+    if (evictCount > 0) {
+      unexpiredCandidates.sort(
+        (a, b) => a.priority - b.priority || a.expiresAtMs - b.expiresAtMs,
+      );
+      const limit = Math.min(evictCount, unexpiredCandidates.length);
+      for (let i = 0; i < limit; i++) {
+        victimKeys.push(unexpiredCandidates[i]!.storageKey);
+      }
+    }
+
+    const keysToDelete =
+      expiredKeys.length === 0
+        ? victimKeys
+        : victimKeys.length === 0
+          ? expiredKeys
+          : [...expiredKeys, ...victimKeys];
+
+    if (keysToDelete.length > 0) {
+      await this.deleteBatched(keysToDelete);
+      for (const k of keysToDelete) {
+        this.knownKeys.delete(k);
+      }
+    }
+  }
+
+  private async ensureKeyCapacity(storageKey: string, nowMs: number): Promise<void> {
+    await this.ensureKeyCapacityForKeys(new Set([storageKey]), nowMs);
   }
 
   async alarm(): Promise<void> {
@@ -226,6 +288,79 @@ export class BookingSessionDO implements DurableObject {
         });
         if (!isLock) {
           this.knownKeys!.add(storageKey);
+        }
+        await this.touchAlarm(nowMs);
+      });
+      return Response.json({ ok: true });
+    }
+
+    if (payload.op === "setMany") {
+      if (!Array.isArray(payload.entries)) {
+        return Response.json({ error: "entries must be an array." }, { status: 400 });
+      }
+      if (payload.entries.length === 0) {
+        return Response.json({ ok: true });
+      }
+
+      const lockMap = new Map<string, StoredRecord>();
+      const kvMap = new Map<string, { rawKey: string; record: StoredRecord }>();
+
+      for (const rawEntry of payload.entries) {
+        if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) {
+          return Response.json({ error: "Each setMany entry must be an object." }, { status: 400 });
+        }
+        const entry = rawEntry as { key?: unknown; value?: unknown; ttlSeconds?: unknown };
+        const keyCheck = buildValidatedStorageKey(entry.key);
+        if (!keyCheck.ok) {
+          return Response.json({ error: keyCheck.error }, { status: 400 });
+        }
+        if (typeof entry.ttlSeconds !== "number" || !Number.isFinite(entry.ttlSeconds)) {
+          return Response.json({ error: "ttlSeconds must be a finite number." }, { status: 400 });
+        }
+        const valueCheck = validateStorageValue(entry.value);
+        if (!valueCheck.ok) {
+          return Response.json({ error: valueCheck.error }, { status: valueCheck.status });
+        }
+        const record: StoredRecord = {
+          value: entry.value,
+          expiresAtMs: nowMs + entry.ttlSeconds * 1000,
+        };
+        if (keyCheck.isLock) {
+          lockMap.delete(keyCheck.storageKey);
+          lockMap.set(keyCheck.storageKey, record);
+        } else {
+          kvMap.delete(keyCheck.storageKey);
+          kvMap.set(keyCheck.storageKey, { rawKey: entry.key as string, record });
+        }
+      }
+
+      let kvEntries: Array<[string, StoredRecord]> = Array.from(kvMap.entries()).map(
+        ([storageKey, { record }]) => [storageKey, record],
+      );
+      if (kvEntries.length > MAX_KEYS_PER_SESSION) {
+        kvEntries = Array.from(kvMap.entries())
+          .map(([storageKey, { rawKey, record }], idx) => ({
+            storageKey,
+            record,
+            priority: getSessionKeyEvictionPriority(rawKey),
+            idx,
+          }))
+          .sort((a, b) => b.priority - a.priority || b.idx - a.idx)
+          .slice(0, MAX_KEYS_PER_SESSION)
+          .sort((a, b) => a.idx - b.idx)
+          .map(({ storageKey, record }) => [storageKey, record] as [string, StoredRecord]);
+      }
+
+      const kvKeySet = new Set(kvEntries.map(([k]) => k));
+      const allRecords: Array<[string, StoredRecord]> = [...lockMap.entries(), ...kvEntries];
+
+      await this.runSerialized(async () => {
+        if (kvKeySet.size > 0) {
+          await this.ensureKeyCapacityForKeys(kvKeySet, nowMs);
+        }
+        await this.putBatched(allRecords);
+        for (const k of kvKeySet) {
+          this.knownKeys!.add(k);
         }
         await this.touchAlarm(nowMs);
       });
@@ -461,6 +596,41 @@ export class DurableObjectSessionStore implements SessionStore {
     }
     if (!res.ok) {
       throw new Error(`BookingSessionDO set RPC failed with HTTP ${res.status}`);
+    }
+  }
+
+  async setMany(sessionId: string, entries: ReadonlyArray<SessionStoreEntry>): Promise<void> {
+    if (entries.length === 0) return;
+    const validated: Array<{ key: string; value: unknown; ttlSeconds: number }> = [];
+    for (const entry of entries) {
+      this.assertValidKey(entry.key);
+      if (typeof entry.ttlSeconds !== "number" || !Number.isFinite(entry.ttlSeconds)) {
+        throw new RangeError("ttlSeconds must be a finite number.");
+      }
+      const valueCheck = validateStorageValue(entry.value);
+      if (!valueCheck.ok) {
+        if (valueCheck.status === 413) {
+          throw new StorageValueTooLargeError(valueCheck.error);
+        }
+        throw new RangeError(valueCheck.error);
+      }
+      validated.push({
+        key: entry.key,
+        value: entry.value,
+        ttlSeconds: entry.ttlSeconds,
+      });
+    }
+    const res = await this.stubFor(sessionId).fetch("https://session.internal/rpc", {
+      method: "POST",
+      body: JSON.stringify({ op: "setMany", entries: validated } satisfies DoRpcRequest),
+    });
+    if (res.status === 413) {
+      throw new StorageValueTooLargeError(
+        `Storage value exceeds ${MAX_STORAGE_VALUE_BYTES}-byte UTF-8 limit.`,
+      );
+    }
+    if (!res.ok) {
+      throw new Error(`BookingSessionDO setMany RPC failed with HTTP ${res.status}`);
     }
   }
 

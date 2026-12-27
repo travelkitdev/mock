@@ -570,8 +570,125 @@ async function main() {
       throw new Error(`Expected all 10 parallel webhooks recorded in workerd DO, got ${workerdWh.count}`);
     }
 
+    // Item 7 + 26: Batched DO setMany (20-hotel Expedia search), Octo-Capabilities CORS, OCTO multi-day + uuid idempotency
+    const octoCorsRes = await fetch(`${baseUrl}/octo/products`, {
+      method: "OPTIONS",
+      headers: {
+        Origin: browserOrigin,
+        "Access-Control-Request-Method": "GET",
+        "Access-Control-Request-Headers": "Authorization, Octo-Capabilities",
+      },
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (
+      octoCorsRes.status !== 204 ||
+      !(octoCorsRes.headers.get("Access-Control-Allow-Headers") ?? "").includes("Octo-Capabilities")
+    ) {
+      throw new Error(
+        `Expected 204 with Octo-Capabilities in Access-Control-Allow-Headers, got ${octoCorsRes.status}: ${octoCorsRes.headers.get("Access-Control-Allow-Headers")}`,
+      );
+    }
+
+    const octoRangeHeaders = {
+      Authorization: "Bearer tk_octo_demo_token",
+      "Octo-Capabilities": "octo/pricing",
+      "Content-Type": "application/json",
+      "X-TravelKit-Session": "workerd-octo-range-uuid",
+    };
+    const octoRangeRes = await fetch(`${baseUrl}/octo/availability`, {
+      method: "POST",
+      headers: octoRangeHeaders,
+      body: JSON.stringify({
+        productId: "prod_tk_bosphorus_cruise",
+        optionId: "opt_standard",
+        localDateStart: checkin,
+        localDateEnd: checkout,
+      }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    const octoRangeSlots = await octoRangeRes.json();
+    if (octoRangeRes.status !== 200 || octoRangeSlots.length !== 6) {
+      throw new Error(`Expected 6 slots across 3-day OCTO range in workerd, got status=${octoRangeRes.status} count=${octoRangeSlots?.length}`);
+    }
+    const clientUuid = "550e8400-e29b-41d4-a716-446655440099";
+    const uuidPayload = {
+      uuid: clientUuid,
+      productId: "prod_tk_bosphorus_cruise",
+      optionId: "opt_standard",
+      availabilityId: octoRangeSlots[5].id,
+      unitItems: [{ unitId: "unit_adult" }],
+    };
+    const octoUuid1 = await fetch(`${baseUrl}/octo/bookings`, {
+      method: "POST",
+      headers: octoRangeHeaders,
+      body: JSON.stringify(uuidPayload),
+      signal: AbortSignal.timeout(10_000),
+    });
+    const octoUuid2 = await fetch(`${baseUrl}/octo/bookings`, {
+      method: "POST",
+      headers: octoRangeHeaders,
+      body: JSON.stringify(uuidPayload),
+      signal: AbortSignal.timeout(10_000),
+    });
+    const octoUuidConflict = await fetch(`${baseUrl}/octo/bookings`, {
+      method: "POST",
+      headers: octoRangeHeaders,
+      body: JSON.stringify({ ...uuidPayload, unitItems: [{ unitId: "unit_adult" }, { unitId: "unit_child" }] }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    const uuidBody1 = await octoUuid1.json();
+    const uuidBody2 = await octoUuid2.json();
+    if (
+      octoUuid1.status !== 200 ||
+      octoUuid2.status !== 200 ||
+      uuidBody1.uuid !== clientUuid ||
+      uuidBody2.supplierReference !== uuidBody1.supplierReference ||
+      octoUuidConflict.status !== 409
+    ) {
+      throw new Error(`OCTO body uuid idempotency failed in workerd: s1=${octoUuid1.status} s2=${octoUuid2.status} conflict=${octoUuidConflict.status}`);
+    }
+
+    const expQuery = new URLSearchParams({
+      checkin,
+      checkout,
+      currency: "VND",
+      country_code: "US",
+      language: "en-US",
+      occupancy: "2",
+      sales_channel: "website",
+      sales_environment: "hotel_only",
+    });
+    for (let i = 10001; i <= 10020; i++) expQuery.append("property_id", String(i));
+    const expHeaders = {
+      "X-TravelKit-Auth-Mode": "permissive",
+      "X-TravelKit-Session": "workerd-expedia-setmany",
+      Accept: "application/json",
+    };
+    const expAvailRes = await fetch(`${baseUrl}/expedia-rapid/v3/properties/availability?${expQuery}`, {
+      headers: expHeaders,
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (expAvailRes.status !== 200) {
+      throw new Error(`Expected 200 from 20-hotel Expedia search in workerd, got ${expAvailRes.status}: ${await expAvailRes.text()}`);
+    }
+    const expAvail = await expAvailRes.json();
+    if (expAvail.length !== 20) {
+      throw new Error(`Expected 20 Expedia properties in workerd, got ${expAvail.length}`);
+    }
+    const lastProp = expAvail[expAvail.length - 1];
+    const lastRoom = lastProp.rooms[lastProp.rooms.length - 1];
+    const lastRate = lastRoom.rates[lastRoom.rates.length - 1];
+    const lastPriceHref = Object.values(lastRate.bed_groups)[0].links.price_check.href;
+    const expPcRes = await fetch(`${baseUrl}/expedia-rapid${lastPriceHref}`, {
+      headers: expHeaders,
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (expPcRes.status !== 200) {
+      throw new Error(`Expected 200 from Expedia price check after setMany in workerd, got ${expPcRes.status}: ${await expPcRes.text()}`);
+    }
+
     process.stdout.write(
-      `workerd smoke test passed on ${baseUrl}: /health OK, signed anon cookie (${sessionHeader}) + DO roundtrip + Origin CORS + 4x atomic Duffel orders + parallel cancel guard + 10x parallel webhooks + stateless IP HMAC (${statelessSessionHeader}) OK.\n`,
+      `workerd smoke test passed on ${baseUrl}: /health OK, signed anon cookie (${sessionHeader}) + DO roundtrip + Origin CORS + 4x atomic Duffel orders + parallel cancel guard + 10x parallel webhooks + OCTO CORS/range/uuid + 20-hotel Expedia setMany + stateless IP HMAC (${statelessSessionHeader}) OK.\n`,
     );
   } finally {
     await terminateProcessTree(child);

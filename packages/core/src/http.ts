@@ -11,6 +11,7 @@ export const CORS_ALLOW_HEADERS = [
   "Customer-Session-Id",
   "Duffel-Version",
   "Idempotency-Key",
+  "Octo-Capabilities",
   "Test",
   "User-Agent",
   "X-Access-Token",

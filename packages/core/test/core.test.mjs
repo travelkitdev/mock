@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  CORS_ALLOW_HEADERS,
   COUNTRIES,
   CURRENCIES,
   DEFAULT_TIMEOUT_SCENARIO_DELAY_MS,
@@ -8,8 +9,10 @@ import {
   KNOWN_SCENARIOS,
   MAX_CLOCK_OFFSET_SECONDS,
   MAX_IDEMPOTENCY_KEY_LENGTH,
+  MAX_KEYS_PER_SESSION,
   MAX_STORAGE_KEY_BYTES,
   MAX_STORAGE_VALUE_BYTES,
+  SYNTHETIC_USD_RATES,
   StorageValueTooLargeError,
   appendVaryHeader,
   applyCorsHeaders,
@@ -19,12 +22,14 @@ import {
   asObject,
   asOptionalString,
   asPositiveInt,
+  buildPreflightResponse,
   computeTimeoutExtraDelayMs,
   createPrng,
   diffNights,
   formatIsoDurationMinutes,
   formatMinorUnits,
   formatWallClockInZone,
+  getSessionKeyEvictionPriority,
   getTimeZoneOffsetMinutes,
   hashStringToSeed,
   isValidCorsOrigin,
@@ -499,4 +504,95 @@ test("InMemorySessionStore isolates lock keys from 200-entry capacity eviction a
 
   await store.delete(sid, "rh_ord_lk:order-1");
   assert.equal(await store.setIfAbsent(sid, "rh_ord_lk:order-1", { lockToken: "t3" }, 5), true);
+});
+
+test("SYNTHETIC_USD_RATES covers 100% of all 151 ISO 4217 currencies and converts VND realistically", () => {
+  assert.equal(CURRENCIES.length, 151);
+  const rateKeys = new Set(Object.keys(SYNTHETIC_USD_RATES));
+  const missing = CURRENCIES.filter((c) => !rateKeys.has(c.code)).map((c) => c.code);
+  assert.deepEqual(missing, [], `Missing synthetic FX rates for: ${missing.join(", ")}`);
+
+  for (const c of CURRENCIES) {
+    const rate = SYNTHETIC_USD_RATES[c.code];
+    assert.ok(
+      typeof rate === "number" && Number.isFinite(rate) && rate > 0,
+      `Expected positive finite rate for ${c.code}, got ${rate}`,
+    );
+  }
+
+  // Only genuinely 1:1 USD-pegged currencies should have rate 1.0
+  const oneToOne = CURRENCIES.filter((c) => SYNTHETIC_USD_RATES[c.code] === 1.0)
+    .map((c) => c.code)
+    .sort();
+  assert.deepEqual(oneToOne, ["BMD", "BSD", "PAB", "USD"]);
+
+  // 140 USD in VND must be ~3,500,000 VND (0 minor units), never 140!
+  const vndMinor = usdToMinorUnits(140, "VND");
+  assert.ok(vndMinor >= 3_000_000 && vndMinor <= 4_000_000, `Expected ~3,500,000 VND, got ${vndMinor}`);
+  assert.equal(formatMinorUnits(vndMinor, "VND"), "3500000");
+
+  // Spot check additional previously-unmapped currencies
+  assert.ok(usdToMinorUnits(100, "IDR") > 100_000_000);
+  assert.ok(usdToMinorUnits(100, "COP") > 30_000_000);
+  assert.equal(usdToMinorUnits(100, "BZD"), 20000);
+  assert.equal(formatMinorUnits(usdToMinorUnits(100, "JOD"), "JOD"), "70.900");
+});
+
+test("CORS_ALLOW_HEADERS and buildPreflightResponse allow Octo-Capabilities", () => {
+  assert.match(CORS_ALLOW_HEADERS, /\bOcto-Capabilities\b/);
+  const preflight = buildPreflightResponse("https://travelkit.dev");
+  assert.equal(preflight.status, 204);
+  assert.match(preflight.headers.get("Access-Control-Allow-Headers") ?? "", /\bOcto-Capabilities\b/);
+});
+
+test("InMemorySessionStore.setMany validates atomically and prioritized eviction spares stateful bookings over ephemeral caches", async () => {
+  assert.equal(MAX_KEYS_PER_SESSION, 500);
+  assert.equal(getSessionKeyEvictionPriority("quote:q1"), 0);
+  assert.equal(getSessionKeyEvictionPriority("df_offer:o1"), 0);
+  assert.equal(getSessionKeyEvictionPriority("filler:1"), 1);
+  assert.equal(getSessionKeyEvictionPriority("df_order:ord1"), 2);
+  assert.equal(getSessionKeyEvictionPriority("itinerary:it1"), 2);
+  assert.equal(getSessionKeyEvictionPriority("tk_webhook_log"), 3);
+
+  const store = new InMemorySessionStore({ maxKeysPerSession: 10 });
+  const sid = "prio-evict-sess";
+
+  // Atomic validation: oversized entry rejects the whole setMany batch without partial writes
+  await assert.rejects(
+    () =>
+      store.setMany(sid, [
+        { key: "quote:good", value: { ok: true }, ttlSeconds: 60 },
+        { key: "quote:bad", value: "x".repeat(MAX_STORAGE_VALUE_BYTES + 1), ttlSeconds: 60 },
+      ]),
+    StorageValueTooLargeError,
+  );
+  assert.equal(await store.get(sid, "quote:good"), null);
+
+  // Store 2 stateful bookings + 1 expired ephemeral key + 7 active ephemeral keys = 10 keys
+  await store.set(sid, "df_order:keep-1", { id: "keep-1" }, 1800);
+  await store.set(sid, "itinerary:keep-2", { id: "keep-2" }, 1800);
+  await store.set(sid, "quote:expired-0", { exp: true }, -5);
+  await store.setMany(
+    sid,
+    Array.from({ length: 7 }, (_, i) => ({
+      key: `quote:q-${i + 1}`,
+      value: { i: i + 1 },
+      ttlSeconds: 900,
+    })),
+  );
+
+  // Write 12 more ephemeral keys in a batch -> expired purged first, older quotes evicted, bookings SPARED!
+  await store.setMany(
+    sid,
+    Array.from({ length: 8 }, (_, i) => ({
+      key: `df_offer:off-${i + 1}`,
+      value: { i: i + 1 },
+      ttlSeconds: 900,
+    })),
+  );
+
+  assert.deepEqual(await store.get(sid, "df_order:keep-1"), { id: "keep-1" });
+  assert.deepEqual(await store.get(sid, "itinerary:keep-2"), { id: "keep-2" });
+  assert.equal(await store.get(sid, "quote:q-1"), null, "ephemeral quote must be evicted before active orders");
+  assert.equal((await store.listKeys(sid)).length, 10);
 });

@@ -26,6 +26,7 @@ import {
   readLimitedJsonBody,
   resolveVirtualNowMs,
   safeDecodePathSegment,
+  setManyEntries,
   sha256Hex,
   sleepMs,
   timingSafeEqual,
@@ -39,6 +40,7 @@ import {
   type MockControlHeaders,
   type RateLimitState,
   type SessionStore,
+  type SessionStoreEntry,
 } from "@travelkit/mock-core";
 import { recordSessionWebhookEvent } from "../webhooks/index.js";
 
@@ -428,6 +430,7 @@ async function handleVehicleSearch(ctx: AbgCtx): Promise<Response> {
   const oneWayFeeUsd = pickupLocation !== dropoffLocation ? 45 : 0;
 
   const vehicles = [];
+  const pendingQuotes: SessionStoreEntry<StoredCarQuote>[] = [];
   for (const acriss of fleetPool) {
     const baseUsd = DAILY_BASE_USD_BY_CATEGORY[acriss.category] ?? 60;
     const jitter = 0.94 + rng() * 0.14;
@@ -459,7 +462,11 @@ async function handleVehicleSearch(ctx: AbgCtx): Promise<Response> {
       consumedByConfirmation: null,
     };
 
-    await ctx.store.set(ctx.sessionId, `abg_quote:${rateCode}`, quote, QUOTE_TTL_SECONDS);
+    pendingQuotes.push({
+      key: `abg_quote:${rateCode}`,
+      value: quote,
+      ttlSeconds: QUOTE_TTL_SECONDS,
+    });
 
     vehicles.push({
       category: {
@@ -495,6 +502,8 @@ async function handleVehicleSearch(ctx: AbgCtx): Promise<Response> {
       },
     });
   }
+
+  await setManyEntries(ctx.store, ctx.sessionId, pendingQuotes);
 
   const branchInfo = AIRPORT_MAP.get(pickupLocation);
 

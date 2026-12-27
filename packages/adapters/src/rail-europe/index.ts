@@ -21,6 +21,7 @@ import {
   readLimitedJsonBody,
   resolveVirtualNowMs,
   safeDecodePathSegment,
+  setManyEntries,
   sha256Hex,
   sleepMs,
   timingSafeEqual,
@@ -34,6 +35,7 @@ import {
   type MockControlHeaders,
   type RateLimitState,
   type SessionStore,
+  type SessionStoreEntry,
 } from "@travelkit/mock-core";
 
 export const ERA_DEMO_CLIENT_ID = "tk_era_client";
@@ -491,6 +493,7 @@ export function createRailEuropeHandler(options: RailEuropeAdapterOptions) {
         destCode === "99001" ? "price-changed" : destCode === "99002" ? "sold-out" : "none";
 
       const offersOut: StoredEraOffer[] = [];
+      const pendingOffers: SessionStoreEntry<StoredEraOffer>[] = [];
       for (const comfort of ["STANDARD", "PREMIER"] as const) {
         const offerId = randomTokenId("tk_era_off", 8);
         const baseUsd = comfort === "PREMIER" ? 165 : 89;
@@ -516,9 +519,15 @@ export function createRailEuropeHandler(options: RailEuropeAdapterOptions) {
           magic,
           consumedByBookingId: null,
         };
-        await ctx.store.set(sessionId, `era_off:${location}`, offer, OFFER_TTL_SECONDS);
+        pendingOffers.push({
+          key: `era_off:${location}`,
+          value: offer,
+          ttlSeconds: OFFER_TTL_SECONDS,
+        });
         offersOut.push(offer);
       }
+
+      await setManyEntries(ctx.store, sessionId, pendingOffers);
 
       return jsonResponse(
         {
@@ -810,6 +819,7 @@ export function createRailEuropeHandler(options: RailEuropeAdapterOptions) {
           if (booking.bookingStatus === "REFUNDED") {
             return eraError(ctx, 409, "already_refunded", `Booking '${id}' is already refunded.`);
           }
+          const wasInvoiced = booking.bookingStatus === "INVOICED";
           booking.bookingStatus = "REFUNDED";
           booking.refundedAt = new Date(nowMs).toISOString();
           await ctx.store.set(sessionId, `era_bk:${id}`, booking, BOOKING_TTL_SECONDS);
@@ -818,7 +828,9 @@ export function createRailEuropeHandler(options: RailEuropeAdapterOptions) {
               id: randomTokenId("tk_era_ref", 8),
               bookingId: id,
               status: "CONFIRMED",
-              refundAmount: booking.totalPrice,
+              refundAmount: wasInvoiced
+                ? booking.totalPrice
+                : { amount: 0, currency: booking.totalPrice.currency },
             },
             { ...eraMeta(ctx), status: 201 },
           );
