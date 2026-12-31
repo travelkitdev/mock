@@ -414,7 +414,41 @@ export function prefersHtml(request: Request): boolean {
 
 function renderMockRobotsTxt(origin: string): string {
   const cleanOrigin = origin.replace(/\/+$/, "");
-  return `User-agent: *\nAllow: /\n\n# Machine-readable discovery\n# ${cleanOrigin}/llms.txt\n# ${cleanOrigin}/index.json\n# ${cleanOrigin}/openapi.json\n`;
+  return [
+    "User-agent: *",
+    "Allow: /$",
+    "Allow: /llms.txt",
+    "Allow: /index.json",
+    "Allow: /openapi.json",
+    "Allow: /health",
+    "Allow: /og.png",
+    "Allow: /favicon.ico",
+    "Allow: /favicon.svg",
+    "Allow: /copy.js",
+    "Disallow: /",
+    "",
+    "User-agent: Googlebot",
+    "Allow: /$",
+    "Allow: /og.png",
+    "Allow: /favicon.ico",
+    "Allow: /favicon.svg",
+    "Allow: /copy.js",
+    "Disallow: /",
+    "",
+    "User-agent: Bingbot",
+    "Allow: /$",
+    "Allow: /og.png",
+    "Allow: /favicon.ico",
+    "Allow: /favicon.svg",
+    "Allow: /copy.js",
+    "Disallow: /",
+    "",
+    "# Machine-readable discovery",
+    `# ${cleanOrigin}/llms.txt`,
+    `# ${cleanOrigin}/index.json`,
+    `# ${cleanOrigin}/openapi.json`,
+    "",
+  ].join("\n");
 }
 
 function renderMockLlmsTxt(origin: string): string {
@@ -1028,7 +1062,26 @@ export function createUnifiedMockHandler(options?: {
 
   return async function handleUnifiedMockRequest(request: Request): Promise<Response> {
     try {
-      return await dispatchUnified(request);
+      const response = await dispatchUnified(request);
+      if (request.method === "OPTIONS") return response;
+      const ct = (response.headers.get("Content-Type") ?? "").toLowerCase();
+      let pathname = "/";
+      try {
+        pathname = new URL(request.url).pathname.replace(/\/+$/, "") || "/";
+      } catch {
+        pathname = "/";
+      }
+      // Keep the HTML landing page on `/` indexable; mark all API, JSON, 4xx and discovery endpoints noindex.
+      if (!(pathname === "/" && ct.includes("text/html")) && !response.headers.has("X-Robots-Tag")) {
+        const headers = new Headers(response.headers);
+        headers.set("X-Robots-Tag", "noindex, follow");
+        return new Response(response.body, {
+          status: response.status,
+          statusText: response.statusText,
+          headers,
+        });
+      }
+      return response;
     } catch (err) {
       if (err instanceof StorageValueTooLargeError) {
         return jsonResponse(

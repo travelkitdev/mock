@@ -602,8 +602,27 @@ test("HEAD requests on /, /health, /index.json, /llms.txt, and /robots.txt retur
         getRes.headers.get("Content-Security-Policy"),
       );
       assert.equal(headRes.headers.get("Vary"), "Accept, User-Agent");
+      assert.equal(getRes.headers.get("X-Robots-Tag"), null);
+    } else {
+      assert.equal(getRes.headers.get("X-Robots-Tag"), "noindex, follow");
     }
   }
+
+  const robotsText = await (
+    await unified(new Request("https://mock.travelkit.dev/robots.txt"))
+  ).text();
+  assert.ok(robotsText.includes("User-agent: Googlebot\nAllow: /$\n"));
+  assert.ok(robotsText.includes("Disallow: /"));
+
+  const unauthRes = await unified(new Request("https://mock.travelkit.dev/apaleo"));
+  assert.equal(unauthRes.status, 401);
+  assert.equal(unauthRes.headers.get("X-Robots-Tag"), "noindex, follow");
+
+  const endpointsRes = await unified(
+    new Request("https://mock.travelkit.dev/booking-com/_endpoints"),
+  );
+  assert.equal(endpointsRes.status, 200);
+  assert.equal(endpointsRes.headers.get("X-Robots-Tag"), "noindex, follow");
 });
 
 test("Unified handler logs safe structured JSON metadata on unexpected errors without leaking headers or query strings", async () => {
